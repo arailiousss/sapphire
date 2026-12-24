@@ -353,8 +353,8 @@ fn emit_close_file(st: Buf, f_slot: Bits) -> Buf {
     emit2(st4, 15, 5)
 }
 
-fn emit_str_bytes_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
-    (st, i, end_i, pos_b) = s
+fn rodata_unescape_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, end_i, dst_base, pos_b) = s
     match i < end_i {
         left(_) => {
             (st1, c) = rd_src(st, i)
@@ -368,13 +368,47 @@ fn emit_str_bytes_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, 
                 },
                 right(_) => (st1, c, i + 1)
             }
-            // mov byte [rax + disp32], imm8 -> C6 80 <pos_b:u32> <bv:u8>
-            st3 = emit2(st2, 198, 128)
-            st4 = emit_u32(st3, pos_b)
-            st5 = emit_u8(st4, bv)
-            inr((st5, ni, end_i, pos_b + 1))
+            st3 = store_u8(st2, dst_base + pos_b, bv)
+            inr((st3, ni, end_i, dst_base, pos_b + 1))
         },
         right(_) => inl((st, pos_b))
+    }
+}
+
+fn rodata_find_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, cnt, cand_off, nbytes) = s
+    match i < cnt {
+        left(_) => {
+            ebase = 900000 + i * 2
+            (st1, eo) = load_buf(st, ebase)
+            (st2, el) = load_buf(st1, ebase + 1)
+            match el == nbytes {
+                left(_) => {
+                    (st3, eq) = loop(bytes_eq_step, (st2, 7995392 + eo, 7995392 + cand_off, 0, nbytes))
+                    match eq == 1 { left(_) => inl((st3, eo)), right(_) => inr((st3, i + 1, cnt, cand_off, nbytes)) }
+                },
+                right(_) => inr((st2, i + 1, cnt, cand_off, nbytes))
+            }
+        },
+        right(_) => inl((st, 999999))
+    }
+}
+
+fn rodata_intern(st: Buf, soff: Bits, slen: Bits) -> (Buf, Bits, Bits) {
+    (st1, ro_len) = load_buf(st, 47)
+    (st2, nbytes) = loop(rodata_unescape_step, (st1, soff, soff + slen, 7995392 + ro_len, 0))
+    (st3, scnt) = load_buf(st2, 48)
+    (st4, found) = loop(rodata_find_step, (st3, 0, scnt, ro_len, nbytes))
+    match found == 999999 {
+        left(_) => {
+            ebase = 900000 + scnt * 2
+            st5 = store_buf(st4, ebase, ro_len)
+            st6 = store_buf(st5, ebase + 1, nbytes)
+            st7 = store_buf(st6, 48, scnt + 1)
+            st8 = store_buf(st7, 47, ro_len + nbytes)
+            (st8, ro_len, nbytes)
+        },
+        right(_) => (st4, found, nbytes)
     }
 }
 
@@ -388,27 +422,42 @@ fn compile_str_sugar(st: Buf, ret_len: Bits) -> Buf {
     (st7, _, soff, slen) = tok_info(st6, stok)
     (st8, _) = expect_tok(st7, 21)
 
-    // rax = buf + off; emit all literal bytes; end_slot = off + nbytes
-    st9 = ld_rax_slot(st8, b_slot)
-    st10 = ld_rcx_slot(st9, off_slot)
-    st11 = emit3(st10, 72, 1, 200)
-    (st12, nbytes) = loop(emit_str_bytes_step, (st11, soff, soff + slen, 0))
+    (st9, ro_off, nbytes) = rodata_intern(st8, soff, slen)
+    st10 = match 0 < nbytes {
+        left(_) => {
+            // rdi = buf + off; lea rsi, [rip + disp32(.rodata + ro_off)]; mov ecx, nbytes; cld; rep movsb
+            u0 = ld_rax_slot(st9, b_slot)
+            u1 = ld_rcx_slot(u0, off_slot)
+            u2 = emit3(u1, 72, 1, 200)
+            u3 = emit3(u2, 72, 137, 199)
+            u4 = emit3(u3, 72, 141, 53)
+            (u5, poff) = load_buf(u4, 3)
+            u6 = emit_u32(u5, 0)
+            (u7, rpc) = load_buf(u6, 49)
+            u8 = store_buf(u7, 933000 + rpc * 2, poff)
+            u9 = store_buf(u8, 933000 + rpc * 2 + 1, ro_off)
+            u10 = store_buf(u9, 49, rpc + 1)
+            u11 = emit_u8(u10, 185)
+            u12 = emit_u32(u11, nbytes)
+            emit3(u12, 252, 243, 164)
+        },
+        right(_) => st9
+    }
     match ret_len == 1 {
         left(_) => {
-            (s0, end_slot) = alloc_slots(st12, 1)
-            s1 = ld_rax_slot(s0, off_slot)
-            s2 = mov_rax_imm64(s1, nbytes)
-            s3 = ld_rcx_slot(s2, off_slot)
-            s4 = emit3(s3, 72, 1, 200)
-            s5 = st_rax_slot(s4, end_slot)
-            s6 = store_buf(s5, 860000, b_slot)
-            s7 = store_buf(s6, 860001, 3)
-            s8 = store_buf(s7, 860002, end_slot)
-            s9 = store_buf(s8, 860003, 1)
-            store_buf(s9, 15, 2)
+            (s0, end_slot) = alloc_slots(st10, 1)
+            s1 = mov_rax_imm64(s0, nbytes)
+            s2 = ld_rcx_slot(s1, off_slot)
+            s3 = emit3(s2, 72, 1, 200)
+            s4 = st_rax_slot(s3, end_slot)
+            s5 = store_buf(s4, 860000, b_slot)
+            s6 = store_buf(s5, 860001, 3)
+            s7 = store_buf(s6, 860002, end_slot)
+            s8 = store_buf(s7, 860003, 1)
+            store_buf(s8, 15, 2)
         },
         right(_) => {
-            s0 = store_buf(st12, 860000, b_slot)
+            s0 = store_buf(st10, 860000, b_slot)
             s1 = store_buf(s0, 860001, 3)
             store_buf(s1, 15, 1)
         }
@@ -2007,6 +2056,19 @@ fn patch_calls_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
     }
 }
 
+fn patch_rodata_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, cnt, clen) = s
+    match i < cnt {
+        left(_) => {
+            (st1, poff) = load_buf(st, 933000 + i * 2)
+            (st2, ro_off) = load_buf(st1, 933000 + i * 2 + 1)
+            st3 = patch_rel32(st2, poff, clen + ro_off)
+            inr((st3, i + 1, cnt, clen))
+        },
+        right(_) => inl(st)
+    }
+}
+
 // -----------------------------------------------------------------------------
 // Static Linux x86_64 ELF64 Emitter (0/1/2/3-Arg argv Support)
 // -----------------------------------------------------------------------------
@@ -2254,7 +2316,10 @@ fn compile_to_elf64(st: Buf, out_path: Buf) -> (Buf, Bits) {
 
     (st6, err) = load_buf(st5, 10)
     (st7, clen) = load_buf(st6, 3)
-    (st8, raw_entry) = load_buf(st7, 11)
+    (st7a, r_pcnt) = load_buf(st7, 49)
+    st7b = loop(patch_rodata_step, (st7a, 0, r_pcnt, clen))
+    (st7c, ro_len) = load_buf(st7b, 47)
+    (st8, raw_entry) = load_buf(st7c, 11)
     entry_fid = match raw_entry == 999999 { left(_) => fcnt - 1, right(_) => raw_entry }
     (st9, entry_coff) = load_buf(st8, 34000 + entry_fid * 16 + 3)
     (st10, mode) = detect_entry_mode(st9, entry_fid)
@@ -2264,8 +2329,9 @@ fn compile_to_elf64(st: Buf, out_path: Buf) -> (Buf, Bits) {
             ob0 = alloc_buf(524288)
             (ob1, cpatch, code_start) = emit_start_stub(ob0, mode)
             (st11, ob2) = loop(copy_buf_bytes_step, (st10, ob1, 10485760, code_start, 0, clen))
-            ob3 = out_patch_rel32(ob2, cpatch, code_start + entry_coff)
-            total_sz = code_start + clen
+            (st12, ob2b) = loop(copy_buf_bytes_step, (st11, ob2, 7995392, code_start + clen, 0, ro_len))
+            ob3 = out_patch_rel32(ob2b, cpatch, code_start + entry_coff)
+            total_sz = code_start + clen + ro_len
             ob4 = emit_elf_hdr(ob3, total_sz)
 
             (out_p1, fout) = open_file(out_path, 577)
@@ -2273,7 +2339,7 @@ fn compile_to_elf64(st: Buf, out_path: Buf) -> (Buf, Bits) {
             (fout1, ob5, _) = write_file(fout, ob4, total_sz)
             _ = close_file(fout1)
             _ = free_buf(ob5)
-            (st11, total_sz)
+            (st12, total_sz)
         },
         right(_) => {
             _ = free_buf(out_path)
