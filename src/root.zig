@@ -7,6 +7,7 @@ const std = @import("std");
 pub const types = @import("types.zig");
 pub const graph = @import("graph.zig");
 pub const eval = @import("eval.zig");
+pub const diff = @import("diff.zig");
 
 pub const TypeId = types.TypeId;
 pub const TypePool = types.TypePool;
@@ -427,11 +428,439 @@ pub fn runVerify(gpa: std.mem.Allocator, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0 COMPLETE] All 5 categorical & QHN oracle gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M1] Reverse Derivative (R) & Forward Tangent / RTRL (T)\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M1.1. Theorem 3 Scope Enforcement: `diffGraph` rejects non-D graphs (`Tr_⊕` and `Cap`)
+    {
+        var loop_g = try buildElgotSumLoop(gpa, &tp);
+        defer loop_g.deinit(gpa);
+        if (diff.diffGraph(gpa, &tp, &loop_g) != error.NotDifferentiable) return error.M1NonDiffLoopAccepted;
+
+        const stream_ty = try tp.cap(gpa, .gpu_stream);
+        var cap_g = Graph{};
+        defer cap_g.deinit(gpa);
+        const s0 = try cap_g.addInput(gpa, stream_ty);
+        try cap_g.addOutput(gpa, s0);
+        if (diff.diffGraph(gpa, &tp, &cap_g) != error.NotDifferentiable) return error.M1CapAccepted;
+        if (verbose) std.debug.print("  [PASS] M1.1 Theorem 3 Scope: diffGraph rejects Tr_⊕ & Cap with NotDifferentiable\n", .{});
+    }
+
+    // M1.2. Exact QHN Q-GLU Auto-Backward Oracle (analytical QHN qglu_bwd + central finite-diff)
+    {
+        var qglu = try buildQhnQGlu(gpa, &tp);
+        defer qglu.deinit(gpa);
+        var qglu_lens = try diff.diffGraph(gpa, &tp, &qglu);
+        defer qglu_lens.deinit(gpa);
+        const lrep = try qglu_lens.validate(gpa, &tp);
+        if (!lrep.is_differentiable or !lrep.is_pure) return error.M1QGluLensNotInD;
+
+        const u_ref = [4]f64{ 0.7, -0.3, 1.2, -0.5 };
+        const z_ref = [4]f64{ -0.4, 0.8, -0.2, 0.6 };
+        const dh_ref = [4]f64{ 0.25, -0.9, 0.45, 0.3 };
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const u_v = try store.putRealArray(gpa, &u_ref);
+        const z_v = try store.putRealArray(gpa, &z_ref);
+        const dh_v = try store.putRealArray(gpa, &dh_ref);
+        const l_outs = try eval.evalGraph(gpa, &store, &qglu_lens, &.{ u_v, z_v, dh_v });
+        defer gpa.free(l_outs);
+        var du_got: [4]f64 = undefined;
+        var dz_got: [4]f64 = undefined;
+        try store.readRealArray(l_outs[1], &du_got);
+        try store.readRealArray(l_outs[2], &dz_got);
+
+        // Exact QHN analytical `qglu_bwd_bf16` reference (`quaternion-householder-network/src/kernels.zig`)
+        const nsq = z_ref[0] * z_ref[0] + z_ref[1] * z_ref[1] + z_ref[2] * z_ref[2] + z_ref[3] * z_ref[3];
+        const r = 1.0 / @sqrt(1.0 + nsq);
+        const s = 0.25 * (1.0 + z_ref[0] * r);
+        const psi = [4]f64{ z_ref[0] * s, z_ref[1] * s, z_ref[2] * s, z_ref[3] * s };
+        const cpsi = [4]f64{ psi[0], -psi[1], -psi[2], -psi[3] };
+        const cu = [4]f64{ u_ref[0], -u_ref[1], -u_ref[2], -u_ref[3] };
+        const du_exp = [4]f64{
+            dh_ref[0] * cpsi[0] - dh_ref[1] * cpsi[1] - dh_ref[2] * cpsi[2] - dh_ref[3] * cpsi[3],
+            dh_ref[0] * cpsi[1] + dh_ref[1] * cpsi[0] + dh_ref[2] * cpsi[3] - dh_ref[3] * cpsi[2],
+            dh_ref[0] * cpsi[2] - dh_ref[1] * cpsi[3] + dh_ref[2] * cpsi[0] + dh_ref[3] * cpsi[1],
+            dh_ref[0] * cpsi[3] + dh_ref[1] * cpsi[2] - dh_ref[2] * cpsi[1] + dh_ref[3] * cpsi[0],
+        };
+        const dpsi = [4]f64{
+            cu[0] * dh_ref[0] - cu[1] * dh_ref[1] - cu[2] * dh_ref[2] - cu[3] * dh_ref[3],
+            cu[0] * dh_ref[1] + cu[1] * dh_ref[0] + cu[2] * dh_ref[3] - cu[3] * dh_ref[2],
+            cu[0] * dh_ref[2] - cu[1] * dh_ref[3] + cu[2] * dh_ref[0] + cu[3] * dh_ref[1],
+            cu[0] * dh_ref[3] + cu[1] * dh_ref[2] - cu[2] * dh_ref[1] + cu[3] * dh_ref[0],
+        };
+        const alpha = 0.25 * (dpsi[0] * z_ref[0] + dpsi[1] * z_ref[1] + dpsi[2] * z_ref[2] + dpsi[3] * z_ref[3]) * r;
+        const beta = -alpha * z_ref[0] * r * r;
+        const dz_exp = [4]f64{
+            s * dpsi[0] + beta * z_ref[0] + alpha,
+            s * dpsi[1] + beta * z_ref[1],
+            s * dpsi[2] + beta * z_ref[2],
+            s * dpsi[3] + beta * z_ref[3],
+        };
+        var err_ana: f64 = 0.0;
+        for (0..4) |k| {
+            err_ana = @max(err_ana, @abs(du_got[k] - du_exp[k]));
+            err_ana = @max(err_ana, @abs(dz_got[k] - dz_exp[k]));
+        }
+        if (err_ana > 1e-14) return error.M1QGluBwdMismatch;
+
+        // Central finite-difference check on all 8 inputs (u, z)
+        const eps: f64 = 1e-6;
+        var err_fd: f64 = 0.0;
+        for (0..8) |idx| {
+            var up = u_ref;
+            var zp = z_ref;
+            var um = u_ref;
+            var zm = z_ref;
+            if (idx < 4) {
+                up[idx] += eps;
+                um[idx] -= eps;
+            } else {
+                zp[idx - 4] += eps;
+                zm[idx - 4] -= eps;
+            }
+            const op = try eval.evalGraph(gpa, &store, &qglu, &.{ try store.putRealArray(gpa, &up), try store.putRealArray(gpa, &zp) });
+            defer gpa.free(op);
+            const om = try eval.evalGraph(gpa, &store, &qglu, &.{ try store.putRealArray(gpa, &um), try store.putRealArray(gpa, &zm) });
+            defer gpa.free(om);
+            var hp: [4]f64 = undefined;
+            var hm: [4]f64 = undefined;
+            try store.readRealArray(op[0], &hp);
+            try store.readRealArray(om[0], &hm);
+            var lp: f64 = 0.0;
+            var lm: f64 = 0.0;
+            for (0..4) |k| {
+                lp += hp[k] * dh_ref[k];
+                lm += hm[k] * dh_ref[k];
+            }
+            const fd = (lp - lm) / (2.0 * eps);
+            const ag = if (idx < 4) du_got[idx] else dz_got[idx - 4];
+            err_fd = @max(err_fd, @abs(ag - fd));
+        }
+        if (err_fd > 1e-9) return error.M1QGluFdMismatch;
+        if (verbose) std.debug.print("  [PASS] M1.2 QHN Q-GLU Lens (auto-bwd): err_ana={e:.2} err_fd={e:.2} | slots={d}->{d} peak ({d} in-place)\n", .{ err_ana, err_fd, lrep.total_slots, lrep.peak_slots, lrep.inplace_reuses });
+    }
+
+    // M1.3. Functorial Chain Rule `R(g ∘ f) = R(g) ∘ R(f)` + Higher-Order RD.6 Schwarz Symmetry `R(R(qglu))`
+    {
+        // f(x) = rcp(1 + x*x), g(y) = exp2(log2(1 + y*y) * 0.5)  (exercises rcp, exp2, log2!)
+        var f = Graph{};
+        defer f.deinit(gpa);
+        const fx = try f.addInput(gpa, TypePool.REAL);
+        const f1 = try f.emit(gpa, .{ .const_real = 1.0 }, &.{}, TypePool.REAL);
+        const fx2 = try f.emit(gpa, .mul, &.{ fx, fx }, TypePool.REAL);
+        const fden = try f.emit(gpa, .add, &.{ f1, fx2 }, TypePool.REAL);
+        try f.addOutput(gpa, try f.emit(gpa, .rcp, &.{fden}, TypePool.REAL));
+
+        var g = Graph{};
+        defer g.deinit(gpa);
+        const gy = try g.addInput(gpa, TypePool.REAL);
+        const g1 = try g.emit(gpa, .{ .const_real = 1.0 }, &.{}, TypePool.REAL);
+        const gh = try g.emit(gpa, .{ .const_real = 0.5 }, &.{}, TypePool.REAL);
+        const gy2 = try g.emit(gpa, .mul, &.{ gy, gy }, TypePool.REAL);
+        const gp = try g.emit(gpa, .add, &.{ g1, gy2 }, TypePool.REAL);
+        const gl = try g.emit(gpa, .log2, &.{gp}, TypePool.REAL);
+        const gs = try g.emit(gpa, .mul, &.{ gh, gl }, TypePool.REAL);
+        try g.addOutput(gpa, try g.emit(gpa, .exp2, &.{gs}, TypePool.REAL));
+
+        var fg = try Graph.compose(gpa, &f, &g);
+        defer fg.deinit(gpa);
+        var r_fg = try diff.diffGraph(gpa, &tp, &fg);
+        defer r_fg.deinit(gpa);
+        var r_f = try diff.diffGraph(gpa, &tp, &f);
+        defer r_f.deinit(gpa);
+        var r_g = try diff.diffGraph(gpa, &tp, &g);
+        defer r_g.deinit(gpa);
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const xv = try store.put(gpa, .{ .real = 0.73 });
+        const dzv = try store.put(gpa, .{ .real = -1.4 });
+        const o_comp = try eval.evalGraph(gpa, &store, &r_fg, &.{ xv, dzv });
+        defer gpa.free(o_comp);
+        const o_f0 = try eval.evalGraph(gpa, &store, &f, &.{xv});
+        defer gpa.free(o_f0);
+        const o_rg = try eval.evalGraph(gpa, &store, &r_g, &.{ o_f0[0], dzv });
+        defer gpa.free(o_rg);
+        const o_rf = try eval.evalGraph(gpa, &store, &r_f, &.{ xv, o_rg[1] });
+        defer gpa.free(o_rf);
+        const chain_err = @abs(store.get(o_comp[1]).real - store.get(o_rf[1]).real);
+        if (chain_err > 1e-15) return error.M1ChainRuleFailed;
+
+        // Higher-order R(R(qglu)): check exact Schwarz symmetry ∂²L/(∂u_0 ∂z_1) == ∂²L/(∂z_1 ∂u_0)!
+        var qglu = try buildQhnQGlu(gpa, &tp);
+        defer qglu.deinit(gpa);
+        var q_r1 = try diff.diffGraph(gpa, &tp, &qglu);
+        defer q_r1.deinit(gpa);
+        var q_r2 = try diff.diffGraph(gpa, &tp, &q_r1);
+        defer q_r2.deinit(gpa);
+        _ = try q_r2.validate(gpa, &tp);
+
+        const u_v = try store.putRealArray(gpa, &.{ 0.7, -0.3, 1.2, -0.5 });
+        const z_v = try store.putRealArray(gpa, &.{ -0.4, 0.8, -0.2, 0.6 });
+        const dh_v = try store.putRealArray(gpa, &.{ 0.25, -0.9, 0.45, 0.3 });
+        const z4 = try store.putRealArray(gpa, &.{ 0.0, 0.0, 0.0, 0.0 });
+        const e0 = try store.putRealArray(gpa, &.{ 1.0, 0.0, 0.0, 0.0 });
+        const e1 = try store.putRealArray(gpa, &.{ 0.0, 1.0, 0.0, 0.0 });
+
+        // Pass 1: seed d(du) = e0 -> read d_z[1] = ∂(du_0)/∂z_1
+        const h1 = try eval.evalGraph(gpa, &store, &q_r2, &.{ u_v, z_v, dh_v, z4, e0, z4 });
+        defer gpa.free(h1);
+        var h1_dz: [4]f64 = undefined;
+        try store.readRealArray(h1[4], &h1_dz);
+
+        // Pass 2: seed d(dz) = e1 -> read d_u[0] = ∂(dz_1)/∂u_0
+        const h2 = try eval.evalGraph(gpa, &store, &q_r2, &.{ u_v, z_v, dh_v, z4, z4, e1 });
+        defer gpa.free(h2);
+        var h2_du: [4]f64 = undefined;
+        try store.readRealArray(h2[3], &h2_du);
+
+        const schwarz_err = @abs(h1_dz[1] - h2_du[0]);
+        if (schwarz_err > 1e-14) return error.M1SchwarzFailed;
+        if (verbose) std.debug.print("  [PASS] M1.3 Functorial Chain & RD.6 Schwarz (R∘R(Q-GLU)): chain_err={e:.2} schwarz_err={e:.2}\n", .{ chain_err, schwarz_err });
+    }
+
+    // M1.4. Exact QHN 1D Cayley Scan Auto-BPTT Oracle (T = 16, 132 gradient params vs finite diff!)
+    {
+        const T: u32 = 16;
+        var scan_g = try buildQhnCayley1dScan(gpa, &tp, T);
+        defer scan_g.deinit(gpa);
+        var scan_lens = try diff.diffGraph(gpa, &tp, &scan_g);
+        defer scan_lens.deinit(gpa);
+        _ = try scan_lens.validate(gpa, &tp);
+
+        const h0 = [4]f64{ 0.5, -0.3, 0.4, 0.2 };
+        var xs_raw: [T][8]f64 = undefined;
+        var dys_raw: [T][4]f64 = undefined;
+        const dhT_raw = [4]f64{ 0.3, -0.7, 0.2, 0.5 };
+        for (0..T) |t| {
+            const tf: f64 = @floatFromInt(t + 1);
+            xs_raw[t] = .{
+                @sin(tf * 0.31),        @cos(tf * 0.47),       @sin(tf * 0.73),        @cos(tf * 0.19),
+                0.35 * @sin(tf * 0.53), 0.7 * @cos(tf * 0.29), -0.6 * @sin(tf * 0.41), 0.5 * @cos(tf * 0.67),
+            };
+            dys_raw[t] = .{ 0.1 * @cos(tf * 0.2), -0.2 * @sin(tf * 0.3), 0.15 * @cos(tf * 0.5), -0.1 * @sin(tf * 0.7) };
+        }
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const h0_v = try store.putRealArray(gpa, &h0);
+        const dhT_v = try store.putRealArray(gpa, &dhT_raw);
+        var x_ids: [T]eval.ValId = undefined;
+        var dy_ids: [T]eval.ValId = undefined;
+        for (0..T) |t| {
+            x_ids[t] = try store.putRealArray(gpa, &xs_raw[t]);
+            dy_ids[t] = try store.putRealArray(gpa, &dys_raw[t]);
+        }
+        const xs_v = try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &x_ids) });
+        const dys_v = try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &dy_ids) });
+
+        const lo = try eval.evalGraph(gpa, &store, &scan_lens, &.{ h0_v, xs_v, dhT_v, dys_v });
+        defer gpa.free(lo);
+        var dh0_got: [4]f64 = undefined;
+        try store.readRealArray(lo[2], &dh0_got);
+        const dxs_arr = store.get(lo[3]).array;
+
+        const eps: f64 = 1e-6;
+        var max_err: f64 = 0.0;
+        var dot_ag_fd: f64 = 0.0;
+        var n_ag: f64 = 0.0;
+        var n_fd: f64 = 0.0;
+
+        // Check dh0 (4) + every step's dx (16 * 8 = 128) = 132 exact BPTT gradients!
+        const evalLoss = struct {
+            fn go(al: std.mem.Allocator, st: *Store, sg: *const Graph, h_init: [4]f64, xs_in: *const [T][8]f64, dh_end: [4]f64, dys_in: *const [T][4]f64) !f64 {
+                const hv = try st.putRealArray(al, &h_init);
+                var xi: [T]eval.ValId = undefined;
+                for (0..T) |t| xi[t] = try st.putRealArray(al, &xs_in[t]);
+                const xv = try st.put(al, .{ .array = try al.dupe(eval.ValId, &xi) });
+                const oo = try eval.evalGraph(al, st, sg, &.{ hv, xv });
+                defer al.free(oo);
+                var hf: [4]f64 = undefined;
+                try st.readRealArray(oo[0], &hf);
+                var loss: f64 = 0.0;
+                for (0..4) |k| loss += hf[k] * dh_end[k];
+                const ys_ids = st.get(oo[1]).array;
+                for (0..T) |t| {
+                    var yt: [4]f64 = undefined;
+                    try st.readRealArray(ys_ids[t], &yt);
+                    for (0..4) |k| loss += yt[k] * dys_in[t][k];
+                }
+                return loss;
+            }
+        }.go;
+
+        for (0..4) |k| {
+            var hp = h0;
+            var hm = h0;
+            hp[k] += eps;
+            hm[k] -= eps;
+            const fd = (try evalLoss(gpa, &store, &scan_g, hp, &xs_raw, dhT_raw, &dys_raw) - try evalLoss(gpa, &store, &scan_g, hm, &xs_raw, dhT_raw, &dys_raw)) / (2.0 * eps);
+            const ag = dh0_got[k];
+            max_err = @max(max_err, @abs(ag - fd));
+            dot_ag_fd += ag * fd;
+            n_ag += ag * ag;
+            n_fd += fd * fd;
+        }
+        for (0..T) |t| {
+            var dxt_got: [8]f64 = undefined;
+            try store.readRealArray(dxs_arr[t], &dxt_got);
+            for (0..8) |c| {
+                xs_raw[t][c] += eps;
+                const lp = try evalLoss(gpa, &store, &scan_g, h0, &xs_raw, dhT_raw, &dys_raw);
+                xs_raw[t][c] -= 2.0 * eps;
+                const lm = try evalLoss(gpa, &store, &scan_g, h0, &xs_raw, dhT_raw, &dys_raw);
+                xs_raw[t][c] += eps;
+                const fd = (lp - lm) / (2.0 * eps);
+                const ag = dxt_got[c];
+                max_err = @max(max_err, @abs(ag - fd));
+                dot_ag_fd += ag * fd;
+                n_ag += ag * ag;
+                n_fd += fd * fd;
+            }
+        }
+        const cos = dot_ag_fd / (@sqrt(n_ag) * @sqrt(n_fd));
+        if (max_err > 1e-8 or cos < 0.9999999999) return error.M1CayleyBpttFailed;
+        if (verbose) std.debug.print("  [PASS] M1.4 QHN 1D Cayley Auto-BPTT (T=16, 132 grads): cos={d:.12} max_err={e:.2}\n", .{ cos, max_err });
+    }
+
+    // M1.5. Exact Zero-Noise Cross-Tile 1D RTRL (`T(Tile 1) + R(Tile 2) == R(Full 2C)` to 1e-14!)
+    {
+        const C: u32 = 8;
+        var tile_g = try buildQhnCayley1dScan(gpa, &tp, C);
+        defer tile_g.deinit(gpa);
+        var full_g = try buildQhnCayley1dScan(gpa, &tp, 2 * C);
+        defer full_g.deinit(gpa);
+
+        var tile_jvp = try diff.jvpGraph(gpa, &tp, &tile_g);
+        defer tile_jvp.deinit(gpa);
+        var tile_bwd = try diff.diffGraph(gpa, &tp, &tile_g);
+        defer tile_bwd.deinit(gpa);
+        var full_bwd = try diff.diffGraph(gpa, &tp, &full_g);
+        defer full_bwd.deinit(gpa);
+
+        // Shared write-projection weight θ ∈ R^4 driving `u_t = θ * s_t` across Tile 1 [0..C) and Tile 2 [C..2C).
+        const h0 = [4]f64{ 0.4, -0.5, 0.3, 0.6 };
+        const theta = [4]f64{ 0.8, -0.4, 0.5, -0.7 };
+        const dh_end = [4]f64{ 0.6, 0.2, -0.5, 0.9 };
+        var s_seq: [2 * C]f64 = undefined;
+        var xs_all: [2 * C][8]f64 = undefined;
+        for (0..2 * C) |t| {
+            const tf: f64 = @floatFromInt(t + 1);
+            s_seq[t] = @sin(tf * 0.43) + 0.3 * @cos(tf * 0.21);
+            xs_all[t] = .{
+                theta[0] * s_seq[t],    theta[1] * s_seq[t],   theta[2] * s_seq[t],    theta[3] * s_seq[t],
+                0.25 * @sin(tf * 0.37), 0.6 * @cos(tf * 0.29), -0.5 * @sin(tf * 0.41), 0.4 * @cos(tf * 0.53),
+            };
+        }
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const h0_v = try store.putRealArray(gpa, &h0);
+        const dh_end_v = try store.putRealArray(gpa, &dh_end);
+        const z4 = try store.putRealArray(gpa, &.{ 0.0, 0.0, 0.0, 0.0 });
+
+        // Reference: Full 2C-step BPTT (`L = <dh_end, h_{2C}>`, zero intermediate `dy_t`).
+        var x_all_ids: [2 * C]eval.ValId = undefined;
+        var dy_all_ids: [2 * C]eval.ValId = undefined;
+        for (0..2 * C) |t| {
+            x_all_ids[t] = try store.putRealArray(gpa, &xs_all[t]);
+            dy_all_ids[t] = z4;
+        }
+        const f_out = try eval.evalGraph(gpa, &store, &full_bwd, &.{
+            h0_v,
+            try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &x_all_ids) }),
+            dh_end_v,
+            try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &dy_all_ids) }),
+        });
+        defer gpa.free(f_out);
+        var dtheta_full = [4]f64{ 0, 0, 0, 0 };
+        const full_dxs = store.get(f_out[3]).array;
+        for (0..2 * C) |t| {
+            var dxt: [8]f64 = undefined;
+            try store.readRealArray(full_dxs[t], &dxt);
+            for (0..4) |k| dtheta_full[k] += dxt[k] * s_seq[t];
+        }
+
+        // Cross-Tile Zero-Noise RTRL:
+        // 1. Tile 1 forward tangent pushforward `Z_C[:, k] = ∂h_C / ∂θ_k` via `T(tile_g)` (ZERO Tile-1 activations kept!).
+        var x1_ids: [C]eval.ValId = undefined;
+        for (0..C) |t| x1_ids[t] = try store.putRealArray(gpa, &xs_all[t]);
+        const x1_v = try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &x1_ids) });
+
+        var h_mid_v: eval.ValId = undefined;
+        var Z_mid: [4][4]f64 = undefined; // Z_mid[k] = ∂h_C / ∂θ_k ∈ R^4
+        for (0..4) |k| {
+            var tx1_ids: [C]eval.ValId = undefined;
+            for (0..C) |t| {
+                var tx = [8]f64{ 0, 0, 0, 0, 0, 0, 0, 0 };
+                tx[k] = s_seq[t];
+                tx1_ids[t] = try store.putRealArray(gpa, &tx);
+            }
+            const j_out = try eval.evalGraph(gpa, &store, &tile_jvp, &.{
+                h0_v,
+                x1_v,
+                z4,
+                try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &tx1_ids) }),
+            });
+            defer gpa.free(j_out);
+            h_mid_v = j_out[0];
+            try store.readRealArray(j_out[2], &Z_mid[k]);
+        }
+
+        // 2. Tile 2 local BPTT via `R(tile_g)` starting from `h_mid` -> `(dh_mid, dx2[0..C])`.
+        var x2_ids: [C]eval.ValId = undefined;
+        var dy2_ids: [C]eval.ValId = undefined;
+        for (0..C) |t| {
+            x2_ids[t] = try store.putRealArray(gpa, &xs_all[C + t]);
+            dy2_ids[t] = z4;
+        }
+        const t2_out = try eval.evalGraph(gpa, &store, &tile_bwd, &.{
+            h_mid_v,
+            try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &x2_ids) }),
+            dh_end_v,
+            try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &dy2_ids) }),
+        });
+        defer gpa.free(t2_out);
+        var dh_mid: [4]f64 = undefined;
+        try store.readRealArray(t2_out[2], &dh_mid);
+        const t2_dxs = store.get(t2_out[3]).array;
+
+        // 3. Combine: dθ_rtrl[k] = <dh_mid, Z_mid[k]> (cross-tile!) + Σ_{t ∈ Tile 2} dxt[k] * s_t
+        var dtheta_rtrl = [4]f64{ 0, 0, 0, 0 };
+        for (0..4) |k| {
+            for (0..4) |j| dtheta_rtrl[k] += dh_mid[j] * Z_mid[k][j];
+        }
+        for (0..C) |t| {
+            var dxt: [8]f64 = undefined;
+            try store.readRealArray(t2_dxs[t], &dxt);
+            for (0..4) |k| dtheta_rtrl[k] += dxt[k] * s_seq[C + t];
+        }
+
+        var rtrl_err: f64 = 0.0;
+        var r_dot: f64 = 0.0;
+        var r_na: f64 = 0.0;
+        var r_nb: f64 = 0.0;
+        for (0..4) |k| {
+            rtrl_err = @max(rtrl_err, @abs(dtheta_rtrl[k] - dtheta_full[k]));
+            r_dot += dtheta_rtrl[k] * dtheta_full[k];
+            r_na += dtheta_rtrl[k] * dtheta_rtrl[k];
+            r_nb += dtheta_full[k] * dtheta_full[k];
+        }
+        const rtrl_cos = r_dot / (@sqrt(r_na) * @sqrt(r_nb));
+        if (rtrl_err > 1e-13) return error.M1RtrlMismatch;
+        if (verbose) std.debug.print("  [PASS] M1.5 Exact Cross-Tile 1D RTRL (T(Tile1)+R(Tile2)==R(2C)): cos={d:.15} max_err={e:.2}\n", .{ rtrl_cos, rtrl_err });
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0+M1 COMPLETE] All 10 categorical & QHN oracle gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0 categorical proofs and QHN oracles" {
+test "milestone 0+1 categorical proofs, autodiff, and QHN oracles" {
     try runVerify(std.testing.allocator, false);
 }

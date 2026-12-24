@@ -20,6 +20,7 @@ pub const SubGraphId = u32;
 
 pub const Op = union(enum) {
     // Literals & Casts
+    const_unit,
     const_real: f64,
     const_bits: u64,
     cast_bits_to_real,
@@ -250,6 +251,10 @@ pub const Graph = struct {
     ) ValidateError!void {
         const wt = self.wires.items;
         switch (op) {
+            .const_unit => {
+                if (ins.len != 0 or outs.len != 1) return error.ArityMismatch;
+                if (wt[outs[0]] != TypePool.UNIT) return error.TypeMismatch;
+            },
             .const_real => {
                 if (ins.len != 0 or outs.len != 1) return error.ArityMismatch;
                 if (wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
@@ -476,5 +481,78 @@ pub const Graph = struct {
         }
 
         return .{ .total_slots = total_slots, .peak_slots = peak_slots, .inplace_reuses = inplace_reuses };
+    }
+
+    /// Deep-clones a Graph (including all nested sub-graphs).
+    pub fn clone(self: *const Graph, gpa: std.mem.Allocator) !Graph {
+        var out = Graph{};
+        errdefer out.deinit(gpa);
+        try out.inputs.appendSlice(gpa, self.inputs.items);
+        try out.outputs.appendSlice(gpa, self.outputs.items);
+        try out.wires.appendSlice(gpa, self.wires.items);
+        try out.nodes.appendSlice(gpa, self.nodes.items);
+        try out.in_wires.appendSlice(gpa, self.in_wires.items);
+        try out.out_wires.appendSlice(gpa, self.out_wires.items);
+        for (self.sub_graphs.items) |*sg| {
+            try out.sub_graphs.append(gpa, try sg.clone(gpa));
+        }
+        return out;
+    }
+
+    /// Inlines `src` into `self` by wiring `src.inputs` to `mapped_inputs`; returns newly emitted output wires.
+    pub fn inlineGraph(self: *Graph, gpa: std.mem.Allocator, src: *const Graph, mapped_inputs: []const Wire) ![]Wire {
+        std.debug.assert(mapped_inputs.len == src.inputs.items.len);
+        const sg_off: u32 = @intCast(self.sub_graphs.items.len);
+        for (src.sub_graphs.items) |*sg| {
+            try self.sub_graphs.append(gpa, try sg.clone(gpa));
+        }
+
+        const wmap = try gpa.alloc(Wire, src.wires.items.len);
+        defer gpa.free(wmap);
+        for (src.inputs.items, 0..) |sw, i| wmap[sw] = mapped_inputs[i];
+
+        var tmp_in: std.ArrayList(Wire) = .empty;
+        defer tmp_in.deinit(gpa);
+        var tmp_out_ty: std.ArrayList(TypeId) = .empty;
+        defer tmp_out_ty.deinit(gpa);
+
+        for (src.nodes.items) |n| {
+            tmp_in.clearRetainingCapacity();
+            tmp_out_ty.clearRetainingCapacity();
+            for (src.nodeInputs(n)) |iw| try tmp_in.append(gpa, wmap[iw]);
+            for (src.nodeOutputs(n)) |ow| try tmp_out_ty.append(gpa, src.wires.items[ow]);
+            var op = n.op;
+            switch (op) {
+                .branch => |*b| {
+                    b.left += sg_off;
+                    b.right += sg_off;
+                },
+                .loop_sum => |*l| l.step += sg_off,
+                .scan => |*s| s.step += sg_off,
+                else => {},
+            }
+            const new_outs = try self.emitMulti(gpa, op, tmp_in.items, tmp_out_ty.items);
+            for (src.nodeOutputs(n), 0..) |ow, i| wmap[ow] = new_outs[i];
+        }
+
+        const res = try gpa.alloc(Wire, src.outputs.items.len);
+        for (src.outputs.items, 0..) |ow, i| res[i] = wmap[ow];
+        return res;
+    }
+
+    /// Categorical sequential composition `f ; g` (plugs outputs of `f` into inputs of `g`).
+    pub fn compose(gpa: std.mem.Allocator, f: *const Graph, g: *const Graph) !Graph {
+        std.debug.assert(f.outputs.items.len == g.inputs.items.len);
+        var out = Graph{};
+        errdefer out.deinit(gpa);
+        const f_ins = try gpa.alloc(Wire, f.inputs.items.len);
+        defer gpa.free(f_ins);
+        for (f.inputs.items, 0..) |w, i| f_ins[i] = try out.addInput(gpa, f.wires.items[w]);
+        const mid = try out.inlineGraph(gpa, f, f_ins);
+        defer gpa.free(mid);
+        const final_outs = try out.inlineGraph(gpa, g, mid);
+        defer gpa.free(final_outs);
+        for (final_outs) |ow| try out.addOutput(gpa, ow);
+        return out;
     }
 };

@@ -85,6 +85,7 @@ pub fn evalGraph(
         const ins = g.nodeInputs(n);
         const outs = g.nodeOutputs(n);
         switch (n.op) {
+            .const_unit => wvals[outs[0]] = try store.put(gpa, .unit),
             .const_real => |c| wvals[outs[0]] = try store.put(gpa, .{ .real = c }),
             .const_bits => |c| wvals[outs[0]] = try store.put(gpa, .{ .bits = c }),
             .cast_bits_to_real => wvals[outs[0]] = try store.put(gpa, .{ .real = @floatFromInt(store.get(wvals[ins[0]]).bits) }),

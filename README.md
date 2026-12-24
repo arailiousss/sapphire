@@ -21,7 +21,7 @@ $$\mathcal{D} \;\hookrightarrow\; \mathcal{C} \;\underset{U}{\overset{F}{\rightl
 ## Roadmap
 
 - [x] **Milestone 0:** Irreducible Type Universe (`src/types.zig`), Linear Circuit Graph IR + Static Memory Planner (`src/graph.zig`), Exact CPU Reference Functor (`src/eval.zig`), formal witnesses for Theorems 1–5, and QHN `Q-GLU` + `1D` Cayley `Scan` exact oracles.
-- [ ] **Milestone 1:** Tape-free Reverse Derivative functor $\mathbf{R}: \mathcal{D} \to \mathbf{Lens}(\mathcal{D})$ (`src/diff.zig`) verified against finite differences & QHN `Gate 1` (`Q-GLU`, `1D` Cayley BPTT & `Z_1D` RTRL).
+- [x] **Milestone 1:** Tape-free Reverse Derivative functor $\mathbf{R}: \mathcal{D} \to \mathbf{Lens}(\mathcal{D})$ & Forward Tangent / RTRL functor $\mathbf{T}: \mathcal{D} \to \mathcal{D}$ (`src/diff.zig`), verified against finite differences, functorial chain rule, higher-order RD.6 Schwarz symmetry (`R∘R`), QHN `Q-GLU` exact adjoint, `1D` Cayley BPTT, and exact cross-tile zero-noise `1D` RTRL.
 - [ ] **Milestone 2:** Equational rewrite engine (fusion, dead-wire, symmetric `SYRK`, rematerialization) + direct `sm_120a`/`sm_86` `.ptx` backend (`0` spills).
 - [ ] **Milestone 3:** Bijective surface equation syntax (`.sph`) + higher-order closures (`⊸`) + full QHN compilation.
 - [ ] **Milestone 4:** Native CPU backend + core stdlib + self-hosting.
