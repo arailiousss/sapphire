@@ -191,6 +191,138 @@ fn ld_xmm0_slot(st: Buf, slot: Bits) -> Buf { emit_xmm_slot(st, 16, 0, slot) }
 fn ld_xmm1_slot(st: Buf, slot: Bits) -> Buf { emit_xmm_slot(st, 16, 8, slot) }
 fn st_xmm0_slot(st: Buf, slot: Bits) -> Buf { emit_xmm_slot(st, 17, 0, slot) }
 
+fn parse_imm_lit(st: Buf, k: Bits) -> (Buf, Bits) {
+    (st1, ti) = advance_tok(st)
+    (st2, _, off, len) = tok_info(st1, ti)
+    match k == 3 {
+        left(_) => tok_char_val(st2, off, len),
+        right(_) => tok_int_val(st2, off, len)
+    }
+}
+
+fn emit_rax_add_imm(st: Buf, v: Bits) -> Buf {
+    match v == 0 {
+        left(_) => st,
+        right(_) => match v == 1 {
+            left(_) => emit3(st, 72, 255, 192),
+            right(_) => match v < 128 {
+                left(_) => emit4(st, 72, 131, 192, v),
+                right(_) => match v < 2147483648 {
+                    left(_) => emit_u32(emit2(st, 72, 5), v),
+                    right(_) => emit3(emit_u64(emit2(st, 72, 185), v), 72, 1, 200)
+                }
+            }
+        }
+    }
+}
+
+fn emit_rax_sub_imm(st: Buf, v: Bits) -> Buf {
+    match v == 0 {
+        left(_) => st,
+        right(_) => match v == 1 {
+            left(_) => emit3(st, 72, 255, 200),
+            right(_) => match v < 128 {
+                left(_) => emit4(st, 72, 131, 232, v),
+                right(_) => match v < 2147483648 {
+                    left(_) => emit_u32(emit2(st, 72, 45), v),
+                    right(_) => emit3(emit_u64(emit2(st, 72, 185), v), 72, 41, 200)
+                }
+            }
+        }
+    }
+}
+
+fn emit_rax_cmp_imm(st: Buf, v: Bits, is_eq: Bits) -> Buf {
+    use_test = match is_eq == 1 { left(_) => match v == 0 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+    match use_test == 1 {
+        left(_) => emit3(st, 72, 133, 192),
+        right(_) => match v < 128 {
+            left(_) => emit4(st, 72, 131, 248, v),
+            right(_) => match v < 2147483648 {
+                left(_) => emit_u32(emit2(st, 72, 61), v),
+                right(_) => emit3(emit_u64(emit2(st, 72, 185), v), 72, 57, 200)
+            }
+        }
+    }
+}
+
+fn emit_rax_mul_imm(st: Buf, v: Bits) -> Buf {
+    match v == 2 {
+        left(_) => emit3(st, 72, 209, 224),
+        right(_) => match v == 4 {
+            left(_) => emit4(st, 72, 193, 224, 2),
+            right(_) => match v == 8 {
+                left(_) => emit4(st, 72, 193, 224, 3),
+                right(_) => match v == 16 {
+                    left(_) => emit4(st, 72, 193, 224, 4),
+                    right(_) => match v < 128 {
+                        left(_) => emit4(st, 72, 107, 192, v),
+                        right(_) => match v < 2147483648 {
+                            left(_) => emit_u32(emit3(st, 72, 105, 192), v),
+                            right(_) => emit4(emit_u64(emit2(st, 72, 185), v), 72, 15, 175, 193)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_rax_div_imm(st: Buf, v: Bits) -> Buf {
+    match v == 2 {
+        left(_) => emit3(st, 72, 209, 232),
+        right(_) => match v == 4 {
+            left(_) => emit4(st, 72, 193, 232, 2),
+            right(_) => match v == 8 {
+                left(_) => emit4(st, 72, 193, 232, 3),
+                right(_) => match v == 16 {
+                    left(_) => emit4(st, 72, 193, 232, 4),
+                    right(_) => match v == 32 {
+                        left(_) => emit4(st, 72, 193, 232, 5),
+                        right(_) => match v == 64 {
+                            left(_) => emit4(st, 72, 193, 232, 6),
+                            right(_) => {
+                                s0 = match shr(v, 32) == 0 {
+                                    left(_) => emit_u32(emit_u8(st, 185), v),
+                                    right(_) => emit_u64(emit2(st, 72, 185), v)
+                                }
+                                emit3(emit3(s0, 72, 49, 210), 72, 247, 241)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_load_buf_imm(st: Buf, b_slot: Bits, idx: Bits) -> (Buf, Bits) {
+    (st1, v_slot) = alloc_slots(st, 1)
+    st2 = ld_rax_slot(st1, b_slot)
+    off = idx * 8
+    st3 = match off == 0 {
+        left(_) => emit3(st2, 72, 139, 0),
+        right(_) => match off < 128 {
+            left(_) => emit4(st2, 72, 139, 64, off),
+            right(_) => emit_u32(emit3(st2, 72, 139, 128), off)
+        }
+    }
+    (st_rax_slot(st3, v_slot), v_slot)
+}
+
+fn emit_store_buf_imm(st: Buf, b_slot: Bits, idx: Bits, v_slot: Bits) -> Buf {
+    st1 = ld_rax_slot(st, b_slot)
+    st2 = ld_rdx_slot(st1, v_slot)
+    off = idx * 8
+    match off == 0 {
+        left(_) => emit3(st2, 72, 137, 16),
+        right(_) => match off < 128 {
+            left(_) => emit4(st2, 72, 137, 80, off),
+            right(_) => emit_u32(emit3(st2, 72, 137, 144), off)
+        }
+    }
+}
+
 fn mov_rax_imm64(st: Buf, v: Bits) -> Buf {
     match v == 0 {
         left(_) => emit2(st, 49, 192),
@@ -1248,32 +1380,100 @@ fn compile_call_multi(st: Buf, noff: Bits, nlen: Bits) -> Buf {
     (st0, bid0) = classify_builtin(st, noff, nlen)
     match 20 < bid0 {
         left(_) => compile_str_sugar(st0, match bid0 == 22 { left(_) => 1, right(_) => 0 }),
-        right(_) => {
-            (st1, _) = expect_tok(st0, 20)
-            (st2, arg_base) = load_buf(st1, 16)
-            (st3, nk) = peek_kind(st2)
-            st4 = match nk == 21 {
-                left(_) => st3,
-                right(_) => parse_arg_list_tail(st3)
-            }
-            (st5, _) = expect_tok(st4, 21)
-            (st6, arg_end) = load_buf(st5, 16)
-            st7 = match 0 < bid0 {
-                left(_) => emit_builtin_call(st6, bid0, arg_base),
-                right(_) => {
-                    (s0, fid) = find_fn(st6, noff, nlen)
-                    match fid == 999999 {
-                        left(_) => {
-                            s1 = set_err(s0, 21)
-                            s2 = store_buf(s1, 860000, 0)
-                            s3 = store_buf(s2, 860001, 1)
-                            store_buf(s3, 15, 1)
-                        },
-                        right(_) => emit_user_call_to_retbuf(s0, fid, arg_base, arg_end)
+        right(_) => match bid0 == 5 {
+            left(_) => {
+                // Fast constant-index `load_buf(b, imm)` -> single `mov rax, [rax + imm*8]`!
+                (u0, _) = expect_tok(st0, 20)
+                (u1, bs, _) = compile_expr_single(u0, 0)
+                (u2, _) = expect_tok(u1, 26)
+                (u3, k0) = peek_kind(u2)
+                (u4, k1) = peek_at_kind(u3, 1)
+                is_imm = match k0 == 2 { left(_) => match k1 == 21 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+                (u5, vs) = match is_imm == 1 {
+                    left(_) => {
+                        (v0, iv) = parse_imm_lit(u4, 2)
+                        match iv < 268435456 {
+                            left(_) => emit_load_buf_imm(v0, bs, iv),
+                            right(_) => {
+                                (v1, islot) = alloc_slots(v0, 1)
+                                emit_load_buf(st_rax_slot(mov_rax_imm64(v1, iv), islot), bs, islot, 0)
+                            }
+                        }
+                    },
+                    right(_) => {
+                        (v0, islot, _) = compile_expr_single(u4, 0)
+                        emit_load_buf(v0, bs, islot, 0)
                     }
                 }
+                (u6, _) = expect_tok(u5, 21)
+                u7 = store_buf(u6, 860000, bs)
+                u8 = store_buf(u7, 860001, 3)
+                u9 = store_buf(u8, 860002, vs)
+                u10 = store_buf(u9, 860003, 1)
+                store_buf(u10, 15, 2)
+            },
+            right(_) => match bid0 == 7 {
+                left(_) => {
+                    // Fast constant-index `store_buf(b, imm, val)` -> single `mov [rax + imm*8], rdx`!
+                    (u0, _) = expect_tok(st0, 20)
+                    (u1, bs, _) = compile_expr_single(u0, 0)
+                    (u2, _) = expect_tok(u1, 26)
+                    (u3, k0) = peek_kind(u2)
+                    (u4, k1) = peek_at_kind(u3, 1)
+                    is_imm = match k0 == 2 { left(_) => match k1 == 26 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+                    u5 = match is_imm == 1 {
+                        left(_) => {
+                            (v0, iv) = parse_imm_lit(u4, 2)
+                            (v1, _) = expect_tok(v0, 26)
+                            (v2, vs, _) = compile_expr_single(v1, 0)
+                            match iv < 268435456 {
+                                left(_) => emit_store_buf_imm(v2, bs, iv, vs),
+                                right(_) => {
+                                    (v3, islot) = alloc_slots(v2, 1)
+                                    emit_store_buf(st_rax_slot(mov_rax_imm64(v3, iv), islot), bs, islot, vs, 0)
+                                }
+                            }
+                        },
+                        right(_) => {
+                            (v0, islot, _) = compile_expr_single(u4, 0)
+                            (v1, _) = expect_tok(v0, 26)
+                            (v2, vs, _) = compile_expr_single(v1, 0)
+                            emit_store_buf(v2, bs, islot, vs, 0)
+                        }
+                    }
+                    (u6, _) = expect_tok(u5, 21)
+                    u7 = store_buf(u6, 860000, bs)
+                    u8 = store_buf(u7, 860001, 3)
+                    store_buf(u8, 15, 1)
+                },
+                right(_) => {
+                    (st1, _) = expect_tok(st0, 20)
+                    (st2, arg_base) = load_buf(st1, 16)
+                    (st3, nk) = peek_kind(st2)
+                    st4 = match nk == 21 {
+                        left(_) => st3,
+                        right(_) => parse_arg_list_tail(st3)
+                    }
+                    (st5, _) = expect_tok(st4, 21)
+                    (st6, arg_end) = load_buf(st5, 16)
+                    st7 = match 0 < bid0 {
+                        left(_) => emit_builtin_call(st6, bid0, arg_base),
+                        right(_) => {
+                            (s0, fid) = find_fn(st6, noff, nlen)
+                            match fid == 999999 {
+                                left(_) => {
+                                    s1 = set_err(s0, 21)
+                                    s2 = store_buf(s1, 860000, 0)
+                                    s3 = store_buf(s2, 860001, 1)
+                                    store_buf(s3, 15, 1)
+                                },
+                                right(_) => emit_user_call_to_retbuf(s0, fid, arg_base, arg_end)
+                            }
+                        }
+                    }
+                    store_buf(st7, 16, arg_base)
+                }
             }
-            store_buf(st7, 16, arg_base)
         }
     }
 }
@@ -1301,15 +1501,33 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st10, ty_l, ty_r, pay_slot, j_right) = match ck == 34 {
         left(_) => {
             (u0, _) = advance_tok(st3)
-            (u1, r_slot, _) = compile_add(u0, 0)
-            (u2, _) = expect_tok(u1, 24)
-            u3 = match l_ty == 5 {
+            (u1, rk0) = peek_kind(u0)
+            (u2, rk1) = peek_at_kind(u1, 1)
+            is_imm = match l_ty == 5 {
+                left(_) => 0,
+                right(_) => match rk1 == 24 {
+                    left(_) => match rk0 == 2 { left(_) => 1, right(_) => match rk0 == 3 { left(_) => 1, right(_) => 0 } },
+                    right(_) => 0
+                }
+            }
+            u3 = match is_imm == 1 {
                 left(_) => {
-                    t0 = ld_xmm0_slot(u2, l_slot)
-                    t1 = ld_xmm1_slot(t0, r_slot)
-                    emit4(t1, 102, 15, 46, 193)
+                    (t0, iv) = parse_imm_lit(u2, rk0)
+                    (t1, _) = expect_tok(t0, 24)
+                    emit_rax_cmp_imm(ld_rax_slot(t1, l_slot), iv, 0)
                 },
-                right(_) => cmp_rax_slot(ld_rax_slot(u2, l_slot), r_slot)
+                right(_) => {
+                    (t0, r_slot, _) = compile_add(u2, 0)
+                    (t1, _) = expect_tok(t0, 24)
+                    match l_ty == 5 {
+                        left(_) => {
+                            v0 = ld_xmm0_slot(t1, l_slot)
+                            v1 = ld_xmm1_slot(v0, r_slot)
+                            emit4(v1, 102, 15, 46, 193)
+                        },
+                        right(_) => cmp_rax_slot(ld_rax_slot(t1, l_slot), r_slot)
+                    }
+                }
             }
             u4 = emit2(u3, 15, 131)
             (u5, jr) = load_buf(u4, 3)
@@ -1319,9 +1537,24 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
         right(_) => match ck == 35 {
             left(_) => {
                 (u0, _) = advance_tok(st3)
-                (u1, r_slot, _) = compile_add(u0, 0)
-                (u2, _) = expect_tok(u1, 24)
-                u3 = cmp_rax_slot(ld_rax_slot(u2, l_slot), r_slot)
+                (u1, rk0) = peek_kind(u0)
+                (u2, rk1) = peek_at_kind(u1, 1)
+                is_imm = match rk1 == 24 {
+                    left(_) => match rk0 == 2 { left(_) => 1, right(_) => match rk0 == 3 { left(_) => 1, right(_) => 0 } },
+                    right(_) => 0
+                }
+                u3 = match is_imm == 1 {
+                    left(_) => {
+                        (t0, iv) = parse_imm_lit(u2, rk0)
+                        (t1, _) = expect_tok(t0, 24)
+                        emit_rax_cmp_imm(ld_rax_slot(t1, l_slot), iv, 1)
+                    },
+                    right(_) => {
+                        (t0, r_slot, _) = compile_add(u2, 0)
+                        (t1, _) = expect_tok(t0, 24)
+                        cmp_rax_slot(ld_rax_slot(t1, l_slot), r_slot)
+                    }
+                }
                 u4 = emit2(u3, 15, 133)
                 (u5, jr) = load_buf(u4, 3)
                 u6 = emit_u32(u5, 0)
@@ -1616,44 +1849,70 @@ fn compile_mul_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
     match k == 32 {
         left(_) => {
             (st2, _) = advance_tok(st1)
-            (st3, r_slot, _) = compile_unary(st2, 0)
-            (st4, dst) = alloc_slots(st3, 1)
-            st5 = match l_ty == 5 {
+            (st3, rk) = peek_kind(st2)
+            is_imm = match l_ty == 5 {
+                left(_) => 0,
+                right(_) => match rk == 2 { left(_) => 1, right(_) => match rk == 3 { left(_) => 1, right(_) => 0 } }
+            }
+            (st4, dst) = match is_imm == 1 {
                 left(_) => {
-                    s0 = ld_xmm0_slot(st4, l_slot)
-                    s1 = ld_xmm1_slot(s0, r_slot)
-                    s2 = emit4(s1, 242, 15, 89, 193)
-                    st_xmm0_slot(s2, dst)
+                    (u0, iv) = parse_imm_lit(st3, rk)
+                    (u1, d) = alloc_slots(u0, 1)
+                    (st_rax_slot(emit_rax_mul_imm(ld_rax_slot(u1, l_slot), iv), d), d)
                 },
                 right(_) => {
-                    s0 = ld_rax_slot(st4, l_slot)
-                    s1 = imul_rax_slot(s0, r_slot)
-                    st_rax_slot(s1, dst)
+                    (u0, r_slot, _) = compile_unary(st3, 0)
+                    (u1, d) = alloc_slots(u0, 1)
+                    u2 = match l_ty == 5 {
+                        left(_) => {
+                            s0 = ld_xmm0_slot(u1, l_slot)
+                            s1 = ld_xmm1_slot(s0, r_slot)
+                            s2 = emit4(s1, 242, 15, 89, 193)
+                            st_xmm0_slot(s2, d)
+                        },
+                        right(_) => st_rax_slot(imul_rax_slot(ld_rax_slot(u1, l_slot), r_slot), d)
+                    }
+                    (u2, d)
                 }
             }
-            compile_mul_tail(st5, dst, l_ty)
+            compile_mul_tail(st4, dst, l_ty)
         },
         right(_) => match k == 33 {
             left(_) => {
                 (st2, _) = advance_tok(st1)
-                (st3, r_slot, _) = compile_unary(st2, 0)
-                (st4, dst) = alloc_slots(st3, 1)
-                st5 = match l_ty == 5 {
+                (st3, rk) = peek_kind(st2)
+                is_imm = match l_ty == 5 {
+                    left(_) => 0,
+                    right(_) => match rk == 2 { left(_) => 1, right(_) => match rk == 3 { left(_) => 1, right(_) => 0 } }
+                }
+                (st4, dst) = match is_imm == 1 {
                     left(_) => {
-                        s0 = ld_xmm0_slot(st4, l_slot)
-                        s1 = ld_xmm1_slot(s0, r_slot)
-                        s2 = emit4(s1, 242, 15, 94, 193)
-                        st_xmm0_slot(s2, dst)
+                        (u0, iv) = parse_imm_lit(st3, rk)
+                        (u1, d) = alloc_slots(u0, 1)
+                        (st_rax_slot(emit_rax_div_imm(ld_rax_slot(u1, l_slot), iv), d), d)
                     },
                     right(_) => {
-                        s0 = ld_rax_slot(st4, l_slot)
-                        s1 = ld_rcx_slot(s0, r_slot)
-                        s2 = emit3(s1, 72, 49, 210)
-                        s3 = emit3(s2, 72, 247, 241)
-                        st_rax_slot(s3, dst)
+                        (u0, r_slot, _) = compile_unary(st3, 0)
+                        (u1, d) = alloc_slots(u0, 1)
+                        u2 = match l_ty == 5 {
+                            left(_) => {
+                                s0 = ld_xmm0_slot(u1, l_slot)
+                                s1 = ld_xmm1_slot(s0, r_slot)
+                                s2 = emit4(s1, 242, 15, 94, 193)
+                                st_xmm0_slot(s2, d)
+                            },
+                            right(_) => {
+                                s0 = ld_rax_slot(u1, l_slot)
+                                s1 = ld_rcx_slot(s0, r_slot)
+                                s2 = emit3(s1, 72, 49, 210)
+                                s3 = emit3(s2, 72, 247, 241)
+                                st_rax_slot(s3, d)
+                            }
+                        }
+                        (u2, d)
                     }
                 }
-                compile_mul_tail(st5, dst, l_ty)
+                compile_mul_tail(st4, dst, l_ty)
             },
             right(_) => (st1, l_slot, l_ty)
         }
@@ -1670,19 +1929,42 @@ fn compile_add_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
     match k == 30 {
         left(_) => {
             (st2, _) = advance_tok(st1)
-            (st3, r_slot, _) = compile_mul(st2, 0)
-            (st4, dst) = alloc_slots(st3, 1)
-            st5 = match l_ty == 5 {
+            (st3, rk0) = peek_kind(st2)
+            (st4, rk1) = peek_at_kind(st3, 1)
+            is_imm = match l_ty == 5 {
+                left(_) => 0,
+                right(_) => match rk1 == 32 {
+                    left(_) => 0,
+                    right(_) => match rk1 == 33 {
+                        left(_) => 0,
+                        right(_) => match rk0 == 2 { left(_) => 1, right(_) => match rk0 == 3 { left(_) => 1, right(_) => 0 } }
+                    }
+                }
+            }
+            (st5, dst) = match is_imm == 1 {
                 left(_) => {
-                    s0 = ld_xmm0_slot(st4, l_slot)
-                    s1 = ld_xmm1_slot(s0, r_slot)
-                    s2 = emit4(s1, 242, 15, 88, 193)
-                    st_xmm0_slot(s2, dst)
+                    (u0, iv) = parse_imm_lit(st4, rk0)
+                    match iv == 0 {
+                        left(_) => (u0, l_slot),
+                        right(_) => {
+                            (u1, d) = alloc_slots(u0, 1)
+                            (st_rax_slot(emit_rax_add_imm(ld_rax_slot(u1, l_slot), iv), d), d)
+                        }
+                    }
                 },
                 right(_) => {
-                    s0 = ld_rax_slot(st4, l_slot)
-                    s1 = add_rax_slot(s0, r_slot)
-                    st_rax_slot(s1, dst)
+                    (u0, r_slot, _) = compile_mul(st4, 0)
+                    (u1, d) = alloc_slots(u0, 1)
+                    u2 = match l_ty == 5 {
+                        left(_) => {
+                            s0 = ld_xmm0_slot(u1, l_slot)
+                            s1 = ld_xmm1_slot(s0, r_slot)
+                            s2 = emit4(s1, 242, 15, 88, 193)
+                            st_xmm0_slot(s2, d)
+                        },
+                        right(_) => st_rax_slot(add_rax_slot(ld_rax_slot(u1, l_slot), r_slot), d)
+                    }
+                    (u2, d)
                 }
             }
             compile_add_tail(st5, dst, l_ty)
@@ -1690,19 +1972,42 @@ fn compile_add_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
         right(_) => match k == 31 {
             left(_) => {
                 (st2, _) = advance_tok(st1)
-                (st3, r_slot, _) = compile_mul(st2, 0)
-                (st4, dst) = alloc_slots(st3, 1)
-                st5 = match l_ty == 5 {
+                (st3, rk0) = peek_kind(st2)
+                (st4, rk1) = peek_at_kind(st3, 1)
+                is_imm = match l_ty == 5 {
+                    left(_) => 0,
+                    right(_) => match rk1 == 32 {
+                        left(_) => 0,
+                        right(_) => match rk1 == 33 {
+                            left(_) => 0,
+                            right(_) => match rk0 == 2 { left(_) => 1, right(_) => match rk0 == 3 { left(_) => 1, right(_) => 0 } }
+                        }
+                    }
+                }
+                (st5, dst) = match is_imm == 1 {
                     left(_) => {
-                        s0 = ld_xmm0_slot(st4, l_slot)
-                        s1 = ld_xmm1_slot(s0, r_slot)
-                        s2 = emit4(s1, 242, 15, 92, 193)
-                        st_xmm0_slot(s2, dst)
+                        (u0, iv) = parse_imm_lit(st4, rk0)
+                        match iv == 0 {
+                            left(_) => (u0, l_slot),
+                            right(_) => {
+                                (u1, d) = alloc_slots(u0, 1)
+                                (st_rax_slot(emit_rax_sub_imm(ld_rax_slot(u1, l_slot), iv), d), d)
+                            }
+                        }
                     },
                     right(_) => {
-                        s0 = ld_rax_slot(st4, l_slot)
-                        s1 = sub_rax_slot(s0, r_slot)
-                        st_rax_slot(s1, dst)
+                        (u0, r_slot, _) = compile_mul(st4, 0)
+                        (u1, d) = alloc_slots(u0, 1)
+                        u2 = match l_ty == 5 {
+                            left(_) => {
+                                s0 = ld_xmm0_slot(u1, l_slot)
+                                s1 = ld_xmm1_slot(s0, r_slot)
+                                s2 = emit4(s1, 242, 15, 92, 193)
+                                st_xmm0_slot(s2, d)
+                            },
+                            right(_) => st_rax_slot(sub_rax_slot(ld_rax_slot(u1, l_slot), r_slot), d)
+                        }
+                        (u2, d)
                     }
                 }
                 compile_add_tail(st5, dst, l_ty)
