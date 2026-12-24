@@ -275,13 +275,13 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     }
                 }
             },
-            .reduce_add => |len| {
-                const key = CseKey{ .tag = 8, .a = ins[0], .b = len };
+            .reduce => |r| {
+                const key = CseKey{ .tag = if (r.kind == .add) 8 else 10, .a = ins[0], .b = r.len };
                 if (ctx.cse.get(key)) |ew| {
                     wmap[orig_outs[0]] = ew;
                     continue;
                 }
-                const w = try out.emit(gpa, .{ .reduce_add = len }, ins, TypePool.REAL);
+                const w = try out.emit(gpa, .{ .reduce = r }, ins, TypePool.REAL);
                 try ctx.sync();
                 try ctx.cse.put(key, w);
                 wmap[orig_outs[0]] = w;

@@ -728,7 +728,7 @@ const Parser = struct {
                 _ = try self.expect(.rparen);
                 const xt = self.tp.get(g.wires.items[xw]);
                 if (xt != .array or xt.array.elem != TypePool.REAL) return error.TypeMismatch;
-                return g.emit(self.gpa, .{ .reduce_add = xt.array.len }, &.{xw}, TypePool.REAL);
+                return g.emit(self.gpa, .{ .reduce = .{ .kind = .add, .len = xt.array.len } }, &.{xw}, TypePool.REAL);
             },
             .kw_broadcast => {
                 _ = self.advance();
@@ -1086,11 +1086,19 @@ const Parser = struct {
             const pt = self.tp.get(g.wires.items[a[0]]);
             if (pt != .tensor) return error.TypeMismatch;
             return g.emit(self.gpa, .snd, a, pt.tensor.b);
+        } else if (std.mem.eql(u8, name, "max")) {
+            if (a.len != 1) return error.ArityMismatch;
+            const xt = self.tp.get(g.wires.items[a[0]]);
+            if (xt != .array or xt.array.elem != TypePool.REAL) return error.TypeMismatch;
+            return g.emit(self.gpa, .{ .reduce = .{ .kind = .max, .len = xt.array.len } }, a, TypePool.REAL);
         } else if (std.mem.eql(u8, name, "index")) {
             if (a.len != 2) return error.ArityMismatch;
             const at = self.tp.get(g.wires.items[a[0]]);
             if (at != .array) return error.TypeMismatch;
             return g.emit(self.gpa, .index, a, at.array.elem);
+        } else if (std.mem.eql(u8, name, "scatter_add")) {
+            if (a.len != 3) return error.ArityMismatch;
+            return g.emit(self.gpa, .scatter_add, a, g.wires.items[a[0]]);
         } else if (std.mem.eql(u8, name, "set")) {
             if (a.len != 3) return error.ArityMismatch;
             return g.emit(self.gpa, .set, a, g.wires.items[a[0]]);

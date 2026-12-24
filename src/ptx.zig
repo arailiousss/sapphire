@@ -374,14 +374,15 @@ fn emitPureBody(
     return res;
 }
 
-/// Returns the CTA block size (`256` or `32`) if `g` is a collective (`map`/`reduce_add`/`broadcast`) kernel,
-/// or `null` for standard elementwise / `Scan` kernels.
+/// Returns the CTA block size (`256` or `32`) if `g` is a 1D collective (`map`/`reduce`/`broadcast`/`max_grad`) kernel,
+/// or `null` for standard elementwise / `Scan` / `Matmul` / `Embed` kernels.
 pub fn collectiveLen(g: *const Graph) ?u32 {
     var found: ?u32 = null;
     for (g.nodes.items) |n| {
         const len: u32 = switch (n.op) {
             .map => |m| m.len,
-            .reduce_add => |l| l,
+            .reduce => |r| r.len,
+            .max_grad => |l| l,
             .broadcast => |l| l,
             else => continue,
         };
@@ -390,6 +391,41 @@ pub fn collectiveLen(g: *const Graph) ?u32 {
         } else found = len;
     }
     return found;
+}
+
+pub const EmbedPlan = struct {
+    vocab: u32,
+    dim: u32,
+    is_bwd: bool,
+};
+
+/// Detects 2D table embedding forward (`index(Mat[V,D], Bits) -> R[D]`) or its exact auto-backward `R(embed)`.
+pub fn embedPlan(tp: *const TypePool, g: *const Graph) ?EmbedPlan {
+    if (g.inputs.items.len < 2) return null;
+    const t0 = tp.get(g.wires.items[g.inputs.items[0]]);
+    if (t0 != .array) return null;
+    const row_t = tp.get(t0.array.elem);
+    if (row_t != .array or row_t.array.elem != TypePool.REAL) return null;
+    if (g.wires.items[g.inputs.items[1]] != TypePool.BITS) return null;
+
+    var has_index = false;
+    var has_scatter = false;
+    for (g.nodes.items) |n| {
+        switch (n.op) {
+            .index => has_index = true,
+            .scatter_add => has_scatter = true,
+            .const_real, .broadcast => {},
+            else => return null,
+        }
+    }
+    if (!has_index) return null;
+    if (!has_scatter and g.inputs.items.len == 2 and g.outputs.items.len == 1) {
+        return .{ .vocab = t0.array.len, .dim = row_t.array.len, .is_bwd = false };
+    }
+    if (has_scatter and g.inputs.items.len == 3 and g.outputs.items.len == 2) {
+        return .{ .vocab = t0.array.len, .dim = row_t.array.len, .is_bwd = true };
+    }
+    return null;
 }
 
 pub fn collectiveBlockDim(g: *const Graph) ?u32 {
@@ -916,8 +952,79 @@ fn emitCoalescedStore(
     }
 }
 
-/// Emits a warp/CTA-collective kernel (`1` CTA per row, `shfl.sync.bfly.b32` warp reductions)
-/// for any graph in `D` built from `map`, `reduce_add`, `broadcast`, and scalar ops!
+/// Emits a coalesced 256-thread CTA kernel (`1` CTA per token row) for 2D table embedding
+/// forward (`index(Mat[V, D], tok) -> R[D]`) and auto-backward (`R(embed)` with atomic `red.global.add.f32`).
+fn emitEmbedKernelBody(
+    gpa: std.mem.Allocator,
+    b: *PtxBody,
+    ep: EmbedPlan,
+    prec: IoPrecision,
+) PtxError!void {
+    if (ep.is_bwd and prec != .f32) return error.UnsupportedOpInPtx;
+    const eb = prec.elemBytes();
+    try b.emitFmt(gpa, "    mov.u32 %r0, %ctaid.x;\n", .{});
+    try b.emitFmt(gpa, "    mov.u32 %r2, %tid.x;\n", .{});
+    try b.emitFmt(gpa, "    ld.param.u32 %r4, [N];\n", .{});
+    try b.emitFmt(gpa, "    setp.ge.u32 %p0, %r0, %r4;\n", .{});
+    try b.emitFmt(gpa, "    @%p0 bra EXIT;\n", .{});
+
+    const rd_tokp = b.allocRd();
+    const rd_to = b.allocRd();
+    const rd_tok = b.allocRd();
+    const rd_trow = b.allocRd();
+    const rd_yrow = b.allocRd();
+    try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_1];\n", .{rd_tokp});
+    try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r0, 8;\n", .{rd_to});
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_tokp, rd_tokp, rd_to });
+    try b.emitFmt(gpa, "    ld.global.u64 %rd{d}, [%rd{d}];\n", .{ rd_tok, rd_tokp });
+    try b.emitFmt(gpa, "    mul.lo.u64 %rd{d}, %rd{d}, {d};\n", .{ rd_trow, rd_tok, @as(usize, ep.dim) * eb });
+    try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r0, {d};\n", .{ rd_yrow, @as(usize, ep.dim) * eb });
+
+    const rd_tab = b.allocRd();
+    const rd_y = b.allocRd();
+    try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_0];\n", .{rd_tab});
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_tab, rd_tab, rd_trow });
+    try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_0];\n", .{rd_y});
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_y, rd_y, rd_yrow });
+
+    var rd_dy: u32 = 0;
+    var rd_dt: u32 = 0;
+    if (ep.is_bwd) {
+        rd_dy = b.allocRd();
+        rd_dt = b.allocRd();
+        try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_2];\n", .{rd_dy});
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_dy, rd_dy, rd_yrow });
+        try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_1];\n", .{rd_dt});
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_dt, rd_dt, rd_trow });
+    }
+
+    const r_col = b.allocR();
+    const p_c = b.allocP();
+    const rd_co = b.allocRd();
+    const rd_a = b.allocRd();
+    const f_v = b.allocF();
+    try b.emitFmt(gpa, "    mov.u32 %r{d}, %r2;\n", .{r_col});
+    try b.emitFmt(gpa, "EMB_LP:\n", .{});
+    try b.emitFmt(gpa, "    setp.ge.u32 %p{d}, %r{d}, {d};\n", .{ p_c, r_col, ep.dim });
+    try b.emitFmt(gpa, "    @%p{d} bra EXIT;\n", .{p_c});
+    try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_co, r_col, eb });
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_a, rd_tab, rd_co });
+    try emitVecLoad(b, gpa, rd_a, 0, &.{f_v}, prec);
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_a, rd_y, rd_co });
+    try emitVecStore(b, gpa, rd_a, 0, &.{f_v}, prec);
+    if (ep.is_bwd) {
+        const f_dy = b.allocF();
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_a, rd_dy, rd_co });
+        try b.emitFmt(gpa, "    ld.global.f32 %f{d}, [%rd{d}];\n", .{ f_dy, rd_a });
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_a, rd_dt, rd_co });
+        try b.emitFmt(gpa, "    red.global.add.f32 [%rd{d}], %f{d};\n", .{ rd_a, f_dy });
+    }
+    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, 256;\n", .{ r_col, r_col });
+    try b.emitFmt(gpa, "    bra EMB_LP;\n", .{});
+}
+
+/// Emits a warp/CTA-collective kernel (`1` CTA per row, `shfl.sync.bfly.b32` warp sum/max reductions)
+/// for any graph in `D` built from `map`, `reduce(.add/.max)`, `max_grad`, `broadcast`, `index`, `scatter_add`, and scalar ops!
 fn emitCollectiveKernelBody(
     gpa: std.mem.Allocator,
     tp: *const TypePool,
@@ -929,6 +1036,7 @@ fn emitCollectiveKernelBody(
 ) PtxError!void {
     const eb = prec.elemBytes();
     const k_loc: u32 = len / bs;
+    const vec: u32 = if (prec == .bf16 and (k_loc % 8) == 0) 8 else if ((k_loc % 4) == 0) 4 else if (prec == .bf16 and (k_loc % 2) == 0) 2 else 1;
     const n_warps: u32 = bs / 32;
 
     // %r0 = ctaid.x (row), %r2 = tid.x (0..bs-1), %r4 = N (number of rows).
@@ -980,8 +1088,11 @@ fn emitCollectiveKernelBody(
         gpa.free(wregs);
     }
     @memset(wregs, &.{});
+    const wbits = try gpa.alloc(?u32, nw);
+    defer gpa.free(wbits);
+    @memset(wbits, null);
 
-    // Load inputs (each input is either R[len] -> k_loc regs, or scalar R -> 1 reg).
+    // Load inputs (R[len] -> k_loc regs, R -> 1 reg, Bits -> 1 u32 reg).
     for (g.inputs.items, 0..) |iw, i| {
         const ty = tp.get(g.wires.items[iw]);
         if (ty == .array and ty.array.len == len and ty.array.elem == TypePool.REAL) {
@@ -998,6 +1109,17 @@ fn emitCollectiveKernelBody(
             try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
             try emitVecLoad(b, gpa, rd_p, 0, &.{r}, prec);
             wregs[iw] = try gpa.dupe(u32, &.{r});
+        } else if (ty == .bits) {
+            const rd_p = b.allocRd();
+            const rd_o = b.allocRd();
+            const rd_v = b.allocRd();
+            const r_b = b.allocR();
+            try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_{d}];\n", .{ rd_p, i });
+            try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r0, 8;\n", .{rd_o});
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
+            try b.emitFmt(gpa, "    ld.global.u64 %rd{d}, [%rd{d}];\n", .{ rd_v, rd_p });
+            try b.emitFmt(gpa, "    cvt.u32.u64 %r{d}, %rd{d};\n", .{ r_b, rd_v });
+            wbits[iw] = r_b;
         } else return error.UnsupportedOpInPtx;
     }
 
@@ -1050,20 +1172,21 @@ fn emitCollectiveKernelBody(
                 @memset(dst, r_in);
                 wregs[outs[0]] = dst;
             },
-            .reduce_add => {
+            .reduce => |red| {
+                const op_s: []const u8 = if (red.kind == .add) "add.f32" else "max.f32";
+                const id_hex: []const u8 = if (red.kind == .add) "0f00000000" else "0fFF800000";
                 const src = wregs[ins[0]];
                 var acc = src[0];
                 for (1..k_loc) |k| {
                     const nxt = b.allocF();
-                    try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ nxt, acc, src[k] });
+                    try b.emitFmt(gpa, "    {s} %f{d}, %f{d}, %f{d};\n", .{ op_s, nxt, acc, src[k] });
                     acc = nxt;
                 }
-                // Warp butterfly reduction (`shfl.sync.bfly.b32`) across all 32 lanes!
                 for ([_]u32{ 16, 8, 4, 2, 1 }) |mask| {
                     const sh = b.allocF();
                     const nxt = b.allocF();
                     try b.emitFmt(gpa, "    shfl.sync.bfly.b32 %f{d}, %f{d}, {d}, 31, 0xffffffff;\n", .{ sh, acc, mask });
-                    try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ nxt, acc, sh });
+                    try b.emitFmt(gpa, "    {s} %f{d}, %f{d}, %f{d};\n", .{ op_s, nxt, acc, sh });
                     acc = nxt;
                 }
                 if (n_warps > 1) {
@@ -1075,14 +1198,14 @@ fn emitCollectiveKernelBody(
                     try b.emitFmt(gpa, "    bra RED_DN_{d};\n", .{lbl});
                     try b.emitFmt(gpa, "RED_W0_{d}:\n", .{lbl});
                     var wv = b.allocF();
-                    try b.emitFmt(gpa, "    mov.f32 %f{d}, 0f00000000;\n", .{wv});
+                    try b.emitFmt(gpa, "    mov.f32 %f{d}, {s};\n", .{ wv, id_hex });
                     try b.emitFmt(gpa, "    @%p{d} ld.shared.f32 %f{d}, [%r{d}];\n", .{ p_in_w, wv, r_slane });
                     var m: u32 = n_warps >> 1;
                     while (m >= 1) : (m >>= 1) {
                         const sh = b.allocF();
                         const nxt = b.allocF();
                         try b.emitFmt(gpa, "    shfl.sync.bfly.b32 %f{d}, %f{d}, {d}, 31, 0xffffffff;\n", .{ sh, wv, m });
-                        try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ nxt, wv, sh });
+                        try b.emitFmt(gpa, "    {s} %f{d}, %f{d}, %f{d};\n", .{ op_s, nxt, wv, sh });
                         wv = nxt;
                     }
                     try b.emitFmt(gpa, "    @%p{d} st.shared.f32 [smem], %f{d};\n", .{ p_tid0, wv });
@@ -1093,6 +1216,63 @@ fn emitCollectiveKernelBody(
                     acc = res_r;
                 }
                 wregs[outs[0]] = try gpa.dupe(u32, &.{acc});
+            },
+            .max_grad => {
+                const src = wregs[ins[0]];
+                const r_m = wregs[ins[1]][0];
+                const r_dz = wregs[ins[2]][0];
+                const dst = try gpa.alloc(u32, k_loc);
+                const f_z = b.allocF();
+                try b.emitFmt(gpa, "    mov.f32 %f{d}, 0f00000000;\n", .{f_z});
+                for (0..k_loc) |k| {
+                    const p_eq = b.allocP();
+                    const r_o = b.allocF();
+                    try b.emitFmt(gpa, "    setp.eq.f32 %p{d}, %f{d}, %f{d};\n", .{ p_eq, src[k], r_m });
+                    try b.emitFmt(gpa, "    selp.f32 %f{d}, %f{d}, %f{d}, %p{d};\n", .{ r_o, r_dz, f_z, p_eq });
+                    dst[k] = r_o;
+                }
+                wregs[outs[0]] = dst;
+            },
+            .index => {
+                const src = wregs[ins[0]];
+                const r_tgt = wbits[ins[1]] orelse return error.UnsupportedOpInPtx;
+                const r_col = b.allocR();
+                const r_tv = b.allocR();
+                try b.emitFmt(gpa, "    mul.lo.u32 %r{d}, %r2, {d};\n", .{ r_tv, vec });
+                for (0..k_loc) |k| {
+                    const c = @as(u32, @intCast(k)) / vec;
+                    const lv = @as(u32, @intCast(k)) % vec;
+                    const p_hit = b.allocP();
+                    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_col, r_tv, c * bs * vec + lv });
+                    try b.emitFmt(gpa, "    setp.eq.u32 %p{d}, %r{d}, %r{d};\n", .{ p_hit, r_col, r_tgt });
+                    try b.emitFmt(gpa, "    @%p{d} st.shared.f32 [smem], %f{d};\n", .{ p_hit, src[k] });
+                }
+                try b.emitFmt(gpa, "    bar.sync 0;\n", .{});
+                const r_out = b.allocF();
+                try b.emitFmt(gpa, "    ld.shared.f32 %f{d}, [smem];\n", .{r_out});
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r_out});
+            },
+            .scatter_add => {
+                const base = wregs[ins[0]];
+                const r_tgt = wbits[ins[1]] orelse return error.UnsupportedOpInPtx;
+                const r_dv = wregs[ins[2]][0];
+                const dst = try gpa.alloc(u32, k_loc);
+                const r_col = b.allocR();
+                const r_tv = b.allocR();
+                try b.emitFmt(gpa, "    mul.lo.u32 %r{d}, %r2, {d};\n", .{ r_tv, vec });
+                for (0..k_loc) |k| {
+                    const c = @as(u32, @intCast(k)) / vec;
+                    const lv = @as(u32, @intCast(k)) % vec;
+                    const p_hit = b.allocP();
+                    const r_s = b.allocF();
+                    const r_o = b.allocF();
+                    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_col, r_tv, c * bs * vec + lv });
+                    try b.emitFmt(gpa, "    setp.eq.u32 %p{d}, %r{d}, %r{d};\n", .{ p_hit, r_col, r_tgt });
+                    try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ r_s, base[k], r_dv });
+                    try b.emitFmt(gpa, "    selp.f32 %f{d}, %f{d}, %f{d}, %p{d};\n", .{ r_o, r_s, base[k], p_hit });
+                    dst[k] = r_o;
+                }
+                wregs[outs[0]] = dst;
             },
             .map => |m| {
                 const bg = &g.sub_graphs.items[m.body];
@@ -1446,6 +1626,7 @@ pub fn emitKernelPtx(
 
     const is_top_matmul = (g.nodes.items.len == 1 and g.nodes.items[0].op == .matmul);
     const is_syrk = isSymmetricSyrk(g);
+    const emb_plan = embedPlan(tp, g);
     const coll_bs = collectiveBlockDim(g);
     const scan_plan = scanPipelinePlan(tp, g);
     var smem_bytes: u32 = 0;
@@ -1455,9 +1636,11 @@ pub fn emitKernelPtx(
         if ((mm.m % 64) != 0 or (mm.n % 64) != 0 or (mm.k % 32) != 0) return error.UnsupportedOpInPtx;
         smem_bytes = 10240;
         try emitMatmulTensorCoreBody(gpa, &body, mm, io_prec, is_syrk);
+    } else if (emb_plan) |ep| {
+        try emitEmbedKernelBody(gpa, &body, ep, io_prec);
     } else if (coll_bs) |bs| {
         const len = collectiveLen(g).?;
-        if (bs > 32) smem_bytes = 32;
+        smem_bytes = 32;
         try emitCollectiveKernelBody(gpa, tp, g, &body, len, bs, io_prec);
     } else {
         // Compute thread index `idx = ctaid.x * ntid.x + tid.x`; guard `idx >= N`.

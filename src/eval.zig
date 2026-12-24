@@ -164,6 +164,14 @@ pub fn evalGraph(
                 next[@intCast(idx)] = wvals[ins[2]];
                 wvals[outs[0]] = try store.put(gpa, .{ .array = next });
             },
+            .scatter_add => {
+                const old = store.get(wvals[ins[0]]).array;
+                const idx = store.get(wvals[ins[1]]).bits;
+                if (idx >= old.len) return error.IndexOutOfBounds;
+                const next = try gpa.dupe(ValId, old);
+                next[@intCast(idx)] = try addValues(gpa, store, old[@intCast(idx)], wvals[ins[2]]);
+                wvals[outs[0]] = try store.put(gpa, .{ .array = next });
+            },
             .branch => |br| {
                 const sv = store.get(wvals[ins[0]]).sum;
                 const sub_in = try gpa.alloc(ValId, ins.len);
@@ -232,12 +240,39 @@ pub fn evalGraph(
                 }
                 for (outs, 0..) |ow, j| wvals[ow] = try store.put(gpa, .{ .array = out_arrs[j] });
             },
-            .reduce_add => |len| {
+            .reduce => |r| {
+                const elems = store.get(wvals[ins[0]]).array;
+                if (elems.len != r.len) return error.RuntimeTypeError;
+                var acc: f64 = switch (r.kind) {
+                    .add => 0.0,
+                    .max => store.get(elems[0]).real,
+                };
+                switch (r.kind) {
+                    .add => for (elems) |eid| {
+                        acc += store.get(eid).real;
+                    },
+                    .max => for (elems[1..]) |eid| {
+                        acc = @max(acc, store.get(eid).real);
+                    },
+                }
+                wvals[outs[0]] = try store.put(gpa, .{ .real = acc });
+            },
+            .max_grad => |len| {
                 const elems = store.get(wvals[ins[0]]).array;
                 if (elems.len != len) return error.RuntimeTypeError;
-                var acc: f64 = 0.0;
-                for (elems) |eid| acc += store.get(eid).real;
-                wvals[outs[0]] = try store.put(gpa, .{ .real = acc });
+                const m_val = store.get(wvals[ins[1]]).real;
+                const dz_val = store.get(wvals[ins[2]]).real;
+                const res_arr = try gpa.alloc(ValId, len);
+                var matched = false;
+                for (elems, 0..) |eid, k| {
+                    if (!matched and store.get(eid).real == m_val) {
+                        matched = true;
+                        res_arr[k] = try store.put(gpa, .{ .real = dz_val });
+                    } else {
+                        res_arr[k] = try store.put(gpa, .{ .real = 0.0 });
+                    }
+                }
+                wvals[outs[0]] = try store.put(gpa, .{ .array = res_arr });
             },
             .broadcast => |len| {
                 const v = wvals[ins[0]];
@@ -329,4 +364,24 @@ pub fn evalGraph(
     const res = try gpa.alloc(ValId, g.outputs.items.len);
     for (g.outputs.items, 0..) |ow, i| res[i] = wvals[ow];
     return res;
+}
+
+fn addValues(gpa: std.mem.Allocator, store: *Store, a: ValId, b: ValId) EvalError!ValId {
+    return switch (store.get(a)) {
+        .unit => a,
+        .real => |ra| store.put(gpa, .{ .real = ra + store.get(b).real }),
+        .pair => |pa| blk: {
+            const pb = store.get(b).pair;
+            break :blk store.put(gpa, .{ .pair = .{ try addValues(gpa, store, pa[0], pb[0]), try addValues(gpa, store, pa[1], pb[1]) } });
+        },
+        .array => |aa| blk: {
+            const ab = store.get(b).array;
+            if (aa.len != ab.len) return error.RuntimeTypeError;
+            const out = try gpa.alloc(ValId, aa.len);
+            errdefer gpa.free(out);
+            for (0..aa.len) |k| out[k] = try addValues(gpa, store, aa[k], ab[k]);
+            break :blk store.put(gpa, .{ .array = out });
+        },
+        else => error.RuntimeTypeError,
+    };
 }

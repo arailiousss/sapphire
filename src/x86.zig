@@ -526,21 +526,82 @@ fn emitGraphBody(
                 const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
                 a.patchJump(jb, lp);
             },
-            .reduce_add => |len| {
+            .reduce => |r| {
                 const s = a.allocSlots(1);
                 wslot[outs[0]] = s;
-                try a.emit(&.{ 0x66, 0x0F, 0x57, 0xC0 }); // xorpd xmm0, xmm0
+                if (r.kind == .add) {
+                    try a.emit(&.{ 0x66, 0x0F, 0x57, 0xC0 }); // xorpd xmm0, xmm0
+                } else {
+                    try a.movRaxImm64(0xFFF0000000000000); // -inf
+                    try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
+                }
                 try a.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
                 const lp = a.code.items.len;
                 try a.ldRaxIndexedR8(wslot[ins[0]]);
                 try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC8 }); // movq xmm1, rax
-                try a.emit(&.{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0, xmm1
+                if (r.kind == .add) {
+                    try a.emit(&.{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0, xmm1
+                } else {
+                    try a.emit(&.{ 0xF2, 0x0F, 0x5F, 0xC1 }); // maxsd xmm0, xmm1
+                }
                 try a.emit(&.{ 0x49, 0x83, 0xC0, 0x01 }); // add r8, 1
                 try a.emit(&.{ 0x49, 0x81, 0xF8 }); // cmp r8, len
-                try a.emitU32(len);
+                try a.emitU32(r.len);
                 const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
                 a.patchJump(jb, lp);
                 try a.stXmm0Slot(s);
+            },
+            .max_grad => |len| {
+                const base = a.allocSlots(len);
+                wslot[outs[0]] = base;
+                try a.ldXmm1Slot(wslot[ins[1]]); // m
+                try a.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
+                const lp = a.code.items.len;
+                try a.ldRaxIndexedR8(wslot[ins[0]]);
+                try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
+                try a.emit(&.{ 0x66, 0x0F, 0x2E, 0xC1 }); // ucomisd xmm0, xmm1
+                const j_ne = try a.emitJumpPlaceholder(&.{ 0x0F, 0x85 }); // jne zero
+                try a.ldRaxSlot(wslot[ins[2]]); // dz
+                const j_st = try a.emitJumpPlaceholder(&.{0xE9});
+                a.patchJump(j_ne, a.code.items.len);
+                try a.emit(&.{ 0x48, 0x31, 0xC0 }); // xor rax, rax (0.0)
+                a.patchJump(j_st, a.code.items.len);
+                try a.stRaxIndexedR8(base);
+                try a.emit(&.{ 0x49, 0x83, 0xC0, 0x01 });
+                try a.emit(&.{ 0x49, 0x81, 0xF8 });
+                try a.emitU32(len);
+                const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+                a.patchJump(jb, lp);
+            },
+            .index => {
+                const esz = slotSize(tp, g.wires.items[outs[0]]);
+                const base = a.allocSlots(esz);
+                wslot[outs[0]] = base;
+                try a.movRaxImm64(esz);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1, 0x49, 0x89, 0xC1 }); // imul rax,rcx; mov r9,rax
+                for (0..esz) |k| {
+                    try a.ldRaxIndexedR9(wslot[ins[0]] + k);
+                    try a.stRaxSlot(base + k);
+                }
+            },
+            .scatter_add => {
+                const arr_sz = slotSize(tp, g.wires.items[outs[0]]);
+                const esz = slotSize(tp, g.wires.items[ins[2]]);
+                const base = a.allocSlots(arr_sz);
+                wslot[outs[0]] = base;
+                try a.copySlots(base, wslot[ins[0]], arr_sz);
+                try a.movRaxImm64(esz);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1, 0x49, 0x89, 0xC1 }); // imul rax,rcx; mov r9,rax
+                for (0..esz) |k| {
+                    try a.ldRaxIndexedR9(base + k);
+                    try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
+                    try a.ldXmm1Slot(wslot[ins[2]] + k);
+                    try a.emit(&.{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0, xmm1
+                    try a.emit(&.{ 0x66, 0x48, 0x0F, 0x7E, 0xC0 }); // movq rax, xmm0
+                    try a.stRaxIndexedR9(base + k);
+                }
             },
             .map => |m| {
                 const bg = &g.sub_graphs.items[m.body];

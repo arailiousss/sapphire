@@ -17,6 +17,7 @@ const TypePool = types.TypePool;
 
 pub const Wire = u32;
 pub const SubGraphId = u32;
+pub const ReduceKind = enum { add, max };
 
 pub const Op = union(enum) {
     // Literals & Casts
@@ -57,15 +58,17 @@ pub const Op = union(enum) {
     unpack_array: u32, // T^N -> (T, ..., T)
     index, // (T^N, Bits) -> T
     set, // (T^N, Bits, T) -> T^N
+    scatter_add, // (T^N, Bits, T) -> T^N (exact adjoint of index in D)
 
     // Choice & Feedback (⊕, Tr_⊕, Counted Bidirectional Multi-Array Scan Tr_⊗)
     branch: struct { left: SubGraphId, right: SubGraphId },
     loop_sum: struct { step: SubGraphId }, // Tr_⊕: step(S) -> B ⊕ S
     scan: struct { step: SubGraphId, steps: u32, reverse: bool = false }, // Tr_⊗: step(S, X...) -> (S, Y...)
 
-    // Collective Array Functors (Map, Contraction Σ_N ⊣ Diagonal Δ_N in D)
+    // Collective Array Functors (Map, Contraction Σ_N/Max_N, Diagonal Δ_N in D)
     map: struct { body: SubGraphId, len: u32 },
-    reduce_add: u32, // R^N -> R
+    reduce: struct { kind: ReduceKind, len: u32 }, // R^N -> R (sum or max)
+    max_grad: u32, // (x: R^N, m: R, dz: R) -> dX: R^N (adjoint of reduce(.max))
     broadcast: u32, // T -> T^N
 
     // Bilinear Matrix Contraction (Tensor Core `mma.sync` target in D)
@@ -210,9 +213,14 @@ pub const Graph = struct {
         const boxable = try gpa.alloc(bool, nw);
         defer gpa.free(boxable);
         for (self.wires.items, 0..) |ty, wi| {
-            if (!tp.isAdditive(ty)) is_diff = false;
+            // Discrete `Bits` index wires are permitted as constant parameters (0 tangent space)
+            // when all outputs are additive and no non-smooth ops touch them.
+            if (!tp.isAdditive(ty) and ty != TypePool.BITS) is_diff = false;
             if (tp.hasCap(ty)) is_pure = false;
             boxable[wi] = tp.isCopyable(ty);
+        }
+        for (self.outputs.items) |ow| {
+            if (ow < nw and !tp.isAdditive(self.wires.items[ow])) is_diff = false;
         }
 
         for (self.nodes.items) |n| {
@@ -375,9 +383,16 @@ pub const Graph = struct {
                 if (at != .array or wt[ins[1]] != TypePool.BITS or wt[outs[0]] != at.array.elem) return error.TypeMismatch;
             },
             .set => {
+                is_diff.* = false;
                 if (ins.len != 3 or outs.len != 1) return error.ArityMismatch;
                 const at = tp.get(wt[ins[0]]);
                 if (at != .array or wt[ins[1]] != TypePool.BITS or wt[ins[2]] != at.array.elem or wt[outs[0]] != wt[ins[0]]) return error.TypeMismatch;
+            },
+            .scatter_add => {
+                if (ins.len != 3 or outs.len != 1) return error.ArityMismatch;
+                const at = tp.get(wt[ins[0]]);
+                if (at != .array or wt[ins[1]] != TypePool.BITS or wt[ins[2]] != at.array.elem or wt[outs[0]] != wt[ins[0]]) return error.TypeMismatch;
+                if (!tp.isAdditive(at.array.elem)) return error.TypeMismatch;
             },
             .branch => |br| {
                 is_diff.* = false;
@@ -452,10 +467,16 @@ pub const Graph = struct {
                 if (!br.is_differentiable) is_diff.* = false;
                 if (!br.is_pure) is_pure.* = false;
             },
-            .reduce_add => |n| {
-                if (n == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+            .reduce => |r| {
+                if (r.len == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;
                 const it = tp.get(wt[ins[0]]);
-                if (it != .array or it.array.len != n or it.array.elem != TypePool.REAL or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+                if (it != .array or it.array.len != r.len or it.array.elem != TypePool.REAL or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+            },
+            .max_grad => |n| {
+                if (n == 0 or ins.len != 3 or outs.len != 1) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .array or it.array.len != n or it.array.elem != TypePool.REAL) return error.TypeMismatch;
+                if (wt[ins[1]] != TypePool.REAL or wt[ins[2]] != TypePool.REAL or wt[outs[0]] != wt[ins[0]]) return error.TypeMismatch;
             },
             .broadcast => |n| {
                 if (n == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;

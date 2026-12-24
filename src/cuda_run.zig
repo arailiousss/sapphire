@@ -326,3 +326,70 @@ pub fn runBatchedKernel(
 ) !RunTiming {
     return runGridKernel(T, gpa, cubin, entry_name, host_ins, host_outs, n_elems, (n_elems + 255) / 256, 256, warmup, iters);
 }
+
+/// Executes any mixed-type GPU kernel (`f32`, `bf16`, `u64` Bits, shared tables) using raw byte buffers.
+pub fn runRawGridKernel(
+    gpa: std.mem.Allocator,
+    cubin: []const u8,
+    entry_name: [:0]const u8,
+    in_bytes: []const []const u8,
+    out_bytes: []const []u8,
+    n_items: u32,
+    grid_x: u32,
+    block_x: u32,
+    zero_outputs: bool,
+) !f64 {
+    ensureCtx();
+    var mod: CUmodule = null;
+    check(cuModuleLoadData(&mod, cubin.ptr), "cuModuleLoadData");
+    defer _ = cuModuleUnload(mod);
+    var func: CUfunction = null;
+    check(cuModuleGetFunction(&func, mod, entry_name.ptr), "cuModuleGetFunction");
+
+    const d_ins = try gpa.alloc(CUdeviceptr, in_bytes.len);
+    defer gpa.free(d_ins);
+    const d_outs = try gpa.alloc(CUdeviceptr, out_bytes.len);
+    defer gpa.free(d_outs);
+
+    for (in_bytes, 0..) |b, i| {
+        check(cuMemAlloc_v2(&d_ins[i], b.len), "allocIn");
+        check(cuMemcpyHtoD_v2(d_ins[i], b.ptr, b.len), "h2d");
+    }
+    defer for (d_ins) |dp| {
+        _ = cuMemFree_v2(dp);
+    };
+    for (out_bytes, 0..) |b, j| {
+        check(cuMemAlloc_v2(&d_outs[j], b.len), "allocOut");
+        if (zero_outputs) {
+            @memset(b, 0);
+            check(cuMemcpyHtoD_v2(d_outs[j], b.ptr, b.len), "zeroOut");
+        }
+    }
+    defer for (d_outs) |dp| {
+        _ = cuMemFree_v2(dp);
+    };
+
+    var n_arg: u32 = n_items;
+    const params = try gpa.alloc(?*anyopaque, in_bytes.len + out_bytes.len + 1);
+    defer gpa.free(params);
+    for (0..in_bytes.len) |i| params[i] = @ptrCast(&d_ins[i]);
+    for (0..out_bytes.len) |j| params[in_bytes.len + j] = @ptrCast(&d_outs[j]);
+    params[in_bytes.len + out_bytes.len] = @ptrCast(&n_arg);
+
+    var ev0: CUevent = null;
+    var ev1: CUevent = null;
+    check(cuEventCreate(&ev0, 0), "ev0");
+    defer _ = cuEventDestroy_v2(ev0);
+    check(cuEventCreate(&ev1, 0), "ev1");
+    defer _ = cuEventDestroy_v2(ev1);
+
+    check(cuEventRecord(ev0, null), "rec0");
+    check(cuLaunchKernel(func, grid_x, 1, 1, block_x, 1, 1, 0, null, params.ptr, null), "launchRaw");
+    check(cuEventRecord(ev1, null), "rec1");
+    check(cuEventSynchronize(ev1), "sync1");
+    var ms: f32 = 0.0;
+    check(cuEventElapsedTime(&ms, ev0, ev1), "elapsed");
+
+    for (out_bytes, 0..) |b, j| check(cuMemcpyDtoH_v2(b.ptr, d_outs[j], b.len), "d2h");
+    return @as(f64, ms);
+}

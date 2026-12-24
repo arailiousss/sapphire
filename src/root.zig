@@ -937,7 +937,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (20 fns): qglu/cayley/rmsnorm/linear/syrk=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (25 fns): qglu/cayley/rmsnorm/linear/syrk/ce256/embed=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -2042,11 +2042,192 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M7a COMPLETE] All categorical, PTX Tensor Core, SYRK, R(Scan)/RTRL, x86_64, CUDA Graph & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M7b] Cross-Entropy256 (max+index), Embed256 & Hamilton-4 MTP\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M7.3. QHN `cross_entropy256(logits, target)` -> Auto-Bwd `R` derives exact `softmax(logits) - one_hot(target)`
+    //       in BOTH Eval_CPU AND 0-spill live RTX 5090 warp-max/sum PTX! Plus Hamilton-4 orthogonality check!
+    {
+        const ce256 = sph_mod.getFn("cross_entropy256") orelse return error.M7MissingFn;
+        const ce_rep = try ce256.validate(gpa, &tp);
+        if (!ce_rep.is_differentiable or !ce_rep.is_pure) return error.M7CeNotInD;
+
+        var ce_bwd_raw = try diff.diffGraph(gpa, &tp, ce256);
+        defer ce_bwd_raw.deinit(gpa);
+        var ce_bwd_opt = try rewrite.optimizeGraph(gpa, &tp, &ce_bwd_raw);
+        defer ce_bwd_opt.deinit(gpa);
+
+        // Exact Eval_CPU parity vs analytical `-log softmax(logits)[target]` and `dL/dlogits = softmax - one_hot`!
+        var logits: [256]f64 = undefined;
+        var max_l: f64 = -1e30;
+        for (0..256) |i| {
+            const f: f64 = @floatFromInt(i + 1);
+            logits[i] = 2.5 * @sin(f * 0.13) + 1.2 * @cos(f * 0.37);
+            max_l = @max(max_l, logits[i]);
+        }
+        const target: u64 = 73;
+        var sum_e: f64 = 0.0;
+        for (0..256) |i| sum_e += @exp(logits[i] - max_l);
+        const lse_ref = max_l + @log(sum_e);
+        const loss_ref = lse_ref - logits[target];
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const ce_o = try eval.evalGraph(gpa, &store, &ce_bwd_opt, &.{
+            try store.putRealArray(gpa, &logits),
+            try store.put(gpa, .{ .bits = target }),
+            try store.put(gpa, .{ .real = 1.0 }),
+        });
+        defer gpa.free(ce_o);
+        var dlog_got: [256]f64 = undefined;
+        try store.readRealArray(ce_o[1], &dlog_got);
+        var ce_cpu_err: f64 = @abs(store.get(ce_o[0]).real - loss_ref);
+        for (0..256) |i| {
+            const sm = @exp(logits[i] - max_l) / sum_e;
+            const exp_g = sm - (if (i == target) @as(f64, 1.0) else 0.0);
+            ce_cpu_err = @max(ce_cpu_err, @abs(dlog_got[i] - exp_g));
+        }
+        if (ce_cpu_err > 1e-13) return error.M7CeCpuParityFailed;
+
+        // Hamilton-4 Native MTP orthogonality `<J_a q, J_b q> == 0` for all `a != b`!
+        const h4 = sph_mod.getFn("hamilton4_mtp") orelse return error.M7MissingFn;
+        const h4_o = try eval.evalGraph(gpa, &store, h4, &.{try store.putRealArray(gpa, &.{ 0.7, -1.2, 0.4, 0.9 })});
+        defer gpa.free(h4_o);
+        var h4_vecs: [4][4]f64 = undefined;
+        for (0..4) |h| try store.readRealArray(h4_o[h], &h4_vecs[h]);
+        var h4_orth_err: f64 = 0.0;
+        for (0..4) |a| for (a + 1..4) |b| {
+            var dot: f64 = 0.0;
+            for (0..4) |k| dot += h4_vecs[a][k] * h4_vecs[b][k];
+            h4_orth_err = @max(h4_orth_err, @abs(dot));
+        };
+        if (h4_orth_err > 1e-15) return error.M7Hamilton4OrthFailed;
+
+        const ce_bs = ptx.collectiveBlockDim(&ce_bwd_opt) orelse return error.M7CeNoCollective;
+        const ptx_ce120 = try ptx.emitKernelPtx(gpa, &tp, &ce_bwd_opt, "ce256_bwd_f32", .sm_120a, .f32);
+        defer gpa.free(ptx_ce120);
+        const ptx_ce86 = try ptx.emitKernelPtx(gpa, &tp, &ce_bwd_opt, "ce256_bwd_f32", .sm_86, .f32);
+        defer gpa.free(ptx_ce86);
+
+        if (build_options.enable_cuda) {
+            const c120 = try cuda_run.assemblePtx(gpa, io, ptx_ce120, .sm_120a, "m7_ce");
+            defer gpa.free(c120.cubin);
+            const c86 = try cuda_run.assemblePtx(gpa, io, ptx_ce86, .sm_86, "m7_ce");
+            defer gpa.free(c86.cubin);
+            if (!c120.zero_spills or !c86.zero_spills) return error.M7CeSpill;
+
+            const ROWS: u32 = 4096;
+            const h_log = try gpa.alloc(f32, @as(usize, ROWS) * 256);
+            defer gpa.free(h_log);
+            const h_tgt = try gpa.alloc(u64, ROWS);
+            defer gpa.free(h_tgt);
+            const h_dl = try gpa.alloc(f32, ROWS);
+            defer gpa.free(h_dl);
+            const h_loss = try gpa.alloc(f32, ROWS);
+            defer gpa.free(h_loss);
+            const h_dlog = try gpa.alloc(f32, @as(usize, ROWS) * 256);
+            defer gpa.free(h_dlog);
+            for (0..ROWS) |r| {
+                h_tgt[r] = if (r == 0) target else (r * 37 + 11) & 255;
+                h_dl[r] = 1.0;
+                for (0..256) |b| h_log[r * 256 + b] = @floatCast(logits[b]);
+            }
+            const ce_ms = try cuda_run.runRawGridKernel(
+                gpa,
+                c120.cubin,
+                "ce256_bwd_f32",
+                &.{ std.mem.sliceAsBytes(h_log), std.mem.sliceAsBytes(h_tgt), std.mem.sliceAsBytes(h_dl) },
+                &.{ std.mem.sliceAsBytes(h_loss), std.mem.sliceAsBytes(h_dlog) },
+                ROWS,
+                ROWS,
+                ce_bs,
+                false,
+            );
+            var ce_gpu_err: f64 = @abs(@as(f64, h_loss[0]) - loss_ref);
+            for (0..256) |b| ce_gpu_err = @max(ce_gpu_err, @abs(@as(f64, h_dlog[b]) - dlog_got[b]));
+            if (ce_gpu_err > 1e-5) return error.M7CeGpuParityFailed;
+            if (verbose) std.debug.print("  [PASS] M7.3 Live GPU CrossEntropy256 Auto-Bwd ({d}r/{d}r, 0 spills): {d:.3} ms (err={e:.2}) | Hamilton-4 <J_a,J_b>={e:.2}\n", .{
+                c120.regs, c86.regs, ce_ms, ce_gpu_err, h4_orth_err,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.3 CrossEntropy256 Auto-Bwd (cpu_err={e:.2}, PTX={d}B) & Hamilton-4 orth={e:.2} (-Dcuda=false)\n", .{
+                ce_cpu_err, ptx_ce120.len, h4_orth_err,
+            });
+        }
+    }
+
+    // M7.4. QHN Tied 256-Byte Embedding (`embed256` + auto-bwd `R(embed256)` atomic `red.global.add.f32`)!
+    {
+        const emb = sph_mod.getFn("embed256") orelse return error.M7MissingFn;
+        var emb_bwd_raw = try diff.diffGraph(gpa, &tp, emb);
+        defer emb_bwd_raw.deinit(gpa);
+        var emb_bwd_opt = try rewrite.optimizeGraph(gpa, &tp, &emb_bwd_raw);
+        defer emb_bwd_opt.deinit(gpa);
+
+        const ptx_eb120 = try ptx.emitKernelPtx(gpa, &tp, &emb_bwd_opt, "embed256_bwd_f32", .sm_120a, .f32);
+        defer gpa.free(ptx_eb120);
+        const ptx_eb86 = try ptx.emitKernelPtx(gpa, &tp, &emb_bwd_opt, "embed256_bwd_f32", .sm_86, .f32);
+        defer gpa.free(ptx_eb86);
+        if (std.mem.indexOf(u8, ptx_eb120, "red.global.add.f32") == null) return error.M7EmbedMissingAtomic;
+
+        if (build_options.enable_cuda) {
+            const e120 = try cuda_run.assemblePtx(gpa, io, ptx_eb120, .sm_120a, "m7_emb");
+            defer gpa.free(e120.cubin);
+            const e86 = try cuda_run.assemblePtx(gpa, io, ptx_eb86, .sm_86, "m7_emb");
+            defer gpa.free(e86.cubin);
+            if (!e120.zero_spills or !e86.zero_spills) return error.M7EmbedSpill;
+
+            const V: usize = 256;
+            const D: usize = 2048;
+            const N_TOK: u32 = 4096;
+            const h_tab = try gpa.alloc(f32, V * D);
+            defer gpa.free(h_tab);
+            const h_tok = try gpa.alloc(u64, N_TOK);
+            defer gpa.free(h_tok);
+            const h_dy = try gpa.alloc(f32, @as(usize, N_TOK) * D);
+            defer gpa.free(h_dy);
+            const h_y = try gpa.alloc(f32, @as(usize, N_TOK) * D);
+            defer gpa.free(h_y);
+            const h_dt = try gpa.alloc(f32, V * D);
+            defer gpa.free(h_dt);
+            for (0..V * D) |k| h_tab[k] = @sin(@as(f32, @floatFromInt((k & 511) + 1)) * 0.07);
+            for (0..N_TOK) |r| {
+                h_tok[r] = (r * 13) & 255; // every byte 0..255 hit exactly 16 times!
+                for (0..D) |c| h_dy[r * D + c] = 0.25;
+            }
+            const emb_ms = try cuda_run.runRawGridKernel(
+                gpa,
+                e120.cubin,
+                "embed256_bwd_f32",
+                &.{ std.mem.sliceAsBytes(h_tab), std.mem.sliceAsBytes(h_tok), std.mem.sliceAsBytes(h_dy) },
+                &.{ std.mem.sliceAsBytes(h_y), std.mem.sliceAsBytes(h_dt) },
+                N_TOK,
+                N_TOK,
+                256,
+                true,
+            );
+            var emb_err: f64 = 0.0;
+            for (0..D) |c| {
+                emb_err = @max(emb_err, @abs(@as(f64, h_y[c]) - @as(f64, h_tab[h_tok[0] * D + c])));
+                emb_err = @max(emb_err, @abs(@as(f64, h_dt[7 * D + c]) - 4.0)); // 16 hits * 0.25 == 4.0 exact!
+            }
+            if (emb_err > 1e-6) return error.M7EmbedParityFailed;
+            if (verbose) std.debug.print("  [PASS] M7.4 Live GPU Tied Embed256 Auto-Bwd ({d}r/{d}r, 0 spills, 4096x2048): {d:.3} ms (err={e:.2})\n", .{
+                e120.regs, e86.regs, emb_ms, emb_err,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.4 Tied Embed256 Auto-Bwd Atomic PTX Emit ({d}B, -Dcuda=false)\n", .{ptx_eb120.len});
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M7b COMPLETE] All categorical, Tensor Core, SYRK, R(Scan)/RTRL, CE256, Embed256 & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-7a categorical proofs, autodiff, PTX Tensor Cores, SYRK, R(Scan)/RTRL, x86_64, CUDA Graph, Buf & ELF64" {
+test "milestone 0-7b categorical proofs, autodiff, PTX Tensor Cores, SYRK, R(Scan)/RTRL, CE256, Embed256 & ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

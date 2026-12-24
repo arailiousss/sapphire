@@ -138,3 +138,29 @@ fn buf_sum(n: Bits) -> Bits {
     _ = free_buf(b4)
     v0 + v1
 }
+
+// 10. QHN Tied 256-Byte Embedding, Cross-Entropy (`max` + `exp2`/`log2` + `index`),
+//     & Hamilton-4 Native MTP (4 mutually orthogonal unit quaternion horizons e_0=1, e_1=i, e_2=j, e_3=k).
+fn sub_s(v: R, m: R) -> R {
+    v - m
+}
+
+fn exp_nat(v: R) -> R {
+    exp2(v * 1.4426950408889634)
+}
+
+fn cross_entropy256(logits: R[256], target: Bits) -> R {
+    m = max(logits)
+    ex = map(exp_nat, map(sub_s, logits, broadcast(256, m)))
+    lse = m + log2(sum(ex)) * 0.6931471805599453
+    lse - index(logits, target)
+}
+
+fn embed256(table: Mat[256, 2048], tok: Bits) -> R[2048] {
+    index(table, tok)
+}
+
+fn hamilton4_mtp(q: Quat) -> Quat, Quat, Quat, Quat {
+    (a, b, c, d) = q
+    [a, b, c, d], [-b, a, -d, c], [-c, d, a, -b], [-d, -c, b, a]
+}

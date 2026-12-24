@@ -359,15 +359,50 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
                 defer gpa.free(bwd_outs);
                 for (ins, 0..) |iw, i| try addGrad(&out, gpa, tp, grad, fwd.wires.items, iw, bwd_outs[i]);
             },
-            .reduce_add => |len| {
+            .index => {
+                const dy = grad[outs[0]].?;
+                const arr_ty = fwd.wires.items[ins[0]];
+                const base = grad[ins[0]] orelse try emitZero(&out, gpa, tp, arr_ty);
+                grad[ins[0]] = try out.emit(gpa, .scatter_add, &.{ base, pmap[ins[1]], dy }, arr_ty);
+            },
+            .scatter_add => {
+                const dout = grad[outs[0]].?;
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dout);
+                const d_dv = try out.emit(gpa, .index, &.{ dout, pmap[ins[1]] }, fwd.wires.items[ins[2]]);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[2], d_dv);
+            },
+            .reduce => |r| {
                 const dz = grad[outs[0]].?;
-                const dx = try out.emit(gpa, .{ .broadcast = len }, &.{dz}, fwd.wires.items[ins[0]]);
-                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+                switch (r.kind) {
+                    .add => {
+                        const dx = try out.emit(gpa, .{ .broadcast = r.len }, &.{dz}, fwd.wires.items[ins[0]]);
+                        try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+                    },
+                    .max => {
+                        const dx = try out.emit(gpa, .{ .max_grad = r.len }, &.{ pmap[ins[0]], pmap[outs[0]], dz }, fwd.wires.items[ins[0]]);
+                        try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+                    },
+                }
+            },
+            .max_grad => |len| {
+                // Linear in `dz` (ins[2]); piecewise constant a.e. in `x, m`.
+                const dout = grad[outs[0]].?;
+                const one = try out.emit(gpa, .{ .const_real = 1.0 }, &.{}, TypePool.REAL);
+                const mask = try out.emit(gpa, .{ .max_grad = len }, &.{ pmap[ins[0]], pmap[ins[1]], one }, fwd.wires.items[ins[0]]);
+                var mul_g = Graph{};
+                errdefer mul_g.deinit(gpa);
+                const ma = try mul_g.addInput(gpa, TypePool.REAL);
+                const mb = try mul_g.addInput(gpa, TypePool.REAL);
+                try mul_g.addOutput(gpa, try mul_g.emit(gpa, .mul, &.{ ma, mb }, TypePool.REAL));
+                const mg_id = try out.addSubGraph(gpa, mul_g);
+                const prod = try out.emit(gpa, .{ .map = .{ .body = mg_id, .len = len } }, &.{ mask, dout }, fwd.wires.items[ins[0]]);
+                const d_dz = try out.emit(gpa, .{ .reduce = .{ .kind = .add, .len = len } }, &.{prod}, TypePool.REAL);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[2], d_dz);
             },
             .broadcast => |len| {
                 const dz = grad[outs[0]].?;
                 if (fwd.wires.items[ins[0]] == TypePool.REAL) {
-                    const dx = try out.emit(gpa, .{ .reduce_add = len }, &.{dz}, TypePool.REAL);
+                    const dx = try out.emit(gpa, .{ .reduce = .{ .kind = .add, .len = len } }, &.{dz}, TypePool.REAL);
                     try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
                 } else {
                     const ety = fwd.wires.items[ins[0]];
@@ -428,9 +463,10 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
         }
     }
 
-    // 5. Emit Lens outputs: `(Y_0..Y_{k-1}, dX_0..dX_{m-1})`.
+    // 5. Emit Lens outputs: `(Y_0..Y_{k-1}, dX_i for every additive input X_i)`.
     for (fwd.outputs.items) |ow| try out.addOutput(gpa, pmap[ow]);
     for (fwd.inputs.items) |iw| {
+        if (!tp.isAdditive(fwd.wires.items[iw])) continue;
         const dx = try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, iw);
         try out.addOutput(gpa, dx);
     }
@@ -611,9 +647,32 @@ pub fn jvpGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffEr
                     tmap[outs[1 + j]] = sc_outs[1 + n_y + j];
                 }
             },
-            .reduce_add => |len| {
-                pmap[outs[0]] = try out.emit(gpa, .{ .reduce_add = len }, &.{pmap[ins[0]]}, TypePool.REAL);
-                tmap[outs[0]] = try out.emit(gpa, .{ .reduce_add = len }, &.{tmap[ins[0]]}, TypePool.REAL);
+            .index => {
+                pmap[outs[0]] = try out.emit(gpa, .index, &.{ pmap[ins[0]], pmap[ins[1]] }, fwd.wires.items[outs[0]]);
+                tmap[outs[0]] = try out.emit(gpa, .index, &.{ tmap[ins[0]], pmap[ins[1]] }, fwd.wires.items[outs[0]]);
+            },
+            .scatter_add => {
+                pmap[outs[0]] = try out.emit(gpa, .scatter_add, &.{ pmap[ins[0]], pmap[ins[1]], pmap[ins[2]] }, fwd.wires.items[outs[0]]);
+                tmap[outs[0]] = try out.emit(gpa, .scatter_add, &.{ tmap[ins[0]], pmap[ins[1]], tmap[ins[2]] }, fwd.wires.items[outs[0]]);
+            },
+            .reduce => |r| {
+                const m_w = try out.emit(gpa, .{ .reduce = r }, &.{pmap[ins[0]]}, TypePool.REAL);
+                pmap[outs[0]] = m_w;
+                switch (r.kind) {
+                    .add => tmap[outs[0]] = try out.emit(gpa, .{ .reduce = r }, &.{tmap[ins[0]]}, TypePool.REAL),
+                    .max => {
+                        const one = try out.emit(gpa, .{ .const_real = 1.0 }, &.{}, TypePool.REAL);
+                        const mask = try out.emit(gpa, .{ .max_grad = r.len }, &.{ pmap[ins[0]], m_w, one }, fwd.wires.items[ins[0]]);
+                        var mul_g = Graph{};
+                        errdefer mul_g.deinit(gpa);
+                        const ma = try mul_g.addInput(gpa, TypePool.REAL);
+                        const mb = try mul_g.addInput(gpa, TypePool.REAL);
+                        try mul_g.addOutput(gpa, try mul_g.emit(gpa, .mul, &.{ ma, mb }, TypePool.REAL));
+                        const mg_id = try out.addSubGraph(gpa, mul_g);
+                        const prod = try out.emit(gpa, .{ .map = .{ .body = mg_id, .len = r.len } }, &.{ mask, tmap[ins[0]] }, fwd.wires.items[ins[0]]);
+                        tmap[outs[0]] = try out.emit(gpa, .{ .reduce = .{ .kind = .add, .len = r.len } }, &.{prod}, TypePool.REAL);
+                    },
+                }
             },
             .broadcast => |len| {
                 pmap[outs[0]] = try out.emit(gpa, .{ .broadcast = len }, &.{pmap[ins[0]]}, fwd.wires.items[outs[0]]);
