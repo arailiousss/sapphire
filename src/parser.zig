@@ -807,6 +807,21 @@ const Parser = struct {
             .ident => {
                 const tok = self.advance();
                 if (self.peek().kind == .lparen and self.peek().line == tok.line) {
+                    if (std.mem.eql(u8, tok.text, "reshape")) {
+                        _ = self.advance();
+                        const target_ty = try self.parseType();
+                        _ = try self.expect(.comma);
+                        const xw = try self.parseExprSingle(g, env, null);
+                        _ = try self.expect(.rparen);
+                        const dims: [2]u32 = switch (self.tp.get(target_ty)) {
+                            .array => |a| switch (self.tp.get(a.elem)) {
+                                .array => |b| .{ a.len, b.len },
+                                else => .{ a.len, 1 },
+                            },
+                            else => .{ 1, 1 },
+                        };
+                        return g.emit(self.gpa, .{ .reshape = .{ .outer = dims[0], .inner = dims[1] } }, &.{xw}, target_ty);
+                    }
                     // If `tok` is a local wire of linear-function type `A -o B`, fall through to `parsePostfix`!
                     if (lookupBinding(env, tok.text)) |bw| {
                         if (self.tp.get(g.wires.items[bw]) == .lin_fn) return bw;

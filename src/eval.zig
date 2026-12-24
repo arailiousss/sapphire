@@ -150,6 +150,22 @@ pub fn evalGraph(
                 if (elems.len != len) return error.RuntimeTypeError;
                 for (0..len) |i| wvals[outs[i]] = elems[i];
             },
+            .reshape => |rs| {
+                var flat: std.ArrayList(ValId) = .empty;
+                defer flat.deinit(gpa);
+                try flattenVal(gpa, store, wvals[ins[0]], &flat);
+                if (rs.inner <= 1) {
+                    wvals[outs[0]] = try store.put(gpa, .{ .array = try flat.toOwnedSlice(gpa) });
+                } else {
+                    const out_rows = try gpa.alloc(ValId, rs.outer);
+                    errdefer gpa.free(out_rows);
+                    for (0..rs.outer) |r| {
+                        const row = try gpa.dupe(ValId, flat.items[r * rs.inner .. (r + 1) * rs.inner]);
+                        out_rows[r] = try store.put(gpa, .{ .array = row });
+                    }
+                    wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
+                }
+            },
             .index => {
                 const elems = store.get(wvals[ins[0]]).array;
                 const idx = store.get(wvals[ins[1]]).bits;
@@ -415,6 +431,13 @@ pub fn evalGraph(
     const res = try gpa.alloc(ValId, g.outputs.items.len);
     for (g.outputs.items, 0..) |ow, i| res[i] = wvals[ow];
     return res;
+}
+
+fn flattenVal(gpa: std.mem.Allocator, store: *const Store, v: ValId, out: *std.ArrayList(ValId)) EvalError!void {
+    switch (store.get(v)) {
+        .array => |arr| for (arr) |eid| try flattenVal(gpa, store, eid, out),
+        else => try out.append(gpa, v),
+    }
 }
 
 fn addValues(gpa: std.mem.Allocator, store: *Store, a: ValId, b: ValId) EvalError!ValId {

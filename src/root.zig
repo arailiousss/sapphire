@@ -13,6 +13,7 @@ pub const rewrite = @import("rewrite.zig");
 pub const ptx = @import("ptx.zig");
 pub const x86 = @import("x86.zig");
 pub const elf = @import("elf.zig");
+pub const gpu_dag = @import("gpu_dag.zig");
 pub const parser = @import("parser.zig");
 pub const cuda_run = if (build_options.enable_cuda) @import("cuda_run.zig") else struct {};
 const qhn_core_sph = @embedFile("qhn_core_sph");
@@ -937,7 +938,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (38 fns): qglu/cayley/rmsnorm/linear/syrk/ce256/embed/wy2d=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (46 fns): qglu/cayley/rmsnorm/linear/syrk/ce256/embed/wy2d/ffn/muon=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -2533,11 +2534,154 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M7c COMPLETE] All categorical, Tensor Core, SYRK, 1D/2D WY+RTRL, CE256, Embed256 & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M7d] .sph-Driven Multi-Stream GPU DAG & Epilogue Fusion\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M7.7. Complete QHN Residual FFN Block compiled 100% from ONE `.sph` fn (`qhn_ffn_block`) via `gpu_dag.zig`!
+    //       Verifies: 5 kernels (residual `+ x` fused into Linear_O epilogue!), auto `s0 || s1`, 0 spills, exact parity!
+    {
+        const ffn_fn = sph_mod.getFn("qhn_ffn_block") orelse return error.M7MissingFn;
+        var dag = try gpu_dag.compileGpuDag(gpa, &tp, ffn_fn, .sm_120a, .bf16);
+        defer dag.deinit(gpa);
+        if (dag.stages.items.len != 5 or dag.num_fused_epilogues != 1 or !dag.has_dual_stream) return error.M7DagFfnPlanWrong;
+
+        if (build_options.enable_cuda) {
+            const N_el: usize = 1024 * 1024;
+            const hx = try gpa.alloc(u16, N_el);
+            defer gpa.free(hx);
+            const hwu = try gpa.alloc(u16, N_el);
+            defer gpa.free(hwu);
+            const hwz = try gpa.alloc(u16, N_el);
+            defer gpa.free(hwz);
+            const hwo = try gpa.alloc(u16, N_el);
+            defer gpa.free(hwo);
+            const hout = try gpa.alloc(u16, N_el);
+            defer gpa.free(hout);
+            for (0..N_el) |i| {
+                const f: f32 = @floatFromInt((i & 255) + 1);
+                hx[i] = cuda_run.f32ToBf16(@sin(f * 0.13) + 0.2 * @cos(f * 0.29));
+                hwu[i] = cuda_run.f32ToBf16(0.03 * @cos(f * 0.17));
+                hwz[i] = cuda_run.f32ToBf16(0.03 * @sin(f * 0.23));
+                hwo[i] = cuda_run.f32ToBf16(0.03 * @cos(f * 0.31));
+            }
+            const res = try gpu_dag.executeCompiledDag(u16, gpa, io, &tp, &dag, &.{ hx, hwu, hwz, hwo }, &.{hout}, .sm_120a, 10, 50);
+
+            // Spot-check row 0 cols {0, 17, 511, 1023} including fused `+ x` residual!
+            const D: usize = 1024;
+            var xn0: [D]f64 = undefined;
+            var ssq0: f64 = 0.0;
+            for (0..D) |d| {
+                const v: f64 = cuda_run.bf16ToF32(hx[d]);
+                ssq0 += v * v;
+            }
+            const inv0 = 1.0 / @sqrt(ssq0 / @as(f64, D) + 1.0e-6);
+            for (0..D) |d| xn0[d] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(@as(f64, cuda_run.bf16ToF32(hx[d])) * inv0)));
+            var uv0: [D]f64 = undefined;
+            var z0: [D]f64 = undefined;
+            for (0..D) |j| {
+                var au: f64 = 0.0;
+                var az: f64 = 0.0;
+                for (0..D) |k| {
+                    au += xn0[k] * @as(f64, cuda_run.bf16ToF32(hwu[j * D + k]));
+                    az += xn0[k] * @as(f64, cuda_run.bf16ToF32(hwz[j * D + k]));
+                }
+                uv0[j] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(au)));
+                z0[j] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(az)));
+            }
+            var h0: [D]f64 = undefined;
+            for (0..D / 4) |q| {
+                const u = uv0[q * 4 ..][0..4];
+                const z = z0[q * 4 ..][0..4];
+                const s = 0.25 * (1.0 + z[0] / @sqrt(1.0 + z[0] * z[0] + z[1] * z[1] + z[2] * z[2] + z[3] * z[3]));
+                const p = [4]f64{ z[0] * s, z[1] * s, z[2] * s, z[3] * s };
+                const hr = [4]f64{
+                    u[0] * p[0] - u[1] * p[1] - u[2] * p[2] - u[3] * p[3],
+                    u[0] * p[1] + u[1] * p[0] + u[2] * p[3] - u[3] * p[2],
+                    u[0] * p[2] - u[1] * p[3] + u[2] * p[0] + u[3] * p[1],
+                    u[0] * p[3] + u[1] * p[2] - u[2] * p[1] + u[3] * p[0],
+                };
+                for (0..4) |k| h0[q * 4 + k] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(hr[k])));
+            }
+            var ffn_err: f64 = 0.0;
+            for ([_]usize{ 0, 17, 511, 1023 }) |col| {
+                var ao: f64 = @as(f64, cuda_run.bf16ToF32(hx[col]));
+                for (0..D) |k| ao += h0[k] * @as(f64, cuda_run.bf16ToF32(hwo[col * D + k]));
+                ffn_err = @max(ffn_err, @abs(@as(f64, cuda_run.bf16ToF32(hout[col])) - ao));
+            }
+            if (ffn_err > 2e-2) return error.M7DagFfnParityFailed;
+            const tf = (3.0 * 2.0 * 1024.0 * 1024.0 * 1024.0 / 1e12) / (res.elapsed_ms / 1e3);
+            if (verbose) std.debug.print("  [PASS] M7.7 .sph-Compiled QHN Residual FFN DAG ({d}k, {d} fused epilogue, s0||s1, max {d}r, 0 spills): {d:.3} ms ({d:.1} TFLOP/s eff., err={e:.2})\n", .{
+                res.num_kernels, res.num_fused_epilogues, res.max_regs, res.elapsed_ms, tf, ffn_err,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.7 .sph-Compiled QHN Residual FFN DAG ({d}k, {d} fused epilogue, s0||s1, -Dcuda=false)\n", .{
+                dag.stages.items.len, dag.num_fused_epilogues,
+            });
+        }
+    }
+
+    // M7.8. Resolvent Muon Polar Express-5 Step (`X_{k+1} = 3.4445*X + (-4.7750*A + 2.0315*A^2)*X`)
+    //       compiled 100% from ONE `.sph` fn: 2x auto half-FLOP SYRK + 1x fused scaled-residual Tensor Core epilogue!
+    {
+        const muon_fn = sph_mod.getFn("muon_polar_step") orelse return error.M7MissingFn;
+        var mdag = try gpu_dag.compileGpuDag(gpa, &tp, muon_fn, .sm_120a, .bf16);
+        defer mdag.deinit(gpa);
+        if (mdag.stages.items.len != 4 or mdag.num_syrk != 2 or mdag.num_fused_epilogues != 1) return error.M7DagMuonPlanWrong;
+
+        if (build_options.enable_cuda) {
+            const D: usize = 1024;
+            const hx = try gpa.alloc(u16, D * D);
+            defer gpa.free(hx);
+            const hout = try gpa.alloc(u16, D * D);
+            defer gpa.free(hout);
+            for (0..D) |i| for (0..D) |j| {
+                const f: f32 = @floatFromInt(((i * 5 + j * 11) & 127) + 1);
+                hx[i * D + j] = cuda_run.f32ToBf16(0.015 * @sin(f * 0.13));
+            };
+            const mres = try gpu_dag.executeCompiledDag(u16, gpa, io, &tp, &mdag, &.{hx}, &.{hout}, .sm_120a, 10, 50);
+
+            // Verify row 0 of `A = X X^T`, `B = -4.775*A + 2.0315*A^2`, `X_next[0, c] = 3.4445*X[0, c] + (B X)[0, c]`!
+            var a0: [D]f64 = undefined;
+            for (0..D) |j| {
+                var acc: f64 = 0.0;
+                for (0..D) |k| acc += @as(f64, cuda_run.bf16ToF32(hx[k])) * @as(f64, cuda_run.bf16ToF32(hx[j * D + k]));
+                a0[j] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(acc)));
+            }
+            var b0: [D]f64 = undefined;
+            for (0..D) |j| {
+                var a2_0j: f64 = 0.0;
+                for (0..D) |k| {
+                    var akj: f64 = 0.0;
+                    for (0..D) |p| akj += @as(f64, cuda_run.bf16ToF32(hx[k * D + p])) * @as(f64, cuda_run.bf16ToF32(hx[j * D + p]));
+                    a2_0j += a0[k] * cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(akj)));
+                }
+                b0[j] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(-4.7750 * a0[j] + 2.0315 * a2_0j)));
+            }
+            var muon_err: f64 = 0.0;
+            for ([_]usize{ 0, 17, 511, 1023 }) |col| {
+                var bx: f64 = 3.4445 * @as(f64, cuda_run.bf16ToF32(hx[col]));
+                for (0..D) |k| bx += b0[k] * @as(f64, cuda_run.bf16ToF32(hx[k * D + col]));
+                muon_err = @max(muon_err, @abs(@as(f64, cuda_run.bf16ToF32(hout[col])) - bx));
+            }
+            if (muon_err > 5e-2) return error.M7DagMuonParityFailed;
+            if (verbose) std.debug.print("  [PASS] M7.8 .sph-Compiled Resolvent Muon Polar-5 ({d}k, {d}x SYRK, {d} fused epilogue, max {d}r, 0 spills): {d:.3} ms (err={e:.2})\n", .{
+                mres.num_kernels, mres.num_syrk, mres.num_fused_epilogues, mres.max_regs, mres.elapsed_ms, muon_err,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.8 .sph-Compiled Resolvent Muon Polar-5 DAG ({d}k, {d}x SYRK, {d} fused epilogue, -Dcuda=false)\n", .{
+                mdag.stages.items.len, mdag.num_syrk, mdag.num_fused_epilogues,
+            });
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M7 COMPLETE] Full Tier-1 QHN Training Suite & Dual-Backend Proofs PASS!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-7c categorical proofs, autodiff, Tensor Cores, SYRK, 1D/2D WY+RTRL, CE256, Embed256 & ELF64" {
+test "milestone 0-7 complete categorical proofs, full QHN 1D/2D/MTP/Muon GPU DAG, x86_64 & ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

@@ -56,6 +56,7 @@ pub const Op = union(enum) {
     inr: TypeId, // B -> A ⊕ B (payload = A)
     pack_array: u32, // (T, ..., T) -> T^N
     unpack_array: u32, // T^N -> (T, ..., T)
+    reshape: struct { outer: u32, inner: u32 }, // Zero-cost flat-slot isomorphism in D (`T[A][B] ⇄ U[C][D]`)
     index, // (T^N, Bits) -> T
     set, // (T^N, Bits, T) -> T^N
     scatter_add, // (T^N, Bits, T) -> T^N (exact adjoint of index in D)
@@ -378,6 +379,11 @@ pub const Graph = struct {
                 const it = tp.get(wt[ins[0]]);
                 if (it != .array or it.array.len != n) return error.TypeMismatch;
                 for (outs) |w| if (wt[w] != it.array.elem) return error.TypeMismatch;
+            },
+            .reshape => {
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                if (!tp.isAdditive(wt[ins[0]]) or !tp.isAdditive(wt[outs[0]])) return error.TypeMismatch;
+                if (tp.flatSlots(wt[ins[0]]) != tp.flatSlots(wt[outs[0]])) return error.TypeMismatch;
             },
             .index => {
                 if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;

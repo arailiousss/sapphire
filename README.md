@@ -32,6 +32,11 @@ $$\mathcal{D} \quad \hookrightarrow \quad \mathcal{C} \quad \underset{U}{\overse
 - [x] **Milestone 6:**
   - **6a (Full QHN Block & Dual-Stream `GpuStream` CUDA Graph):** End-to-end 5-kernel QHN FFN block (`RMSNorm1024 → [s0: Linear_U || s1: Linear_Z] → Q-GLU → Linear_O`) compiled 100% from `.sph` (zero LLVM, zero cuBLAS) with concurrent dual-stream CUDA Graph capture & replay (`0.058 ms`, **`110.7 TFLOP/s` effective** live on RTX 5090).
   - **6b (`sapphire run`, Standalone Static ELF64 Emitter & Linear Heap `Buf`):** Linear dynamic heap token `Buf` strictly in $\mathcal{L}$ (`alloc_buf`/`load_buf`/`store_buf`/`free_buf` → Linux `SYS_mmap`/`SYS_munmap`, compile-time Theorem 1 leak & use-after-free rejection), `sapphire run` native x86_64 runner, and `sapphire build-elf` direct `~1 KiB` static Linux x86_64 ELF64 binary emitter (`src/elf.zig`, zero LLVM, zero `ld`, zero `libc`).
+- [x] **Milestone 7 (Full Tier-1 QHN Training Completeness):**
+  - **7a (Bidirectional `Scan` GPU BPTT/RTRL & Zero-Op `SYRK`):** Multi-array bidirectional `Op.scan` collapsing `R(cayley_1d)` to 2 nodes with bank-conflict-free `.shared` trajectory caching (`47r/48r` `0` spills, `0.031 ms` / `1,650 GB/s`), GPU `T(cayley_1d)` 1D RTRL (`48r/56r`, `0.025 ms`), and zero-op upper-triangle Tensor Core `SYRK` (`136/256` CTAs, `106.5` eq. TFLOP/s).
+  - **7b (`reduce(.max)`, `index`/`scatter_add`, `CrossEntropy256`, `Embed256` & Hamilton-4 MTP):** Auto-differentiated `CrossEntropy256` (`24r/26r` `0` spills, `0.015 ms`, `err = 1.76e-7`), tied `Embed256` atomic `red.global.add.f32` auto-bwd (`26r/26r` `0` spills, `0.00e0`), and Hamilton-4 orthogonal projection (`5.55e-17`).
+  - **7c (QHN `2D` Householder Compact WY & Exact `2D` RTRL):** `tril` + `tri_solve` (4-warp `shfl.sync.idx.b32` `0`-spill solver at `36r/36r`, `0.019 ms`), `M%32==0` Tensor Core `mma.sync` (`0.005 ms` on 64 T1 heads), 15-line `.sph` `wy_2d_chunk` matching sequential `2D` Householder to `2.22e-16` and cross-tile `2D` RTRL to `1.25e-16`.
+  - **7d (`.sph`-Driven Multi-Stream GPU DAG Compiler & Epilogue Fusion):** `src/gpu_dag.zig` compiles single `.sph` functions (`qhn_ffn_block`, `muon_polar_step`) directly into fused Tensor Core scaled-residual epilogues, half-FLOP `SYRK`s, and automatic `s0 || s1` concurrent CUDA Graphs.
 
 ## Build & Verify
 

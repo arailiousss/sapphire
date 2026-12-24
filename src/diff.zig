@@ -46,6 +46,16 @@ pub fn emitZero(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: Type
     };
 }
 
+fn reshapeDims(tp: *const TypePool, ty: TypeId) [2]u32 {
+    return switch (tp.get(ty)) {
+        .array => |a| switch (tp.get(a.elem)) {
+            .array => |b| .{ a.len, b.len },
+            else => .{ a.len, 1 },
+        },
+        else => .{ 1, 1 },
+    };
+}
+
 /// Emits exact type-directed negation `-a : ty` for any additive type `ty ∈ D`.
 pub fn emitNeg(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: TypeId, a: Wire) DiffError!Wire {
     return switch (tp.get(ty)) {
@@ -345,6 +355,13 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
                 const darr = try out.emit(gpa, .{ .pack_array = len }, d_elems, fwd.wires.items[ins[0]]);
                 try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], darr);
             },
+            .reshape => {
+                const dz = grad[outs[0]].?;
+                const in_ty = fwd.wires.items[ins[0]];
+                const shape = reshapeDims(tp, in_ty);
+                const dx = try out.emit(gpa, .{ .reshape = .{ .outer = shape[0], .inner = shape[1] } }, &.{dz}, in_ty);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+            },
             .scan => |sc| {
                 const sg = &fwd.sub_graphs.items[sc.step];
                 const s_ty = fwd.wires.items[ins[0]];
@@ -640,6 +657,10 @@ pub fn jvpGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffEr
                 for (0..len) |k| pmap[outs[k]] = up[k];
                 const ut = try out.emitMulti(gpa, .{ .unpack_array = len }, &.{tmap[ins[0]]}, elem_tys);
                 for (0..len) |k| tmap[outs[k]] = ut[k];
+            },
+            .reshape => |rs| {
+                pmap[outs[0]] = try out.emit(gpa, .{ .reshape = rs }, &.{pmap[ins[0]]}, fwd.wires.items[outs[0]]);
+                tmap[outs[0]] = try out.emit(gpa, .{ .reshape = rs }, &.{tmap[ins[0]]}, fwd.wires.items[outs[0]]);
             },
             .scan => |sc| {
                 const sg = &fwd.sub_graphs.items[sc.step];

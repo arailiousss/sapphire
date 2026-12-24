@@ -606,13 +606,14 @@ fn emitTileLoadToSmem(
 
 /// Emits a 64x64x32 tiled Tensor Core `mma.sync.aligned.m16n8k16` + `ldmatrix.sync.aligned.m8n8.x4` GEMM kernel
 /// (4 warps = 128 threads, 10 KiB smem, 128-bit coalesced global/shared I/O for ALL 4 layouts, 0 spills sm_120a & sm_86!).
-/// When `is_syrk` (`A == B`, `trans_a != trans_b`, `M == N`), executes ONLY upper-triangle CTAs and mirrors lower triangle!
+/// Supports zero-op `SYRK` (`is_syrk`), fused residual epilogue `C = A·B + res_scale * D` (`has_residual`).
 fn emitMatmulTensorCoreBody(
     gpa: std.mem.Allocator,
     b: *PtxBody,
     mm: @FieldType(graph_mod.Op, "matmul"),
     prec: IoPrecision,
     is_syrk: bool,
+    res_scale: ?f64,
 ) PtxError!void {
     const eb = prec.elemBytes();
     const tiles_n = mm.n / 64;
@@ -684,6 +685,14 @@ fn emitMatmulTensorCoreBody(
     try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_0];\n", .{rd_c});
     try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_boff, r_batch, @as(usize, mm.m) * @as(usize, mm.n) * eb });
     try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_c, rd_c, rd_boff });
+
+    var rd_d: u32 = 0;
+    if (res_scale != null) {
+        rd_d = b.allocRd();
+        const res_param: usize = if (is_syrk) 1 else 2;
+        try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_{d}];\n", .{ rd_d, res_param });
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_d, rd_d, rd_boff });
+    }
 
     // Warp / lane / MMA coordinates (`2x2` warp grid over 64x64 tile: each warp computes 32x32).
     const r_warp = b.allocR();
@@ -847,24 +856,53 @@ fn emitMatmulTensorCoreBody(
     try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_cbase, r_cbase, r_t2 });
 
     const r_pack = b.allocR();
+    var f_rscale: u32 = 0;
+    if (res_scale) |rs| {
+        if (rs != 1.0) {
+            f_rscale = b.allocF();
+            try b.emitFmt(gpa, "    mov.f32 %f{d}, 0f{X:0>8};\n", .{ f_rscale, f32HexBits(rs) });
+        }
+    }
     for (0..2) |mi| {
         const r_row0 = b.allocR();
         const r_row1 = b.allocR();
         const rd_p0 = b.allocRd();
         const rd_p1 = b.allocRd();
-        const rd_t = b.allocRd();
+        const rd_t0 = b.allocRd();
+        const rd_t1 = b.allocRd();
         try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_row0, r_rbase, mi * 16 });
         try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, 8;\n", .{ r_row1, r_row0 });
         try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_row0, r_row0, mm.n, r_cbase });
-        try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_t, r_row0, eb });
-        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p0, rd_c, rd_t });
+        try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_t0, r_row0, eb });
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p0, rd_c, rd_t0 });
         try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_row1, r_row1, mm.n, r_cbase });
-        try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_t, r_row1, eb });
-        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p1, rd_c, rd_t });
+        try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_t1, r_row1, eb });
+        try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p1, rd_c, rd_t1 });
+
+        var rd_d0: u32 = 0;
+        var rd_d1: u32 = 0;
+        if (res_scale != null) {
+            rd_d0 = b.allocRd();
+            rd_d1 = b.allocRd();
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_d0, rd_d, rd_t0 });
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_d1, rd_d, rd_t1 });
+        }
 
         for (0..4) |ni| {
             const d = acc[mi][ni];
             const col_byte_off = ni * 8 * eb;
+            if (res_scale) |rs| {
+                const fr = [4]u32{ b.allocF(), b.allocF(), b.allocF(), b.allocF() };
+                try emitVecLoad(b, gpa, rd_d0, col_byte_off, fr[0..2], prec);
+                try emitVecLoad(b, gpa, rd_d1, col_byte_off, fr[2..4], prec);
+                for (0..4) |q| {
+                    if (rs == 1.0) {
+                        try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ d[q], d[q], fr[q] });
+                    } else {
+                        try b.emitFmt(gpa, "    fma.rn.f32 %f{d}, %f{d}, %f{d}, %f{d};\n", .{ d[q], f_rscale, fr[q], d[q] });
+                    }
+                }
+            }
             if (prec == .bf16) {
                 try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ r_pack, d[1], d[0] });
                 try b.emitFmt(gpa, "    st.global.u32 [%rd{d}+{d}], %r{d};\n", .{ rd_p0, col_byte_off, r_pack });
@@ -1771,7 +1809,7 @@ pub fn emitKernelPtx(
         const mm = g.nodes.items[0].op.matmul;
         if ((mm.m % 32) != 0 or (mm.n % 64) != 0 or (mm.k % 32) != 0) return error.UnsupportedOpInPtx;
         smem_bytes = 10240;
-        try emitMatmulTensorCoreBody(gpa, &body, mm, io_prec, is_syrk);
+        try emitMatmulTensorCoreBody(gpa, &body, mm, io_prec, is_syrk, null);
     } else if (is_top_tri) {
         const ts = g.nodes.items[0].op.tri_solve;
         if (ts.n != 32) return error.UnsupportedOpInPtx;
@@ -1862,5 +1900,40 @@ pub fn emitKernelPtx(
     try ptx.appendSlice(gpa, body.buf.items);
     try ptx.appendSlice(gpa, "}\n");
 
+    return ptx.toOwnedSlice(gpa);
+}
+
+/// Emits a fused Tensor Core `mma.sync` GEMM + Scaled Residual Add (`C = A·B + res_scale * D`) kernel!
+pub fn emitMatmulFusedPtx(
+    gpa: std.mem.Allocator,
+    mm: @FieldType(graph_mod.Op, "matmul"),
+    is_syrk: bool,
+    res_scale: ?f64,
+    entry_name: []const u8,
+    target: PtxTarget,
+    io_prec: IoPrecision,
+) PtxError![]u8 {
+    if ((mm.m % 32) != 0 or (mm.n % 64) != 0 or (mm.k % 32) != 0) return error.UnsupportedOpInPtx;
+    var body = PtxBody{};
+    defer body.deinit(gpa);
+    try emitMatmulTensorCoreBody(gpa, &body, mm, io_prec, is_syrk, res_scale);
+    try body.emitFmt(gpa, "EXIT:\n    ret;\n", .{});
+
+    const n_in: usize = (if (is_syrk) @as(usize, 1) else 2) + (if (res_scale != null) @as(usize, 1) else 0);
+    var ptx: std.ArrayList(u8) = .empty;
+    errdefer ptx.deinit(gpa);
+    try ptx.print(gpa, "// Generated directly by Sapphire PTX Backend (Fused Tensor Core Epilogue)\n", .{});
+    try ptx.print(gpa, ".version {s}\n.target {s}\n.address_size 64\n\n", .{ target.ptxVersion(), target.archName() });
+    try ptx.print(gpa, ".visible .entry {s}(\n", .{entry_name});
+    for (0..n_in) |i| try ptx.print(gpa, "    .param .u64 in_{d},\n", .{i});
+    try ptx.print(gpa, "    .param .u64 out_0,\n    .param .u32 N\n)\n{{\n", .{});
+    try ptx.print(gpa, "    .shared .align 16 .b8 smem[10240];\n", .{});
+    try ptx.print(gpa, "    .reg .pred %p<{d}>;\n", .{@max(@as(u32, 2), body.next_p)});
+    if (is_syrk and io_prec == .bf16) try ptx.print(gpa, "    .reg .b16 %rs<4>;\n", .{});
+    try ptx.print(gpa, "    .reg .b32 %r<{d}>;\n", .{body.next_r});
+    try ptx.print(gpa, "    .reg .u64 %rd<{d}>;\n", .{body.next_rd});
+    try ptx.print(gpa, "    .reg .f32 %f<{d}>;\n\n", .{@max(@as(u32, 1), body.next_f)});
+    try ptx.appendSlice(gpa, body.buf.items);
+    try ptx.appendSlice(gpa, "}\n");
     return ptx.toOwnedSlice(gpa);
 }

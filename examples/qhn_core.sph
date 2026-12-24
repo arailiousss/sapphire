@@ -239,3 +239,47 @@ fn wy_read_r(a_tilde: Mat[32, 128], h0: Mat[128, 512]) -> Mat[32, 512] {
 fn wy_state_upd(a_hat: Mat[32, 128], w: Mat[32, 512]) -> Mat[128, 512] {
     matmul(transpose(a_hat), w)
 }
+
+// 12. Single-Function `.sph` QHN Residual FFN Block & Resolvent Muon Polar Express-5 Step:
+//     Compiled automatically by `gpu_dag.zig` into fused epilogues, half-FLOP SYRKs & s0||s1 CUDA Graphs!
+fn qglu_row1024(u: R[1024], z: R[1024]) -> R[1024] {
+    reshape(R[1024], map(qglu, reshape(Quat[256], u), reshape(Quat[256], z)))
+}
+
+fn mat_add_row1024(a: R[1024], b: R[1024]) -> R[1024] {
+    map(add_s, a, b)
+}
+
+fn qhn_ffn_block(x: Mat[1024, 1024], wu: Mat[1024, 1024], wz: Mat[1024, 1024], wo: Mat[1024, 1024]) -> Mat[1024, 1024] {
+    xn = map(rmsnorm1024, x)
+    u = matmul(xn, transpose(wu))
+    z = matmul(xn, transpose(wz))
+    h = map(qglu_row1024, u, z)
+    y = matmul(h, transpose(wo))
+    map(mat_add_row1024, x, y)
+}
+
+// Resolvent Muon Polar Express-5 iteration: `X_{k+1} = a*X + (b*A + c*A^2)*X`, `A = X X^T` (2x SYRK + fused epilogue!)
+fn muon_poly_elem(a: R, a2: R) -> R {
+    -4.7750 * a + 2.0315 * a2
+}
+
+fn muon_poly_row1024(a: R[1024], a2: R[1024]) -> R[1024] {
+    map(muon_poly_elem, a, a2)
+}
+
+fn muon_axpy_elem(x: R, bx: R) -> R {
+    3.4445 * x + bx
+}
+
+fn muon_axpy_row1024(x: R[1024], bx: R[1024]) -> R[1024] {
+    map(muon_axpy_elem, x, bx)
+}
+
+fn muon_polar_step(x: Mat[1024, 1024]) -> Mat[1024, 1024] {
+    a = matmul(x, transpose(x))
+    a2 = matmul(a, transpose(a))
+    b = map(muon_poly_row1024, a, a2)
+    bx = matmul(b, x)
+    map(muon_axpy_row1024, x, bx)
+}
