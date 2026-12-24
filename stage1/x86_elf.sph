@@ -39,9 +39,9 @@ fn var_add(st: Buf, noff: Bits, nlen: Bits, ty: Bits, slot: Bits) -> Buf {
     }
 }
 
-fn var_lookup_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
-    (st, rem, noff, nlen) = s
-    match rem == 0 {
+fn var_lookup_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, rem, noff, nlen, vbase) = s
+    match rem == vbase {
         left(_) => inl((st, 999999)),
         right(_) => {
             idx = rem - 1
@@ -49,14 +49,15 @@ fn var_lookup_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits
             (st1, vo) = load_buf(st, base)
             (st2, vl) = load_buf(st1, base + 1)
             (st3, eq) = str_eq(st2, vo, vl, noff, nlen)
-            match eq == 1 { left(_) => inl((st3, idx)), right(_) => inr((st3, idx, noff, nlen)) }
+            match eq == 1 { left(_) => inl((st3, idx)), right(_) => inr((st3, idx, noff, nlen, vbase)) }
         }
     }
 }
 
 fn var_lookup(st: Buf, noff: Bits, nlen: Bits) -> (Buf, Bits, Bits) {
     (st1, vc) = load_buf(st, 7)
-    (st2, idx) = loop(var_lookup_step, (st1, vc, noff, nlen))
+    (st1b, vbase) = load_buf(st1, 51)
+    (st2, idx) = loop(var_lookup_step, (st1b, vc, noff, nlen, vbase))
     match idx == 999999 {
         left(_) => (set_err(st2, 20), 0, 1),
         right(_) => {
@@ -94,42 +95,42 @@ fn lin_check_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
     }
 }
 
-fn lin_push_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
-    (st, i, n, sp) = s
+fn lin_push_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, sp, vbase) = s
     match i < n {
         left(_) => {
-            (st1, uses) = load_buf(st, 117000 + i * 8 + 4)
+            (st1, uses) = load_buf(st, 117000 + (vbase + i) * 8 + 4)
             st2 = store_buf(st1, 725000 + sp + i, uses)
-            inr((st2, i + 1, n, sp))
+            inr((st2, i + 1, n, sp, vbase))
         },
         right(_) => inl(st)
     }
 }
 
-fn lin_push_uses(st: Buf, n: Bits) -> (Buf, Bits) {
+fn lin_push_uses(st: Buf, vbase: Bits, n: Bits) -> (Buf, Bits) {
     (st1, sp) = load_buf(st, 14)
-    st2 = loop(lin_push_step, (st1, 0, n, sp))
+    st2 = loop(lin_push_step, (st1, 0, n, sp, vbase))
     st3 = store_buf(st2, 14, sp + n)
     (st3, sp)
 }
 
-fn lin_restore_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
-    (st, i, n, sp) = s
+fn lin_restore_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, sp, vbase) = s
     match i < n {
         left(_) => {
             (st1, saved) = load_buf(st, 725000 + sp + i)
-            st2 = store_buf(st1, 117000 + i * 8 + 4, saved)
-            inr((st2, i + 1, n, sp))
+            st2 = store_buf(st1, 117000 + (vbase + i) * 8 + 4, saved)
+            inr((st2, i + 1, n, sp, vbase))
         },
         right(_) => inl(st)
     }
 }
 
-fn lin_verify_eq_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
-    (st, i, n, left_sp) = s
+fn lin_verify_eq_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, left_sp, vbase) = s
     match i < n {
         left(_) => {
-            base = 117000 + i * 8
+            base = 117000 + (vbase + i) * 8
             (st1, ty) = load_buf(st, base + 2)
             (st2, r_uses) = load_buf(st1, base + 4)
             (st3, l_uses) = load_buf(st2, 725000 + left_sp + i)
@@ -138,7 +139,7 @@ fn lin_verify_eq_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bit
                 left(_) => match l_uses == r_uses { left(_) => st4, right(_) => set_err(st4, 12) },
                 right(_) => st4
             }
-            inr((st5, i + 1, n, left_sp))
+            inr((st5, i + 1, n, left_sp, vbase))
         },
         right(_) => inl(st)
     }
@@ -1575,7 +1576,9 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     }
 
     (st11, saved_vc) = load_buf(st10, 7)
-    (st12, orig_sp) = lin_push_uses(st11, saved_vc)
+    (st11b, vbase) = load_buf(st11, 51)
+    vc_n = saved_vc - vbase
+    (st12, orig_sp) = lin_push_uses(st11b, vbase, vc_n)
 
     (st13, _) = expect_tok(st12, 12)
     (st14, _) = expect_tok(st13, 20)
@@ -1587,8 +1590,8 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
 
     (st20, l_end_vc) = load_buf(st19, 7)
     st21 = loop(lin_check_step, (st20, saved_vc, l_end_vc, 10))
-    (st22, left_sp) = lin_push_uses(st21, saved_vc)
-    st23 = loop(lin_restore_step, (st22, 0, saved_vc, orig_sp))
+    (st22, left_sp) = lin_push_uses(st21, vbase, vc_n)
+    st23 = loop(lin_restore_step, (st22, 0, vc_n, orig_sp, vbase))
     st24 = store_buf(st23, 7, saved_vc)
 
     (st25, out_sz) = ty_slots(st24, l_ty_out)
@@ -1612,7 +1615,7 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
 
     (st41, r_end_vc) = load_buf(st40, 7)
     st42 = loop(lin_check_step, (st41, saved_vc, r_end_vc, 11))
-    st43 = loop(lin_verify_eq_step, (st42, 0, saved_vc, left_sp))
+    st43 = loop(lin_verify_eq_step, (st42, 0, vc_n, left_sp, vbase))
     st44 = store_buf(st43, 14, orig_sp)
     st45 = store_buf(st44, 7, saved_vc)
 
@@ -1643,25 +1646,78 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
     (st15, _) = expect_tok(st14, 21)
 
     (st16, st_base) = alloc_slots(st15, s_sz)
-    (st17, res_base) = alloc_slots(st16, res_sz)
-    st18 = copy_slots(st17, st_base, init_slot, s_sz)
+    st17 = copy_slots(st16, st_base, init_slot, s_sz)
+    (st18, inl_d) = load_buf(st17, 50)
+    (st19, cur_f) = load_buf(st18, 9)
+    do_inline = match inl_d < 2 { left(_) => match fid == cur_f { left(_) => 0, right(_) => 1 }, right(_) => 0 }
 
-    (st19, lp_top) = load_buf(st18, 3)
-    st20 = emit_call_raw(st19, st_base, res_base, fid)
-    st21 = ld_rax_slot(st20, res_base)
-    st22 = emit3(st21, 72, 133, 192)
-    st23 = emit2(st22, 15, 132)
-    (st24, j_done) = load_buf(st23, 3)
-    st25 = emit_u32(st24, 0)
+    match do_inline == 1 {
+        left(_) => {
+            // Elgot Unfolding Axiom: inline step_fn body directly into tight jump-loop (0 CALL/RET per iter!)
+            (u0, lp_top) = load_buf(st19, 3)
+            (u1, saved_tok) = load_buf(u0, 2)
+            (u2, saved_vc) = load_buf(u1, 7)
+            (u3, saved_vb) = load_buf(u2, 51)
+            (u4, btok) = load_buf(u3, fbase + 2)
+            (u5, pn0) = load_buf(u4, fbase + 10)
+            (u6, poff) = load_buf(u5, 100000 + pn0 * 2)
+            (u7, plen) = load_buf(u6, 100000 + pn0 * 2 + 1)
 
-    st26 = copy_slots(st25, st_base, res_base + 1, s_sz)
-    st27 = emit_u8(st26, 233)
-    (st28, j_bk) = load_buf(st27, 3)
-    st29 = emit_u32(st28, 0)
-    st30 = patch_rel32(st29, j_bk, lp_top)
-    (st31, done_pos) = load_buf(st30, 3)
-    st32 = patch_rel32(st31, j_done, done_pos)
-    (st32, res_base + 1, b_ty)
+            u8 = store_buf(u7, 2, btok)
+            u9 = store_buf(u8, 51, saved_vc)
+            u10 = store_buf(u9, 9, fid)
+            u11 = store_buf(u10, 50, inl_d + 1)
+            u12 = var_add(u11, poff, plen, s_ty, st_base)
+
+            (u13, _) = expect_tok(u12, 24)
+            u14 = compile_stmts(u13)
+            u15 = compile_expr_multi(u14, sum_ty)
+            (u16, res_slot) = load_buf(u15, 860000)
+            (u17, _) = expect_tok(u16, 25)
+            (u18, end_vc) = load_buf(u17, 7)
+            u19 = loop(lin_check_step, (u18, saved_vc, end_vc, 14))
+
+            u20 = store_buf(u19, 2, saved_tok)
+            u21 = store_buf(u20, 7, saved_vc)
+            u22 = store_buf(u21, 51, saved_vb)
+            u23 = store_buf(u22, 9, cur_f)
+            u24 = store_buf(u23, 50, inl_d)
+
+            u25 = ld_rax_slot(u24, res_slot)
+            u26 = emit3(u25, 72, 133, 192)
+            u27 = emit2(u26, 15, 132)
+            (u28, j_done) = load_buf(u27, 3)
+            u29 = emit_u32(u28, 0)
+
+            u30 = copy_slots(u29, st_base, res_slot + 1, s_sz)
+            u31 = emit_u8(u30, 233)
+            (u32, j_bk) = load_buf(u31, 3)
+            u33 = emit_u32(u32, 0)
+            u34 = patch_rel32(u33, j_bk, lp_top)
+            (u35, done_pos) = load_buf(u34, 3)
+            u36 = patch_rel32(u35, j_done, done_pos)
+            (u36, res_slot + 1, b_ty)
+        },
+        right(_) => {
+            (u0, res_base) = alloc_slots(st19, res_sz)
+            (u1, lp_top) = load_buf(u0, 3)
+            u2 = emit_call_raw(u1, st_base, res_base, fid)
+            u3 = ld_rax_slot(u2, res_base)
+            u4 = emit3(u3, 72, 133, 192)
+            u5 = emit2(u4, 15, 132)
+            (u6, j_done) = load_buf(u5, 3)
+            u7 = emit_u32(u6, 0)
+
+            u8 = copy_slots(u7, st_base, res_base + 1, s_sz)
+            u9 = emit_u8(u8, 233)
+            (u10, j_bk) = load_buf(u9, 3)
+            u11 = emit_u32(u10, 0)
+            u12 = patch_rel32(u11, j_bk, lp_top)
+            (u13, done_pos) = load_buf(u12, 3)
+            u14 = patch_rel32(u13, j_done, done_pos)
+            (u14, res_base + 1, b_ty)
+        }
+    }
 }
 
 fn compile_inj(st: Buf, is_right: Bits, exp_ty: Bits) -> (Buf, Bits, Bits) {
@@ -2353,7 +2409,9 @@ fn compile_one_fn(st: Buf, fid: Bits) -> Buf {
     st9 = store_buf(st8, 2, btok)
     st10 = store_buf(st9, 6, 0)
     st11 = store_buf(st10, 7, 0)
-    st12 = store_buf(st11, 9, fid)
+    st11b = store_buf(st11, 50, 0)
+    st11c = store_buf(st11b, 51, 0)
+    st12 = store_buf(st11c, 9, fid)
 
     st13 = emit4(st12, 65, 84, 65, 85)
     st14 = emit3(st13, 73, 137, 252)
