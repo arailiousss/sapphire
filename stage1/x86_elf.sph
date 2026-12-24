@@ -148,47 +148,57 @@ fn lin_verify_eq_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bit
 // Native x86_64 Instruction Emitters (Integer ALU, SSE2 FP64, x87 & Syscalls)
 // -----------------------------------------------------------------------------
 
-fn ld_rax_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 72, 139, 132, 36)
-    emit_u32(st1, slot * 8)
+// Compact x86_64 ModRM/SIB addressing helper (`disp0` 4B / `disp8` 5B / `disp32` 8B)
+fn emit_rsp_op(st: Buf, b0: Bits, b1: Bits, reg_bits: Bits, slot: Bits) -> Buf {
+    match slot == 0 {
+        left(_) => emit4(st, b0, b1, 4 + reg_bits, 36),
+        right(_) => match slot < 16 {
+            left(_) => emit_u8(emit4(st, b0, b1, 68 + reg_bits, 36), slot * 8),
+            right(_) => emit_u32(emit4(st, b0, b1, 132 + reg_bits, 36), slot * 8)
+        }
+    }
 }
 
-fn ld_rcx_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 72, 139, 140, 36)
-    emit_u32(st1, slot * 8)
+fn ld_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 139, 0, slot) }
+fn ld_rcx_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 139, 8, slot) }
+fn ld_rdx_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 139, 16, slot) }
+fn st_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 137, 0, slot) }
+fn add_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 3, 0, slot) }
+fn sub_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 43, 0, slot) }
+fn cmp_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 59, 0, slot) }
+
+fn imul_rax_slot(st: Buf, slot: Bits) -> Buf {
+    match slot == 0 {
+        left(_) => emit_u8(emit4(st, 72, 15, 175, 4), 36),
+        right(_) => match slot < 16 {
+            left(_) => emit2(emit4(st, 72, 15, 175, 68), 36, slot * 8),
+            right(_) => emit_u32(emit_u8(emit4(st, 72, 15, 175, 132), 36), slot * 8)
+        }
+    }
 }
 
-fn ld_rdx_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 72, 139, 148, 36)
-    emit_u32(st1, slot * 8)
+fn emit_xmm_slot(st: Buf, op: Bits, reg_bits: Bits, slot: Bits) -> Buf {
+    match slot == 0 {
+        left(_) => emit_u8(emit4(st, 242, 15, op, 4 + reg_bits), 36),
+        right(_) => match slot < 16 {
+            left(_) => emit2(emit4(st, 242, 15, op, 68 + reg_bits), 36, slot * 8),
+            right(_) => emit_u32(emit_u8(emit4(st, 242, 15, op, 132 + reg_bits), 36), slot * 8)
+        }
+    }
 }
 
-fn st_rax_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 72, 137, 132, 36)
-    emit_u32(st1, slot * 8)
-}
-
-fn ld_xmm0_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 242, 15, 16, 132)
-    st2 = emit_u8(st1, 36)
-    emit_u32(st2, slot * 8)
-}
-
-fn ld_xmm1_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 242, 15, 16, 140)
-    st2 = emit_u8(st1, 36)
-    emit_u32(st2, slot * 8)
-}
-
-fn st_xmm0_slot(st: Buf, slot: Bits) -> Buf {
-    st1 = emit4(st, 242, 15, 17, 132)
-    st2 = emit_u8(st1, 36)
-    emit_u32(st2, slot * 8)
-}
+fn ld_xmm0_slot(st: Buf, slot: Bits) -> Buf { emit_xmm_slot(st, 16, 0, slot) }
+fn ld_xmm1_slot(st: Buf, slot: Bits) -> Buf { emit_xmm_slot(st, 16, 8, slot) }
+fn st_xmm0_slot(st: Buf, slot: Bits) -> Buf { emit_xmm_slot(st, 17, 0, slot) }
 
 fn mov_rax_imm64(st: Buf, v: Bits) -> Buf {
-    st1 = emit2(st, 72, 184)
-    emit_u64(st1, v)
+    match v == 0 {
+        left(_) => emit2(st, 49, 192),
+        right(_) => match shr(v, 32) == 0 {
+            left(_) => emit_u32(emit_u8(st, 184), v),
+            right(_) => emit_u64(emit2(st, 72, 184), v)
+        }
+    }
 }
 
 fn copy_slots_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
@@ -219,14 +229,18 @@ fn record_call_patch(st: Buf, patch_off: Bits, callee_fid: Bits) -> Buf {
 }
 
 fn emit_call_raw(st: Buf, arg_base: Bits, ret_base: Bits, callee_fid: Bits) -> Buf {
-    st1 = emit4(st, 72, 141, 188, 36)
-    st2 = emit_u32(st1, arg_base * 8)
-    st3 = emit4(st2, 72, 141, 180, 36)
-    st4 = emit_u32(st3, ret_base * 8)
-    st5 = emit_u8(st4, 232)
-    (st6, patch_off) = load_buf(st5, 3)
-    st7 = emit_u32(st6, 0)
-    record_call_patch(st7, patch_off, callee_fid)
+    st1 = match arg_base == 0 {
+        left(_) => emit3(st, 72, 137, 231),
+        right(_) => emit_rsp_op(st, 72, 141, 56, arg_base)
+    }
+    st2 = match ret_base == 0 {
+        left(_) => emit3(st1, 72, 137, 230),
+        right(_) => emit_rsp_op(st1, 72, 141, 48, ret_base)
+    }
+    st3 = emit_u8(st2, 232)
+    (st4, patch_off) = load_buf(st3, 3)
+    st5 = emit_u32(st4, 0)
+    record_call_patch(st5, patch_off, callee_fid)
 }
 
 fn emit_alloc_buf(st: Buf, len_slot: Bits) -> (Buf, Bits) {
@@ -427,19 +441,18 @@ fn compile_str_sugar(st: Buf, ret_len: Bits) -> Buf {
         left(_) => {
             // rdi = buf + off; lea rsi, [rip + disp32(.rodata + ro_off)]; mov ecx, nbytes; cld; rep movsb
             u0 = ld_rax_slot(st9, b_slot)
-            u1 = ld_rcx_slot(u0, off_slot)
-            u2 = emit3(u1, 72, 1, 200)
-            u3 = emit3(u2, 72, 137, 199)
-            u4 = emit3(u3, 72, 141, 53)
-            (u5, poff) = load_buf(u4, 3)
-            u6 = emit_u32(u5, 0)
-            (u7, rpc) = load_buf(u6, 49)
-            u8 = store_buf(u7, 933000 + rpc * 2, poff)
-            u9 = store_buf(u8, 933000 + rpc * 2 + 1, ro_off)
-            u10 = store_buf(u9, 49, rpc + 1)
-            u11 = emit_u8(u10, 185)
-            u12 = emit_u32(u11, nbytes)
-            emit3(u12, 252, 243, 164)
+            u1 = add_rax_slot(u0, off_slot)
+            u2 = emit3(u1, 72, 137, 199)
+            u3 = emit3(u2, 72, 141, 53)
+            (u4, poff) = load_buf(u3, 3)
+            u5 = emit_u32(u4, 0)
+            (u6, rpc) = load_buf(u5, 49)
+            u7 = store_buf(u6, 933000 + rpc * 2, poff)
+            u8 = store_buf(u7, 933000 + rpc * 2 + 1, ro_off)
+            u9 = store_buf(u8, 49, rpc + 1)
+            u10 = emit_u8(u9, 185)
+            u11 = emit_u32(u10, nbytes)
+            emit3(u11, 252, 243, 164)
         },
         right(_) => st9
     }
@@ -447,14 +460,13 @@ fn compile_str_sugar(st: Buf, ret_len: Bits) -> Buf {
         left(_) => {
             (s0, end_slot) = alloc_slots(st10, 1)
             s1 = mov_rax_imm64(s0, nbytes)
-            s2 = ld_rcx_slot(s1, off_slot)
-            s3 = emit3(s2, 72, 1, 200)
-            s4 = st_rax_slot(s3, end_slot)
-            s5 = store_buf(s4, 860000, b_slot)
-            s6 = store_buf(s5, 860001, 3)
-            s7 = store_buf(s6, 860002, end_slot)
-            s8 = store_buf(s7, 860003, 1)
-            store_buf(s8, 15, 2)
+            s2 = add_rax_slot(s1, off_slot)
+            s3 = st_rax_slot(s2, end_slot)
+            s4 = store_buf(s3, 860000, b_slot)
+            s5 = store_buf(s4, 860001, 3)
+            s6 = store_buf(s5, 860002, end_slot)
+            s7 = store_buf(s6, 860003, 1)
+            store_buf(s7, 15, 2)
         },
         right(_) => {
             s0 = store_buf(st10, 860000, b_slot)
@@ -1283,16 +1295,51 @@ fn compile_match_arm(st: Buf, pay_ty: Bits, pay_slot: Bits, pat_off: Bits, pat_l
 
 fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st1, _) = expect_tok(st, 11)
-    (st2, c_slot, c_ty) = compile_expr_single(st1, 0)
-    (st3, ty_l) = ty_a(st2, c_ty)
-    (st4, ty_r) = ty_b(st3, c_ty)
-    (st5, _) = expect_tok(st4, 24)
-
-    st6 = ld_rax_slot(st5, c_slot)
-    st7 = emit3(st6, 72, 133, 192)
-    st8 = emit2(st7, 15, 133)
-    (st9, j_right) = load_buf(st8, 3)
-    st10 = emit_u32(st9, 0)
+    // Coproduct beta-contraction: fold `(a < b) ▶ match` and `(a == b) ▶ match` directly into `cmp + jae/jne`!
+    (st2, l_slot, l_ty) = compile_add(st1, 0)
+    (st3, ck) = peek_kind(st2)
+    (st10, ty_l, ty_r, pay_slot, j_right) = match ck == 34 {
+        left(_) => {
+            (u0, _) = advance_tok(st3)
+            (u1, r_slot, _) = compile_add(u0, 0)
+            (u2, _) = expect_tok(u1, 24)
+            u3 = match l_ty == 5 {
+                left(_) => {
+                    t0 = ld_xmm0_slot(u2, l_slot)
+                    t1 = ld_xmm1_slot(t0, r_slot)
+                    emit4(t1, 102, 15, 46, 193)
+                },
+                right(_) => cmp_rax_slot(ld_rax_slot(u2, l_slot), r_slot)
+            }
+            u4 = emit2(u3, 15, 131)
+            (u5, jr) = load_buf(u4, 3)
+            u6 = emit_u32(u5, 0)
+            (u6, 0, 0, 0, jr)
+        },
+        right(_) => match ck == 35 {
+            left(_) => {
+                (u0, _) = advance_tok(st3)
+                (u1, r_slot, _) = compile_add(u0, 0)
+                (u2, _) = expect_tok(u1, 24)
+                u3 = cmp_rax_slot(ld_rax_slot(u2, l_slot), r_slot)
+                u4 = emit2(u3, 15, 133)
+                (u5, jr) = load_buf(u4, 3)
+                u6 = emit_u32(u5, 0)
+                (u6, 0, 0, 0, jr)
+            },
+            right(_) => {
+                (u0, tl) = ty_a(st3, l_ty)
+                (u1, tr) = ty_b(u0, l_ty)
+                (u2, _) = expect_tok(u1, 24)
+                u3 = ld_rax_slot(u2, l_slot)
+                u4 = emit3(u3, 72, 133, 192)
+                u5 = emit2(u4, 15, 133)
+                (u6, jr) = load_buf(u5, 3)
+                u7 = emit_u32(u6, 0)
+                (u7, tl, tr, l_slot + 1, jr)
+            }
+        }
+    }
 
     (st11, saved_vc) = load_buf(st10, 7)
     (st12, orig_sp) = lin_push_uses(st11, saved_vc)
@@ -1303,7 +1350,7 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st16, _, loff, llen) = tok_info(st15, lt)
     (st17, _) = expect_tok(st16, 21)
     (st18, _) = expect_tok(st17, 37)
-    (st19, l_slot, l_ty) = compile_match_arm(st18, ty_l, c_slot + 1, loff, llen, exp_ty)
+    (st19, l_slot_out, l_ty_out) = compile_match_arm(st18, ty_l, pay_slot, loff, llen, exp_ty)
 
     (st20, l_end_vc) = load_buf(st19, 7)
     st21 = loop(lin_check_step, (st20, saved_vc, l_end_vc, 10))
@@ -1311,9 +1358,9 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     st23 = loop(lin_restore_step, (st22, 0, saved_vc, orig_sp))
     st24 = store_buf(st23, 7, saved_vc)
 
-    (st25, out_sz) = ty_slots(st24, l_ty)
+    (st25, out_sz) = ty_slots(st24, l_ty_out)
     (st26, out_base) = alloc_slots(st25, out_sz)
-    st27 = copy_slots(st26, out_base, l_slot, out_sz)
+    st27 = copy_slots(st26, out_base, l_slot_out, out_sz)
     st28 = emit_u8(st27, 233)
     (st29, j_done) = load_buf(st28, 3)
     st30 = emit_u32(st29, 0)
@@ -1327,8 +1374,8 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st37, _, roff, rlen) = tok_info(st36, rt)
     (st38, _) = expect_tok(st37, 21)
     (st39, _) = expect_tok(st38, 37)
-    arm_exp = match exp_ty == 0 { left(_) => l_ty, right(_) => exp_ty }
-    (st40, r_slot, _) = compile_match_arm(st39, ty_r, c_slot + 1, roff, rlen, arm_exp)
+    arm_exp = match exp_ty == 0 { left(_) => l_ty_out, right(_) => exp_ty }
+    (st40, r_slot, _) = compile_match_arm(st39, ty_r, pay_slot, roff, rlen, arm_exp)
 
     (st41, r_end_vc) = load_buf(st40, 7)
     st42 = loop(lin_check_step, (st41, saved_vc, r_end_vc, 11))
@@ -1340,7 +1387,7 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st47, _) = expect_tok(st46, 25)
     (st48, done_pos) = load_buf(st47, 3)
     st49 = patch_rel32(st48, j_done, done_pos)
-    (st49, out_base, l_ty)
+    (st49, out_base, l_ty_out)
 }
 
 fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
@@ -1580,9 +1627,8 @@ fn compile_mul_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
                 },
                 right(_) => {
                     s0 = ld_rax_slot(st4, l_slot)
-                    s1 = ld_rcx_slot(s0, r_slot)
-                    s2 = emit4(s1, 72, 15, 175, 193)
-                    st_rax_slot(s2, dst)
+                    s1 = imul_rax_slot(s0, r_slot)
+                    st_rax_slot(s1, dst)
                 }
             }
             compile_mul_tail(st5, dst, l_ty)
@@ -1635,9 +1681,8 @@ fn compile_add_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
                 },
                 right(_) => {
                     s0 = ld_rax_slot(st4, l_slot)
-                    s1 = ld_rcx_slot(s0, r_slot)
-                    s2 = emit3(s1, 72, 1, 200)
-                    st_rax_slot(s2, dst)
+                    s1 = add_rax_slot(s0, r_slot)
+                    st_rax_slot(s1, dst)
                 }
             }
             compile_add_tail(st5, dst, l_ty)
@@ -1656,9 +1701,8 @@ fn compile_add_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
                     },
                     right(_) => {
                         s0 = ld_rax_slot(st4, l_slot)
-                        s1 = ld_rcx_slot(s0, r_slot)
-                        s2 = emit3(s1, 72, 41, 200)
-                        st_rax_slot(s2, dst)
+                        s1 = sub_rax_slot(s0, r_slot)
+                        st_rax_slot(s1, dst)
                     }
                 }
                 compile_add_tail(st5, dst, l_ty)
@@ -1692,11 +1736,10 @@ fn compile_expr_single(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
                 },
                 right(_) => {
                     s0 = ld_rax_slot(st5, l_slot)
-                    s1 = ld_rcx_slot(s0, r_slot)
-                    s2 = emit3(s1, 72, 57, 200)
-                    s3 = emit3(s2, 15, 147, 192)
-                    s4 = emit4(s3, 72, 15, 182, 192)
-                    st_rax_slot(s4, dst)
+                    s1 = cmp_rax_slot(s0, r_slot)
+                    s2 = emit3(s1, 15, 147, 192)
+                    s3 = emit4(s2, 72, 15, 182, 192)
+                    st_rax_slot(s3, dst)
                 }
             }
             (st6, dst, 2)
@@ -1707,12 +1750,11 @@ fn compile_expr_single(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
                 (st4, r_slot, _) = compile_add(st3, 0)
                 (st5, dst) = alloc_slots(st4, 1)
                 st6 = ld_rax_slot(st5, l_slot)
-                st7 = ld_rcx_slot(st6, r_slot)
-                st8 = emit3(st7, 72, 57, 200)
-                st9 = emit3(st8, 15, 149, 192)
-                st10 = emit4(st9, 72, 15, 182, 192)
-                st11 = st_rax_slot(st10, dst)
-                (st11, dst, 2)
+                st7 = cmp_rax_slot(st6, r_slot)
+                st8 = emit3(st7, 15, 149, 192)
+                st9 = emit4(st8, 72, 15, 182, 192)
+                st10 = st_rax_slot(st9, dst)
+                (st10, dst, 2)
             },
             right(_) => (st2, l_slot, l_ty)
         }
@@ -1915,10 +1957,9 @@ fn ld_r12_slots_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits
     (st, k, sz, in_off, dst) = s
     match k < sz {
         left(_) => {
-            st1 = emit4(st, 73, 139, 132, 36)
-            st2 = emit_u32(st1, (in_off + k) * 8)
-            st3 = st_rax_slot(st2, dst + k)
-            inr((st3, k + 1, sz, in_off, dst))
+            st1 = emit_rsp_op(st, 73, 139, 0, in_off + k)
+            st2 = st_rax_slot(st1, dst + k)
+            inr((st2, k + 1, sz, in_off, dst))
         },
         right(_) => inl(st)
     }
@@ -1946,9 +1987,12 @@ fn st_r13_slots_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits
     match k < sz {
         left(_) => {
             st1 = ld_rax_slot(st, src + k)
-            st2 = emit3(st1, 73, 137, 133)
-            st3 = emit_u32(st2, (out_off + k) * 8)
-            inr((st3, k + 1, sz, out_off, src))
+            s_idx = out_off + k
+            st2 = match s_idx < 16 {
+                left(_) => emit4(st1, 73, 137, 69, s_idx * 8),
+                right(_) => emit_u32(emit3(st1, 73, 137, 133), s_idx * 8)
+            }
+            inr((st2, k + 1, sz, out_off, src))
         },
         right(_) => inl(st)
     }
