@@ -504,21 +504,63 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
                 const bg = &fwd.sub_graphs.items[m.body];
                 var body_lens = try diffGraph(gpa, tp, bg);
                 defer body_lens.deinit(gpa);
-                // Slim backward-only map body: (X..., dY...) -> (dX...)
+
+                // Shared-Primal R(map): pass already-computed outer primal array `pmap[outs[k]]`
+                // whenever backward nodes reference `body_lens.outputs[k]` (eliminates duplicate `exp2`/`rcp`/`rsqrt`!).
+                const n_py = bg.outputs.items.len;
+                const py_used = try gpa.alloc(bool, n_py);
+                defer gpa.free(py_used);
+                @memset(py_used, false);
+                for (body_lens.nodes.items) |ln| {
+                    for (body_lens.nodeInputs(ln)) |liw| {
+                        for (0..n_py) |k| if (liw == body_lens.outputs.items[k]) {
+                            py_used[k] = true;
+                        };
+                    }
+                }
+
                 var body_bwd = Graph{};
                 errdefer body_bwd.deinit(gpa);
-                const b_ins = try gpa.alloc(Wire, body_lens.inputs.items.len);
-                defer gpa.free(b_ins);
-                for (body_lens.inputs.items, 0..) |lw, i| b_ins[i] = try body_bwd.addInput(gpa, body_lens.wires.items[lw]);
-                const l_outs = try body_bwd.inlineGraph(gpa, &body_lens, b_ins);
-                defer gpa.free(l_outs);
-                for (bg.outputs.items.len..l_outs.len) |k| try body_bwd.addOutput(gpa, l_outs[k]);
+                for (body_lens.sub_graphs.items) |*sg| try body_bwd.sub_graphs.append(gpa, try sg.clone(gpa));
+                const lwmap = try gpa.alloc(Wire, body_lens.wires.items.len);
+                defer gpa.free(lwmap);
+                for (body_lens.inputs.items) |lw| lwmap[lw] = try body_bwd.addInput(gpa, body_lens.wires.items[lw]);
+                const py_in_w = try gpa.alloc(?Wire, n_py);
+                defer gpa.free(py_in_w);
+                for (0..n_py) |k| {
+                    py_in_w[k] = if (py_used[k]) try body_bwd.addInput(gpa, body_lens.wires.items[body_lens.outputs.items[k]]) else null;
+                }
+
+                var lin_tmp: std.ArrayList(Wire) = .empty;
+                defer lin_tmp.deinit(gpa);
+                var lty_tmp: std.ArrayList(TypeId) = .empty;
+                defer lty_tmp.deinit(gpa);
+                for (body_lens.nodes.items) |ln| {
+                    lin_tmp.clearRetainingCapacity();
+                    lty_tmp.clearRetainingCapacity();
+                    for (body_lens.nodeInputs(ln)) |liw| {
+                        var mapped = lwmap[liw];
+                        for (0..n_py) |k| if (py_in_w[k]) |yw| {
+                            if (liw == body_lens.outputs.items[k]) {
+                                mapped = yw;
+                                break;
+                            }
+                        };
+                        try lin_tmp.append(gpa, mapped);
+                    }
+                    const louts = body_lens.nodeOutputs(ln);
+                    for (louts) |low| try lty_tmp.append(gpa, body_lens.wires.items[low]);
+                    const new_louts = try body_bwd.emitMulti(gpa, ln.op, lin_tmp.items, lty_tmp.items);
+                    for (louts, 0..) |low, i| lwmap[low] = new_louts[i];
+                }
+                for (n_py..body_lens.outputs.items.len) |k| try body_bwd.addOutput(gpa, lwmap[body_lens.outputs.items[k]]);
 
                 const bwd_id = try out.addSubGraph(gpa, body_bwd);
                 tmp_in.clearRetainingCapacity();
                 tmp_ty.clearRetainingCapacity();
                 for (ins) |iw| try tmp_in.append(gpa, pmap[iw]);
                 for (outs) |ow| try tmp_in.append(gpa, try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, ow));
+                for (0..n_py) |k| if (py_used[k]) try tmp_in.append(gpa, pmap[outs[k]]);
                 for (ins) |iw| try tmp_ty.append(gpa, fwd.wires.items[iw]);
                 const d_outs = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .map = .{ .body = bwd_id, .len = m.len } }, tmp_in.items, tmp_ty.items));
                 defer gpa.free(d_outs);

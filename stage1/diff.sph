@@ -743,6 +743,176 @@ fn diff_rev_struct_node(st: Buf, out_gid: Bits, nid: Bits, op: Bits, p0: Bits, p
     }
 }
 
+fn sp_py_clear_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, k, n) = s
+    match k < n {
+        left(_) => {
+            s0 = store_buf(st, 890000 + k, 0)
+            s1 = store_buf(s0, 891000 + k, 999999)
+            inr((s1, k + 1, n))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn sp_py_match_out_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, k, n_py, bl_out0, liw) = s
+    match k < n_py {
+        left(_) => {
+            (s0, pow) = gl_get(st, bl_out0 + k)
+            s1 = match liw == pow { left(_) => store_buf(s0, 890000 + k, 1), right(_) => s0 }
+            inr((s1, k + 1, n_py, bl_out0, liw))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn sp_py_scan_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, nin, i0, n_py, bl_out0) = s
+    match i < nin {
+        left(_) => {
+            (s0, liw) = gl_get(st, i0 + i)
+            s1 = loop(sp_py_match_out_step, (s0, 0, n_py, bl_out0, liw))
+            inr((s1, i + 1, nin, i0, n_py, bl_out0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn sp_py_scan_nodes_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, nid, n_py, bl_out0) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (s0, i0) = gn_in0(st, nid)
+            (s1, nin) = gn_nin(s0, nid)
+            (s2, nxt) = gn_next(s1, nid)
+            s3 = loop(sp_py_scan_ins_step, (s2, 0, nin, i0, n_py, bl_out0))
+            inr((s3, nxt, n_py, bl_out0))
+        }
+    }
+}
+
+fn sp_py_count_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (st, k, n_py, acc) = s
+    match k < n_py {
+        left(_) => {
+            (s0, u) = load_buf(st, 890000 + k)
+            inr((s0, k + 1, n_py, acc + u))
+        },
+        right(_) => inl((st, acc))
+    }
+}
+
+fn sp_py_add_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, k, n_py, bl_out0, bbin0, idx) = s
+    match k < n_py {
+        left(_) => {
+            (s0, u) = load_buf(st, 890000 + k)
+            (s1, nidx) = match u == 1 {
+                left(_) => {
+                    (t0, pow) = gl_get(s0, bl_out0 + k)
+                    (t1, pty) = gw_ty(t0, pow)
+                    (t2, yw) = g_new_wire(t1, pty)
+                    t3 = gl_set(t2, bbin0 + idx, yw)
+                    t4 = store_buf(t3, 891000 + k, yw)
+                    (t4, idx + 1)
+                },
+                right(_) => (s0, idx)
+            }
+            inr((s1, k + 1, n_py, bl_out0, bbin0, nidx))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn sp_py_find_subst_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, k, n_py, bl_out0, sw) = s
+    match k < n_py {
+        left(_) => {
+            (s0, yw) = load_buf(st, 891000 + k)
+            match yw == 999999 {
+                left(_) => inr((s0, k + 1, n_py, bl_out0, sw)),
+                right(_) => {
+                    (s1, pow) = gl_get(s0, bl_out0 + k)
+                    match sw == pow { left(_) => inl((s1, yw)), right(_) => inr((s1, k + 1, n_py, bl_out0, sw)) }
+                }
+            }
+        },
+        right(_) => inl((st, 999999))
+    }
+}
+
+fn sp_py_map_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, nin, sin0, din0, n_py, bl_out0) = s
+    match i < nin {
+        left(_) => {
+            (s0, sw) = gl_get(st, sin0 + i)
+            (s1, sub) = loop(sp_py_find_subst_step, (s0, 0, n_py, bl_out0, sw))
+            (s2, dw) = match sub == 999999 { left(_) => wmap_get(s1, sw), right(_) => (s1, sub) }
+            s3 = gl_set(s2, din0 + i, dw)
+            inr((s3, i + 1, nin, sin0, din0, n_py, bl_out0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn sp_py_clone_nodes_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, dst_gid, nid, n_py, bl_out0) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (s0, op) = gn_op(st, nid)
+            (s1, p0) = gn_p0(s0, nid)
+            (s2, p1) = gn_p1(s1, nid)
+            (s3, p2) = gn_p2(s2, nid)
+            (s4, sin0) = gn_in0(s3, nid)
+            (s5, nin) = gn_nin(s4, nid)
+            (s6, sout0) = gn_out0(s5, nid)
+            (s7, nout) = gn_nout(s6, nid)
+            (s8, nxt) = gn_next(s7, nid)
+            (s9, din0) = gl_alloc(s8, nin)
+            (s10, dout0) = gl_alloc(s9, nout)
+            s11 = loop(sp_py_map_ins_step, (s10, 0, nin, sin0, din0, n_py, bl_out0))
+            s12 = loop(inline_alloc_outs_step, (s11, 0, nout, sout0, dout0))
+            (s13, _) = g_append_node(s12, dst_gid, op, p0, p1, p2, din0, nin, dout0, nout)
+            inr((s13, dst_gid, nxt, n_py, bl_out0))
+        }
+    }
+}
+
+fn sp_py_outer_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, k, n_py, fout0, min0, idx) = s
+    match k < n_py {
+        left(_) => {
+            (s0, u) = load_buf(st, 890000 + k)
+            (s1, nidx) = match u == 1 {
+                left(_) => {
+                    (t0, fw) = gl_get(s0, fout0 + k)
+                    (t1, pw) = wm0_get(t0, fw)
+                    (gl_set(t1, min0 + idx, pw), idx + 1)
+                },
+                right(_) => (s0, idx)
+            }
+            inr((s1, k + 1, n_py, fout0, min0, nidx))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn sp_py_copy_bwd_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, b_nin, bl_out0, bbout0) = s
+    match i < b_nin {
+        left(_) => {
+            (s0, sw) = gl_get(st, bl_out0 + i)
+            (s1, dw) = wmap_get(s0, sw)
+            s2 = gl_set(s1, bbout0 + i, dw)
+            inr((s2, i + 1, b_nin, bl_out0, bbout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
 fn diff_rev_higher_node(st: Buf, out_gid: Bits, nid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, fin0: Bits, nin: Bits, fout0: Bits, nout: Bits) -> Buf {
     match op == 24 {
         left(_) => {
@@ -812,30 +982,40 @@ fn diff_rev_higher_node(st: Buf, out_gid: Bits, nid: Bits, op: Bits, p0: Bits, p
                     },
                     right(_) => match op == 20 {
                         left(_) => {
-                            // map(body=p0, len=p1)
+                            // Shared-Primal R(map): pass already-computed outer primal outputs `pmap[outs[k]]`
+                            // whenever backward nodes reference `body_lens.outputs[k]`!
                             (s0, body_lens) = diff_graph(st, p0)
                             (s1, bl_in0) = g_in0(s0, body_lens)
                             (s2, bl_nin) = g_nin(s1, body_lens)
-                            (s3, b_nout) = g_nout(s2, p0)
+                            (s2b, bl_out0) = g_out0(s2, body_lens)
+                            (s2c, bl_head) = g_head(s2b, body_lens)
+                            (s3, b_nout) = g_nout(s2c, p0)
                             (s4, b_nin) = g_nin(s3, p0)
-                            (s5, bbwd) = g_new(s4)
-                            (s6, bbin0) = gl_alloc(s5, bl_nin)
-                            s7 = g_set_inputs(s6, bbwd, bbin0, bl_nin)
+                            s4a = loop(sp_py_clear_step, (s4, 0, b_nout))
+                            s4b = loop(sp_py_scan_nodes_step, (s4a, bl_head, b_nout, bl_out0))
+                            (s4c, n_py_u) = loop(sp_py_count_step, (s4b, 0, b_nout, 0))
+
+                            (s5, bbwd) = g_new(s4c)
+                            (s6, bbin0) = gl_alloc(s5, bl_nin + n_py_u)
+                            s7 = g_set_inputs(s6, bbwd, bbin0, bl_nin + n_py_u)
                             (s8, arg0) = load_buf(s7, 27)
                             s9 = store_buf(s8, 27, arg0 + bl_nin)
                             s10 = loop(diff_scan_bwd_ins_step, (s9, 0, bl_nin, bl_in0, bbin0, arg0))
-                            s11 = g_inline_to_retbuf(s10, bbwd, body_lens, arg0)
+                            s10b = loop(sp_py_add_ins_step, (s10, 0, b_nout, bl_out0, bbin0 + bl_nin, 0))
+                            s10c = loop(inline_bind_ins_step, (s10b, 0, bl_nin, bl_in0, arg0))
+                            s11 = loop(sp_py_clone_nodes_step, (s10c, bbwd, bl_head, b_nout, bl_out0))
                             s12 = store_buf(s11, 27, arg0)
                             (s13, bbout0) = gl_alloc(s12, b_nin)
                             s14 = g_set_outputs(s13, bbwd, bbout0, b_nin)
-                            s15 = loop(diff_scan_copy_outs_step, (s14, 0, b_nin, b_nout, bbout0))
+                            s15 = loop(sp_py_copy_bwd_outs_step, (s14, 0, b_nin, bl_out0 + b_nout, bbout0))
 
-                            (s16, min0) = gl_alloc(s15, nin + nout)
+                            (s16, min0) = gl_alloc(s15, nin + nout + n_py_u)
                             s17 = loop(diff_map_pmap_ins_step, (s16, 0, nin, fin0, min0))
                             s18 = loop(diff_scan_bwd_call_in_step, (s17, out_gid, 0, nout, fout0, min0 + nin))
-                            (s19, mout0) = gl_alloc(s18, nin)
+                            s18b = loop(sp_py_outer_ins_step, (s18, 0, b_nout, fout0, min0 + nin + nout, 0))
+                            (s19, mout0) = gl_alloc(s18b, nin)
                             s20 = loop(diff_alloc_same_tys_step, (s19, 0, nin, fin0, mout0))
-                            (s21, _) = g_append_node(s20, out_gid, 20, bbwd, p1, 0, min0, nin + nout, mout0, nin)
+                            (s21, _) = g_append_node(s20, out_gid, 20, bbwd, p1, 0, min0, nin + nout + n_py_u, mout0, nin)
                             loop(diff_add_arr_grads_step, (s21, out_gid, 0, nin, fin0, mout0))
                         },
                         right(_) => {
@@ -1395,7 +1575,7 @@ fn rw_node(st: Buf, out_gid: Bits, nid: Bits) -> Buf {
             },
             right(_) => match op == 5 {
                 left(_) => {
-                    // mul: const-fold, x*0=0, x*1=x, -(-x)=x, commutative CSE
+                    // mul: const-fold, x*0=0, x*1=x, unified `(x * c1) * c2 => x * (c1 * c2)` (subsumes `-(-x)=x` & `ln2*log2e=1`), CSE
                     (s0, sow) = gl_get(st8, sout0)
                     (s1, ia) = gl_get(s0, sin0)
                     (s2, ib) = gl_get(s1, sin0 + 1)
@@ -1405,7 +1585,6 @@ fn rw_node(st: Buf, out_gid: Bits, nid: Bits) -> Buf {
                     (s6, tb) = wm0_get(s5, b)
                     (s7, va) = wm1_get(s6, a)
                     (s8, vb) = wm1_get(s7, b)
-                    m1_bits = 13830554455654793216
                     one_bits = 4607182418800017408
                     match ta * tb == 1 {
                         left(_) => {
@@ -1424,23 +1603,37 @@ fn rw_node(st: Buf, out_gid: Bits, nid: Bits) -> Buf {
                                 right(_) => match ta == 1 {
                                     left(_) => match va == one_bits {
                                         left(_) => wmap_set(s8, sow, b),
-                                        right(_) => match va == m1_bits {
-                                            left(_) => match tb == 2 {
-                                                left(_) => wmap_set(s8, sow, vb),
-                                                right(_) => rw_emit_mul_neg(s8, out_gid, a, b, b, sow)
+                                        right(_) => match tb == 2 {
+                                            left(_) => {
+                                                (s9, cb1) = wm2_get(s8, b)
+                                                pb = f64_to_u64(u64_to_f64(va) * u64_to_f64(cb1))
+                                                match pb == one_bits {
+                                                    left(_) => wmap_set(s9, sow, vb),
+                                                    right(_) => {
+                                                        (s10, cw) = rw_emit_const(s9, out_gid, pb)
+                                                        rw_emit_mul_const(s10, out_gid, cw, vb, vb, pb, sow)
+                                                    }
+                                                }
                                             },
-                                            right(_) => rw_emit_comm(s8, out_gid, 5, 3, a, b, sow)
+                                            right(_) => rw_emit_mul_const(s8, out_gid, a, b, b, va, sow)
                                         }
                                     },
                                     right(_) => match tb == 1 {
                                         left(_) => match vb == one_bits {
                                             left(_) => wmap_set(s8, sow, a),
-                                            right(_) => match vb == m1_bits {
-                                                left(_) => match ta == 2 {
-                                                    left(_) => wmap_set(s8, sow, va),
-                                                    right(_) => rw_emit_mul_neg(s8, out_gid, a, b, a, sow)
+                                            right(_) => match ta == 2 {
+                                                left(_) => {
+                                                    (s9, ca1) = wm2_get(s8, a)
+                                                    pb = f64_to_u64(u64_to_f64(vb) * u64_to_f64(ca1))
+                                                    match pb == one_bits {
+                                                        left(_) => wmap_set(s9, sow, va),
+                                                        right(_) => {
+                                                            (s10, cw) = rw_emit_const(s9, out_gid, pb)
+                                                            rw_emit_mul_const(s10, out_gid, cw, va, va, pb, sow)
+                                                        }
+                                                    }
                                                 },
-                                                right(_) => rw_emit_comm(s8, out_gid, 5, 3, a, b, sow)
+                                                right(_) => rw_emit_mul_const(s8, out_gid, a, b, a, vb, sow)
                                             }
                                         },
                                         right(_) => rw_emit_comm(s8, out_gid, 5, 3, a, b, sow)
@@ -1503,7 +1696,7 @@ fn rw_emit_comm(st: Buf, out_gid: Bits, op: Bits, ctag: Bits, a: Bits, b: Bits, 
     }
 }
 
-fn rw_emit_mul_neg(st: Buf, out_gid: Bits, a: Bits, b: Bits, orig_x: Bits, sow: Bits) -> Buf {
+fn rw_emit_mul_const(st: Buf, out_gid: Bits, a: Bits, b: Bits, orig_x: Bits, c_bits: Bits, sow: Bits) -> Buf {
     lo = match a < b { left(_) => a, right(_) => b }
     hi = match a < b { left(_) => b, right(_) => a }
     (st1, hit) = cse_lookup(st, 3, lo, hi)
@@ -1512,8 +1705,9 @@ fn rw_emit_mul_neg(st: Buf, out_gid: Bits, a: Bits, b: Bits, orig_x: Bits, sow: 
             (st2, nw) = g_emit2(st1, out_gid, 5, 0, 0, 0, lo, hi, 5)
             st3 = wm0_set(st2, nw, 2)
             st4 = wm1_set(st3, nw, orig_x)
-            st5 = cse_put(st4, 3, lo, hi, nw)
-            wmap_set(st5, sow, nw)
+            st5 = wm2_set(st4, nw, c_bits)
+            st6 = cse_put(st5, 3, lo, hi, nw)
+            wmap_set(st6, sow, nw)
         },
         right(_) => wmap_set(st1, sow, hit)
     }

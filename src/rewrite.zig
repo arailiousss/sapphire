@@ -23,7 +23,7 @@ const CseKey = struct {
 
 const WireMeta = struct {
     const_real: ?f64 = null,
-    neg_of: ?Wire = null,
+    mul_const: ?struct { x: Wire, c: f64 } = null,
     pair_of: ?[2]Wire = null,
     pack_arr_node: ?u32 = null,
     trans_of: ?Wire = null,
@@ -186,15 +186,51 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     wmap[orig_outs[0]] = a;
                     continue;
                 }
-                if (ca != null and ca.? == -1.0) {
-                    if (ctx.meta.items[b].neg_of) |x| {
-                        wmap[orig_outs[0]] = x;
+                // Unified multiplicative constant associativity: `(x * c1) * c2 => x * (c1 * c2)`
+                // (subsumes `-(-x) => x` when c1=c2=-1 and collapses `ln2 * log2e => 1.0`!).
+                if (ca != null) {
+                    if (ctx.meta.items[b].mul_const) |mc| {
+                        const prod = ca.? * mc.c;
+                        if (prod == 1.0) {
+                            wmap[orig_outs[0]] = mc.x;
+                            continue;
+                        }
+                        const cw = try ctx.emitConst(prod);
+                        const lo_c = @min(cw, mc.x);
+                        const hi_c = @max(cw, mc.x);
+                        const kc = CseKey{ .tag = 3, .a = lo_c, .b = hi_c };
+                        if (ctx.cse.get(kc)) |ew| {
+                            wmap[orig_outs[0]] = ew;
+                            continue;
+                        }
+                        const wc = try out.emit(gpa, .mul, &.{ lo_c, hi_c }, TypePool.REAL);
+                        try ctx.sync();
+                        ctx.meta.items[wc].mul_const = .{ .x = mc.x, .c = prod };
+                        try ctx.cse.put(kc, wc);
+                        wmap[orig_outs[0]] = wc;
                         continue;
                     }
                 }
-                if (cb != null and cb.? == -1.0) {
-                    if (ctx.meta.items[a].neg_of) |x| {
-                        wmap[orig_outs[0]] = x;
+                if (cb != null) {
+                    if (ctx.meta.items[a].mul_const) |mc| {
+                        const prod = cb.? * mc.c;
+                        if (prod == 1.0) {
+                            wmap[orig_outs[0]] = mc.x;
+                            continue;
+                        }
+                        const cw = try ctx.emitConst(prod);
+                        const lo_c = @min(cw, mc.x);
+                        const hi_c = @max(cw, mc.x);
+                        const kc = CseKey{ .tag = 3, .a = lo_c, .b = hi_c };
+                        if (ctx.cse.get(kc)) |ew| {
+                            wmap[orig_outs[0]] = ew;
+                            continue;
+                        }
+                        const wc = try out.emit(gpa, .mul, &.{ lo_c, hi_c }, TypePool.REAL);
+                        try ctx.sync();
+                        ctx.meta.items[wc].mul_const = .{ .x = mc.x, .c = prod };
+                        try ctx.cse.put(kc, wc);
+                        wmap[orig_outs[0]] = wc;
                         continue;
                     }
                 }
@@ -207,7 +243,11 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                 }
                 const w = try out.emit(gpa, .mul, &.{ lo, hi }, TypePool.REAL);
                 try ctx.sync();
-                if (ca != null and ca.? == -1.0) ctx.meta.items[w].neg_of = b else if (cb != null and cb.? == -1.0) ctx.meta.items[w].neg_of = a;
+                if (ca != null) {
+                    ctx.meta.items[w].mul_const = .{ .x = b, .c = ca.? };
+                } else if (cb != null) {
+                    ctx.meta.items[w].mul_const = .{ .x = a, .c = cb.? };
+                }
                 try ctx.cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
