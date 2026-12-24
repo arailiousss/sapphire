@@ -78,6 +78,12 @@ pub const Op = union(enum) {
     box, // A -> !A (Benton promotion: requires copyable or pure-env closure)
     unbox, // !A -> A (Benton dereliction)
 
+    // Linear Dynamic Heap Buffer (self-hosting systems primitive strictly in L)
+    alloc_buf, // (len: Bits) -> Buf
+    load_buf, // (b: Buf, idx: Bits) -> (Buf, Bits)
+    store_buf, // (b: Buf, idx: Bits, val: Bits) -> Buf
+    free_buf, // (b: Buf) -> 1
+
     // Linear Hardware Edge
     extern_op: []const u8,
 };
@@ -521,6 +527,36 @@ pub const Graph = struct {
                 const it = tp.get(wt[ins[0]]);
                 if (it != .bang or it.bang != wt[outs[0]]) return error.TypeMismatch;
                 boxable[outs[0]] = true;
+            },
+            .alloc_buf => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (wt[ins[0]] != TypePool.BITS or ot != .cap or ot.cap != .buf) return error.TypeMismatch;
+            },
+            .load_buf => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 2 or outs.len != 2) return error.ArityMismatch;
+                const b0 = tp.get(wt[ins[0]]);
+                const b1 = tp.get(wt[outs[0]]);
+                if (b0 != .cap or b0.cap != .buf or wt[ins[1]] != TypePool.BITS or b1 != .cap or b1.cap != .buf or wt[outs[1]] != TypePool.BITS) return error.TypeMismatch;
+            },
+            .store_buf => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 3 or outs.len != 1) return error.ArityMismatch;
+                const b0 = tp.get(wt[ins[0]]);
+                const b1 = tp.get(wt[outs[0]]);
+                if (b0 != .cap or b0.cap != .buf or wt[ins[1]] != TypePool.BITS or wt[ins[2]] != TypePool.BITS or b1 != .cap or b1.cap != .buf) return error.TypeMismatch;
+            },
+            .free_buf => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const b0 = tp.get(wt[ins[0]]);
+                if (b0 != .cap or b0.cap != .buf or wt[outs[0]] != TypePool.UNIT) return error.TypeMismatch;
             },
             .extern_op => {
                 is_diff.* = false;

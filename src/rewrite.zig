@@ -486,7 +486,7 @@ fn deadWireElim(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) 
         ni -= 1;
         const n = src.nodes.items[ni];
         const outs = src.nodeOutputs(n);
-        var keep = (n.op == .extern_op);
+        var keep = (n.op == .extern_op or n.op == .free_buf);
         for (outs) |ow| {
             if (wire_live[ow]) keep = true;
             if (!tp.isCopyable(src.wires.items[ow])) {

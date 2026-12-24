@@ -331,6 +331,7 @@ const Parser = struct {
                 if (std.mem.eql(u8, t.text, "VramArena")) return self.tp.cap(self.gpa, .vram_arena);
                 if (std.mem.eql(u8, t.text, "File")) return self.tp.cap(self.gpa, .file);
                 if (std.mem.eql(u8, t.text, "Allocator")) return self.tp.cap(self.gpa, .allocator);
+                if (std.mem.eql(u8, t.text, "Buf")) return self.tp.cap(self.gpa, .buf);
                 return error.ExpectedType;
             },
             .lparen => {
@@ -531,6 +532,17 @@ const Parser = struct {
             return self.parseMap(g, env);
         }
         if (self.peek().kind == .ident and self.peekAt(1).kind == .lparen and self.peekAt(1).line == self.peek().line) {
+            if (std.mem.eql(u8, self.peek().text, "load_buf")) {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const bw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const iw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                const bty = try self.tp.cap(self.gpa, .buf);
+                const outs = try g.emitMulti(self.gpa, .load_buf, &.{ bw, iw }, &.{ bty, TypePool.BITS });
+                return self.gpa.dupe(Wire, outs);
+            }
             if (self.mod.getFn(self.peek().text)) |callee| {
                 if (callee.outputs.items.len > 1) {
                     _ = self.advance();
@@ -1082,6 +1094,15 @@ const Parser = struct {
         } else if (std.mem.eql(u8, name, "set")) {
             if (a.len != 3) return error.ArityMismatch;
             return g.emit(self.gpa, .set, a, g.wires.items[a[0]]);
+        } else if (std.mem.eql(u8, name, "alloc_buf")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .alloc_buf, a, try self.tp.cap(self.gpa, .buf));
+        } else if (std.mem.eql(u8, name, "store_buf")) {
+            if (a.len != 3) return error.ArityMismatch;
+            return g.emit(self.gpa, .store_buf, a, try self.tp.cap(self.gpa, .buf));
+        } else if (std.mem.eql(u8, name, "free_buf")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .free_buf, a, TypePool.UNIT);
         } else if (std.mem.eql(u8, name, "transpose")) {
             if (a.len != 1) return error.ArityMismatch;
             const ot = self.tp.get(g.wires.items[a[0]]);

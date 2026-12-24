@@ -22,6 +22,7 @@ pub const Value = union(enum) {
     array: []ValId,
     closure: struct { graph: *const Graph, env: []ValId },
     boxed: ValId,
+    buf: []u64,
 };
 
 pub const EvalError = error{
@@ -40,6 +41,7 @@ pub const Store = struct {
             switch (v) {
                 .array => |a| gpa.free(a),
                 .closure => |c| gpa.free(c.env),
+                .buf => |b| if (b.len > 0) gpa.free(b),
                 else => {},
             }
         }
@@ -281,6 +283,35 @@ pub fn evalGraph(
             },
             .box => wvals[outs[0]] = try store.put(gpa, .{ .boxed = wvals[ins[0]] }),
             .unbox => wvals[outs[0]] = store.get(wvals[ins[0]]).boxed,
+            .alloc_buf => {
+                const len: usize = @intCast(store.get(wvals[ins[0]]).bits);
+                const mem = try gpa.alloc(u64, len);
+                @memset(mem, 0);
+                wvals[outs[0]] = try store.put(gpa, .{ .buf = mem });
+            },
+            .load_buf => {
+                const bid = wvals[ins[0]];
+                const b = store.get(bid).buf;
+                const idx: usize = @intCast(store.get(wvals[ins[1]]).bits);
+                if (idx >= b.len) return error.IndexOutOfBounds;
+                wvals[outs[0]] = bid;
+                wvals[outs[1]] = try store.put(gpa, .{ .bits = b[idx] });
+            },
+            .store_buf => {
+                const bid = wvals[ins[0]];
+                const b = store.get(bid).buf;
+                const idx: usize = @intCast(store.get(wvals[ins[1]]).bits);
+                if (idx >= b.len) return error.IndexOutOfBounds;
+                b[idx] = store.get(wvals[ins[2]]).bits;
+                wvals[outs[0]] = bid;
+            },
+            .free_buf => {
+                const bid = wvals[ins[0]];
+                const b = store.vals.items[bid].buf;
+                if (b.len > 0) gpa.free(b);
+                store.vals.items[bid].buf = &.{};
+                wvals[outs[0]] = try store.put(gpa, .unit);
+            },
             .extern_op => return error.UnsupportedExtern,
         }
     }

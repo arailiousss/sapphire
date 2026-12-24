@@ -122,3 +122,14 @@ fn lin_stream_call(b: Bits, s: GpuStream) -> (Bits, GpuStream) {
     f = fn(x: Bits) -o (x + 1, s)
     f(b)
 }
+
+// 9. Linear Dynamic Heap Buffer (`Buf` strictly in L -> Linux SYS_mmap/SYS_munmap, zero GC!).
+fn buf_sum(n: Bits) -> Bits {
+    b0 = alloc_buf(4)
+    b1 = store_buf(b0, 0, n)
+    b2 = store_buf(b1, 1, n * n)
+    (b3, v0) = load_buf(b2, 0)
+    (b4, v1) = load_buf(b3, 1)
+    _ = free_buf(b4)
+    v0 + v1
+}

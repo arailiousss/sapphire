@@ -547,6 +547,47 @@ fn emitGraphBody(
                 const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
                 a.patchJump(jb, lp);
             },
+            .alloc_buf => {
+                // Linux SYS_mmap(0, (len+1)*8, PROT_RW, MAP_PRIVATE|ANON, -1, 0); store byte size at [ptr], return ptr+8.
+                const sz_slot = a.allocSlots(1);
+                const out_slot = a.allocSlots(1);
+                wslot[outs[0]] = out_slot;
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x83, 0xC0, 0x01, 0x48, 0xC1, 0xE0, 0x03 }); // add rax,1; shl rax,3
+                try a.stRaxSlot(sz_slot);
+                try a.emit(&.{ 0x48, 0x89, 0xC6, 0x48, 0x31, 0xFF }); // mov rsi,rax; xor rdi,rdi
+                try a.emit(&.{ 0x48, 0xC7, 0xC2, 0x03, 0x00, 0x00, 0x00 }); // mov rdx, 3 (PROT_READ|PROT_WRITE)
+                try a.emit(&.{ 0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00 }); // mov r10, 0x22 (MAP_PRIVATE|ANON)
+                try a.emit(&.{ 0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF }); // mov r8, -1
+                try a.emit(&.{ 0x4D, 0x31, 0xC9 }); // xor r9, r9
+                try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,9; syscall
+                try a.ldRcxSlot(sz_slot);
+                try a.emit(&.{ 0x48, 0x89, 0x08, 0x48, 0x83, 0xC0, 0x08 }); // mov [rax],rcx; add rax,8
+                try a.stRaxSlot(out_slot);
+            },
+            .load_buf => {
+                const v_slot = a.allocSlots(1);
+                wslot[outs[0]] = wslot[ins[0]];
+                wslot[outs[1]] = v_slot;
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x8B, 0x04, 0xC8 }); // mov rax, [rax + rcx*8]
+                try a.stRaxSlot(v_slot);
+            },
+            .store_buf => {
+                wslot[outs[0]] = wslot[ins[0]];
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x8B, 0x94, 0x24 }); // mov rdx, [rsp + disp32]
+                try a.emitU32(Asm.disp(wslot[ins[2]]));
+                try a.emit(&.{ 0x48, 0x89, 0x14, 0xC8 }); // mov [rax + rcx*8], rdx
+            },
+            .free_buf => {
+                // Linux SYS_munmap(ptr - 8, [ptr - 8])
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x83, 0xE8, 0x08, 0x48, 0x89, 0xC7, 0x48, 0x8B, 0x30 }); // sub rax,8; mov rdi,rax; mov rsi,[rax]
+                try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x0B, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,11; syscall
+            },
             else => return error.UnsupportedOpInX86,
         }
     }
@@ -557,15 +598,14 @@ fn emitGraphBody(
     }
 }
 
-/// Compiles any validated Sapphire graph into executable native Linux x86_64 machine code!
-pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!CompiledFn {
-    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedTarget;
+/// Emits raw executable SysV x86_64 machine-code bytes for `g` (reusable by both JIT `mmap` and ELF64 emitter!).
+pub fn emitMachineCode(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!struct { code: []u8, in_slots: usize, out_slots: usize } {
     _ = try g.validate(gpa, tp);
 
     var a = Asm{ .gpa = gpa };
-    defer a.deinit();
+    errdefer a.deinit();
 
-    // SysV x86_64 leaf prologue: push r12, r13; mov r12, rdi; mov r13, rsi; sub rsp, <frame>
+    // SysV x86_64 prologue: push r12, r13; mov r12, rdi; mov r13, rsi; sub rsp, <frame>
     try a.emit(&.{ 0x41, 0x54, 0x41, 0x55 }); // push r12; push r13
     try a.emit(&.{ 0x49, 0x89, 0xFC, 0x49, 0x89, 0xF5 }); // mov r12, rdi; mov r13, rsi
     try a.emit(&.{ 0x48, 0x81, 0xEC }); // sub rsp, imm32
@@ -643,8 +683,17 @@ pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) 
     try a.emitU32(frame_bytes);
     try a.emit(&.{ 0x41, 0x5D, 0x41, 0x5C, 0xC3 }); // pop r13; pop r12; ret
 
+    return .{ .code = try a.code.toOwnedSlice(gpa), .in_slots = in_off, .out_slots = out_off };
+}
+
+/// Compiles any validated Sapphire graph into executable native Linux x86_64 machine code!
+pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!CompiledFn {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedTarget;
+    const mc = try emitMachineCode(gpa, tp, g);
+    defer gpa.free(mc.code);
+
     const page_sz = std.heap.page_size_min;
-    const map_len = (a.code.items.len + page_sz - 1) & ~(page_sz - 1);
+    const map_len = (mc.code.len + page_sz - 1) & ~(page_sz - 1);
     const rc = std.os.linux.mmap(
         null,
         map_len,
@@ -655,11 +704,11 @@ pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) 
     );
     if (rc > std.math.maxInt(usize) - 4096) return error.MmapFailed;
     const mem: []align(page_sz) u8 = @as([*]align(page_sz) u8, @ptrFromInt(rc))[0..map_len];
-    @memcpy(mem[0..a.code.items.len], a.code.items);
+    @memcpy(mem[0..mc.code.len], mc.code);
     return .{
         .mem = mem,
-        .code_len = a.code.items.len,
-        .in_slots = in_off,
-        .out_slots = out_off,
+        .code_len = mc.code.len,
+        .in_slots = mc.in_slots,
+        .out_slots = mc.out_slots,
     };
 }

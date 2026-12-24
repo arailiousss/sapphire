@@ -26,10 +26,12 @@ $$\mathcal{D} \quad \hookrightarrow \quad \mathcal{C} \quad \underset{U}{\overse
 - [x] **Milestone 3:** Bijective `.sph` surface equation syntax (`src/parser.zig`: zero function-coloring keywords, single-assignment wires, `(a, b, c)` tuple/array destructuring, `match`/`loop`/`scan`, automatic $\mathcal{D}/\mathcal{C}/\mathcal{L}$ inference & Theorem 1 rejection) + `examples/qhn_core.sph` + `sapphire compile` CLI verified end-to-end `.sph → R → Rewrite → 0-spill PTX → live RTX 5090`.
 - [x] **Milestone 4a/4b:** `BF16` boundary PTX lowering (`v2/v4.u32` + `cvt.rn.bf16x2.f32`, `36r/35r` `0` spills, bit-identical `0.00e0` parity & `1.14×` wall-clock vs hand-coded QHN `qglu_bwd_bf16`) + Lean Git Hypothesis A/B discipline (`reject/s1..s3`) + irreducible collective array ops (`map`, `sum`, `broadcast`; $\mathbf{R}(\Sigma_N)=\Delta_N, \mathbf{R}(\Delta_N)=\Sigma_N$) lowering to warp `shfl.sync.bfly.b32` + `.shared` reductions (`RMSNorm(2048)` auto-backward from 3 lines of `.sph`: `20` nodes, `38r/36r` `0` spills, `1,862 GB/s` FP32 / `5,440 GB/s` BF16 live on RTX 5090).
 - [x] **Milestone 5:**
-  - **5a (Tensor Core `mma.sync`):** Bilinear `matmul` + `transpose` (exact closed-form $\mathbf{R}$ across all 4 transpose layouts + $\mathbf{R}\circ\mathbf{R}$ Schwarz + rewriter transpose fusion) lowering directly to raw PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` (`55r/64r` `0` spills on `sm_120a` & `sm_86`, **`90.3 TFLOP/s`** `1024^3` BF16 live on RTX 5090 with zero cuBLAS/LLVM).
+  - **5a (Tensor Core `mma.sync` + `ldmatrix` `S5`):** Bilinear `matmul` + `transpose` (exact closed-form $\mathbf{R}$ across all 4 transpose layouts + $\mathbf{R}\circ\mathbf{R}$ Schwarz + rewriter transpose fusion) lowering directly to raw PTX `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` + warp `ldmatrix.sync.aligned.m8n8.x4`/`.x4.trans` (`64r/63r` `0` spills on `sm_120a` & `sm_86`, **`176.5–178.5 TFLOP/s`** = **`93.2%–95.5%` of NVIDIA Blackwell `cuBLAS 13`** on QHN T1 `4096×2048×2048` BF16 with zero cuBLAS/LLVM; `reject/s4,s6,s7` archived).
   - **5b (Closed Monoidal $\otimes \dashv \multimap$ & Benton $F \dashv U$):** First-class linear closures (`curry`/`apply`, `fn(x: A) -o ...`), Benton `!` promotion/dereliction (`box`/`unbox`), higher-order β-reduction straight into smooth $\mathcal{D}$, and Theorem 1/2 rejection of linear closure clone/drop/box smuggling.
   - **5c (Direct Native x86_64 CPU Backend):** Raw Linux x86_64 SSE2/ALU/branch/loop machine-code emitter (`src/x86.zig`, zero LLVM, zero C compiler, zero `libc`) verified on `Q-GLU` auto-bwd, `1D` Cayley `Scan`, `RMSNorm(2048)` auto-bwd, and Turing-complete Elgot $\mathrm{Tr}_{\oplus}$ (`sum_to(1_000_000)`).
-- [ ] **Milestone 6:** Full QHN `2D` Householder Compact WY + multi-stream `GpuStream` scheduler, core stdlib & self-hosting.
+- [x] **Milestone 6:**
+  - **6a (Full QHN Block & Dual-Stream `GpuStream` CUDA Graph):** End-to-end 5-kernel QHN FFN block (`RMSNorm1024 → [s0: Linear_U || s1: Linear_Z] → Q-GLU → Linear_O`) compiled 100% from `.sph` (zero LLVM, zero cuBLAS) with concurrent dual-stream CUDA Graph capture & replay (`0.058 ms`, **`110.7 TFLOP/s` effective** live on RTX 5090).
+  - **6b (`sapphire run`, Standalone Static ELF64 Emitter & Linear Heap `Buf`):** Linear dynamic heap token `Buf` strictly in $\mathcal{L}$ (`alloc_buf`/`load_buf`/`store_buf`/`free_buf` → Linux `SYS_mmap`/`SYS_munmap`, compile-time Theorem 1 leak & use-after-free rejection), `sapphire run` native x86_64 runner, and `sapphire build-elf` direct `~1 KiB` static Linux x86_64 ELF64 binary emitter (`src/elf.zig`, zero LLVM, zero `ld`, zero `libc`).
 
 ## Build & Verify
 
@@ -43,4 +45,11 @@ zig build verify
 # Differentiate, optimize, and emit raw 0-spill Blackwell PTX directly from .sph source
 ./zig-out/bin/sapphire compile examples/qhn_core.sph qglu --diff --bf16 --ptx --arch sm_120a
 ./zig-out/bin/sapphire compile examples/qhn_core.sph rmsnorm --diff --ptx --arch sm_120a
+
+# Run any .sph function natively on x86_64 (zero LLVM, zero libc)
+./zig-out/bin/sapphire run examples/qhn_core.sph sum_to 1000000
+./zig-out/bin/sapphire run examples/qhn_core.sph buf_sum 42
+
+# Compile a .sph function directly to a standalone ~1 KiB static Linux x86_64 ELF64 executable
+./zig-out/bin/sapphire build-elf examples/qhn_core.sph sum_to -o /tmp/sum_to && /tmp/sum_to 1000000
 ```

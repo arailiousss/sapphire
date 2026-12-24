@@ -12,6 +12,7 @@ pub const diff = @import("diff.zig");
 pub const rewrite = @import("rewrite.zig");
 pub const ptx = @import("ptx.zig");
 pub const x86 = @import("x86.zig");
+pub const elf = @import("elf.zig");
 pub const parser = @import("parser.zig");
 pub const cuda_run = if (build_options.enable_cuda) @import("cuda_run.zig") else struct {};
 const qhn_core_sph = @embedFile("qhn_core_sph");
@@ -936,7 +937,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (18 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (19 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -1761,11 +1762,83 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M6a COMPLETE] All categorical, PTX Tensor Core, closure, x86_64 & CUDA Graph gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M6b] Linear Dynamic Heap (Buf in L) & Static ELF64 Emitter\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M6.2. Linear Heap Buffer (`Buf` in L): Eval_CPU + Optimize + Native x86_64 SYS_mmap/SYS_munmap + Theorem 1 Leak/UAF Rejection!
+    {
+        const sph_buf = sph_mod.getFn("buf_sum") orelse return error.M6MissingFn;
+        const brep = try sph_buf.validate(gpa, &tp);
+        if (brep.is_pure or brep.is_differentiable or brep.linear_wires < 5) return error.M6BufTierWrong;
+
+        var buf_opt = try rewrite.optimizeGraph(gpa, &tp, sph_buf);
+        defer buf_opt.deinit(gpa);
+        _ = try buf_opt.validate(gpa, &tp);
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const b_eval = try eval.evalGraph(gpa, &store, &buf_opt, &.{try store.put(gpa, .{ .bits = 42 })});
+        defer gpa.free(b_eval);
+        if (store.get(b_eval[0]).bits != 1806) return error.M6BufEvalFailed;
+
+        var fn_buf = try x86.compileX86(gpa, &tp, &buf_opt);
+        defer fn_buf.deinit();
+        var bin = [1]u64{42};
+        var bout = [1]u64{0};
+        fn_buf.call(&bin, &bout);
+        if (bout[0] != 1806) return error.M6BufX86Failed;
+        bin[0] = 100;
+        fn_buf.call(&bin, &bout);
+        if (bout[0] != 10100) return error.M6BufX86Failed;
+
+        // Theorem 1 must statically reject both memory leak AND use-after-free on `Buf`!
+        var leak_m = try parser.parseModule(gpa, &tp, "fn bad_leak(n: Bits) -> Bits { b = alloc_buf(4)\n n }");
+        defer leak_m.deinit(gpa);
+        if (leak_m.getFn("bad_leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M6BufLeakAccepted;
+
+        var uaf_m = try parser.parseModule(gpa, &tp, "fn bad_uaf(n: Bits) -> Bits { b = alloc_buf(4)\n _ = free_buf(b)\n (b2, v) = load_buf(b, 0)\n _ = free_buf(b2)\n v }");
+        defer uaf_m.deinit(gpa);
+        if (uaf_m.getFn("bad_uaf").?.validate(gpa, &tp) != error.LinearUseViolation) return error.M6BufUafAccepted;
+
+        if (verbose) std.debug.print("  [PASS] M6.2 Linear Buf Heap (L, SYS_mmap/munmap, {d}B): buf_sum(42)=1806, buf_sum(100)=10100; leak & UAF rejected\n", .{fn_buf.code_len});
+    }
+
+    // M6.3. Standalone Static Linux x86_64 ELF64 Executable Emitter (0 LLVM, 0 ld, 0 libc!)
+    {
+        const sum_path = "/tmp/sapphire_m6_sum_elf";
+        const buf_path = "/tmp/sapphire_m6_buf_elf";
+        var sum_opt = try rewrite.optimizeGraph(gpa, &tp, sph_sum);
+        defer sum_opt.deinit(gpa);
+        const sph_buf = sph_mod.getFn("buf_sum") orelse return error.M6MissingFn;
+        var buf_opt = try rewrite.optimizeGraph(gpa, &tp, sph_buf);
+        defer buf_opt.deinit(gpa);
+
+        const sum_sz = try elf.writeExecutableElf64(gpa, io, &tp, &sum_opt, sum_path);
+        defer std.Io.Dir.cwd().deleteFile(io, sum_path) catch {};
+        const buf_sz = try elf.writeExecutableElf64(gpa, io, &tp, &buf_opt, buf_path);
+        defer std.Io.Dir.cwd().deleteFile(io, buf_path) catch {};
+
+        const run_sum = try std.process.run(gpa, io, .{ .argv = &.{ sum_path, "1000000" } });
+        defer gpa.free(run_sum.stdout);
+        defer gpa.free(run_sum.stderr);
+        if (!std.mem.eql(u8, run_sum.stdout, "499999500000\n")) return error.M6ElfSumFailed;
+
+        const run_buf = try std.process.run(gpa, io, .{ .argv = &.{ buf_path, "42" } });
+        defer gpa.free(run_buf.stdout);
+        defer gpa.free(run_buf.stderr);
+        if (!std.mem.eql(u8, run_buf.stdout, "1806\n")) return error.M6ElfBufFailed;
+
+        if (verbose) std.debug.print("  [PASS] M6.3 Standalone Static ELF64 (0 LLVM/ld/libc): sum_to={d}B (-> 499999500000), buf_sum={d}B (-> 1806)\n", .{ sum_sz, buf_sz });
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M6 COMPLETE] All categorical, PTX Tensor Core, closure, x86_64, CUDA Graph, Buf & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-6a categorical proofs, autodiff, PTX Tensor Cores, closures, x86_64, and QHN CUDA Graph" {
+test "milestone 0-6 categorical proofs, autodiff, PTX Tensor Cores, closures, x86_64, CUDA Graph, Buf & ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

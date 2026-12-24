@@ -15,6 +15,7 @@ pub const CapKind = enum(u8) {
     vram_arena,
     file,
     allocator,
+    buf,
 };
 
 pub const Type = union(enum) {
