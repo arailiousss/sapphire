@@ -31,6 +31,11 @@ pub const Type = union(enum) {
     bang: TypeId, // !A = F(U(A)): Benton LNL copyable modality
 };
 
+comptime {
+    if (@typeInfo(Type).@"union".field_names.len > 10) @compileError("Sapphire_min violation: Stage 0 Type constructor ceiling exceeded (<= 10)");
+    if (@typeInfo(CapKind).@"enum".field_names.len > 5) @compileError("Sapphire_min violation: Stage 0 CapKind ceiling exceeded (<= 5)");
+}
+
 pub const TypePool = struct {
     items: std.ArrayList(Type) = .empty,
 

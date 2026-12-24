@@ -1,0 +1,71 @@
+#!/bin/sh
+set -eu
+
+TOP="$(git rev-parse --show-toplevel)"
+. "$TOP/.githooks/ceilings.env"
+
+FROZEN_STAGE0="src/types.zig src/graph.zig src/eval.zig src/diff.zig src/rewrite.zig src/parser.zig src/ptx.zig src/gpu_dag.zig src/x86.zig src/elf.zig src/main.zig"
+
+# 1. Block forbidden files (Python, markdown/tsv/csv experiment logs)
+BAD_FILES="$(git diff --cached --name-only --diff-filter=ACM | grep -E '(\.py$|\.tsv$|\.csv$|IMPROVEMENT_LOG\.md$|HYPOTHESES\.md$)' || true)"
+if [ -n "$BAD_FILES" ]; then
+    echo "[BLOCK pre-commit] Forbidden file(s) staged (no Python, no .tsv/.csv/experiment logs):" >&2
+    echo "$BAD_FILES" >&2
+    exit 1
+fi
+
+# 2. Block hardcoded machine-local paths in staged added lines
+P_HOME="/""home/"
+P_STORE="/""linuxstorage/"
+P_USERS="/""Users/"
+LOCAL_HITS="$(git diff --cached -U0 -- . ':!.githooks/pre-commit' | grep -E "^\+[^+].*($P_HOME|$P_STORE|$P_USERS)" || true)"
+if [ -n "$LOCAL_HITS" ]; then
+    echo "[BLOCK pre-commit] Hardcoded machine-local path detected in staged diff:" >&2
+    echo "$LOCAL_HITS" >&2
+    exit 1
+fi
+
+# 2b. Never allow raising MAX_STAGE0_COMPILER_LOC in ceilings.env
+if git diff --cached --name-only | grep -qx '\.githooks/ceilings\.env' && git cat-file -e HEAD:.githooks/ceilings.env 2>/dev/null; then
+    OLD_S0_MAX="$(git show HEAD:.githooks/ceilings.env | awk -F= '/^MAX_STAGE0_COMPILER_LOC=/{print $2}' | tr -d ' \r')"
+    if [ -n "$OLD_S0_MAX" ] && [ "$MAX_STAGE0_COMPILER_LOC" -gt "$OLD_S0_MAX" ]; then
+        echo "[BLOCK pre-commit] MAX_STAGE0_COMPILER_LOC ($MAX_STAGE0_COMPILER_LOC) cannot exceed previous ceiling ($OLD_S0_MAX)." >&2
+        exit 1
+    fi
+fi
+
+# 3. Frozen Stage 0 compiler guard (net LoC delta must be <= 0 on every frozen file)
+for f in $FROZEN_STAGE0; do
+    STAT="$(git diff --cached --numstat -- "$f")"
+    if [ -n "$STAT" ]; then
+        ADD="$(echo "$STAT" | awk '{print $1}')"
+        DEL="$(echo "$STAT" | awk '{print $2}')"
+        if [ "$ADD" != "-" ] && [ "$DEL" != "-" ] && [ $((ADD - DEL)) -gt 0 ]; then
+            echo "[BLOCK pre-commit] Frozen Stage 0 compiler file '$f' grew (+$ADD/-$DEL). Stage 0 may only stay unchanged or shrink; implement new capability in stage1/." >&2
+            exit 1
+        fi
+    fi
+done
+
+# 4. Hard Complexity Ratchets (stage1/*.sph & Stage 0 compiler LoC)
+S1_LOC="$(cat "$TOP"/stage1/*.sph | wc -l | tr -d ' ')"
+if [ "$S1_LOC" -gt "$MAX_STAGE1_LOC" ]; then
+    echo "[BLOCK pre-commit] stage1/*.sph LoC ($S1_LOC) exceeds ceiling ($MAX_STAGE1_LOC). Delete/simplify debt before adding code." >&2
+    exit 1
+fi
+
+S0_LOC=0
+for f in $FROZEN_STAGE0; do
+    if [ -f "$TOP/$f" ]; then
+        N="$(wc -l < "$TOP/$f" | tr -d ' ')"
+        S0_LOC=$((S0_LOC + N))
+    fi
+done
+if [ "$S0_LOC" -gt "$MAX_STAGE0_COMPILER_LOC" ]; then
+    echo "[BLOCK pre-commit] Stage 0 compiler LoC ($S0_LOC) exceeds ceiling ($MAX_STAGE0_COMPILER_LOC)." >&2
+    exit 1
+fi
+
+# 5. Formatting + Pure-CPU Zero-libc Leak-Checked Gate (Theorem 1-5 + S2==S3 fixed point)
+echo "[pre-commit] Checking zig fmt & pure-CPU (-Dcuda=false) gate (stage1=${S1_LOC}/${MAX_STAGE1_LOC} LoC, stage0=${S0_LOC}/${MAX_STAGE0_COMPILER_LOC} LoC)..."
+(cd "$TOP" && zig fmt --check src/ build.zig && zig build test -Dcuda=false)

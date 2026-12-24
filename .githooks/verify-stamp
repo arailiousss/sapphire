@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+
+TOP="$(git rev-parse --show-toplevel)"
+COMMON_DIR="$(git rev-parse --git-common-dir)"
+STAMP_FILE="$COMMON_DIR/sapphire_verified_sha"
+
+cd "$TOP"
+if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "[verify-stamp] Refusing to stamp dirty working tree; commit first." >&2
+    exit 1
+fi
+
+HEAD_SHA="$(git rev-parse HEAD)"
+
+# Auto-locate ptxas portably (works from main repo AND any /tmp worktree, zero hardcoded paths)
+REPO_ROOT="$(cd "$(dirname "$COMMON_DIR")" && pwd)"
+PTXAS="${SAPPHIRE_PTXAS:-}"
+if [ -z "$PTXAS" ]; then
+    for cand in "$(command -v ptxas 2>/dev/null || true)" \
+                /usr/local/cuda/bin/ptxas \
+                /opt/cuda/bin/ptxas \
+                "$REPO_ROOT/../quaternion-householder-network/vendor/cuda/ptxas"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            PTXAS="$cand"
+            break
+        fi
+    done
+fi
+
+echo "[verify-stamp] Gate 1/4: zig fmt --check src/ build.zig"
+zig fmt --check src/ build.zig
+
+echo "[verify-stamp] Gate 2/4: zig build test -Dcuda=false (zero libc, leak-checked)"
+zig build test -Dcuda=false
+
+if [ -n "$PTXAS" ]; then
+    echo "[verify-stamp] Gate 3/4: zig build test -Dptxas=$PTXAS (CUDA Debug, leak-checked)"
+    zig build test -Dptxas="$PTXAS"
+    echo "[verify-stamp] Gate 4/4: zig build verify -Doptimize=ReleaseFast -Dptxas=$PTXAS (live GPU, 0 spills)"
+    zig build verify -Doptimize=ReleaseFast -Dptxas="$PTXAS"
+else
+    echo "[verify-stamp] Gate 3-4/4: ptxas not found; running CPU-only ReleaseFast verify"
+    zig build verify -Doptimize=ReleaseFast -Dcuda=false
+fi
+
+printf '%s\n' "$HEAD_SHA" > "$STAMP_FILE"
+echo "[verify-stamp] PASS — stamped verified HEAD: $HEAD_SHA"

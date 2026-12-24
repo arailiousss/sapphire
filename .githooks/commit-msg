@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+MSG_FILE="$1"
+
+req_line() {
+    key="$1"
+    pat="$2"
+    if ! grep -Eq "$pat" "$MSG_FILE"; then
+        echo "[BLOCK commit-msg] Missing or invalid required trailer '$key'." >&2
+        echo "  Required trailers on every commit:" >&2
+        echo "    Axiom: <Ax1..Ax7 | Collapse | Retire | Gate0 | Docs> ..." >&2
+        echo "    Hypothesis: ..." >&2
+        echo "    Baseline: ..." >&2
+        echo "    Treatment: ..." >&2
+        echo "    Delta-LoC: ..." >&2
+        exit 1
+    fi
+}
+
+req_line "Axiom"      '^Axiom:[[:space:]]+.*(Ax[1-7]|Collapse|Retire|Gate0|Docs)'
+req_line "Hypothesis" '^Hypothesis:[[:space:]]+[^[:space:]]'
+req_line "Baseline"   '^Baseline:[[:space:]]+[^[:space:]]'
+req_line "Treatment"  '^Treatment:[[:space:]]+[^[:space:]]'
+req_line "Delta-LoC"  '^Delta-LoC:[[:space:]]+[^[:space:]]'

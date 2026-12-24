@@ -101,6 +101,10 @@ pub const Op = union(enum) {
     call: u32,
 };
 
+comptime {
+    if (@typeInfo(Op).@"union".field_names.len > 58) @compileError("Sapphire_min violation: Stage 0 Op IR ceiling exceeded (<= 58; Stage 0 is frozen)");
+}
+
 pub const Node = struct {
     op: Op,
     in_start: u32,
