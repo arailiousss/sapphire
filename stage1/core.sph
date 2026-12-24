@@ -25,6 +25,7 @@
 //   word 896000..896511   : Imported Path Table (256 x 2w: off, len in IMP_STR)
 //   word 900000..908191   : Deduplicated .rodata String Index (4096 x 2w: off, len)
 //   word 910000..912047   : Demand-Driven Reachable Fn Worklist (2048 x 1w: fid)
+//   word 912048..914095   : Elgot Continuation Exit Patch Stack (2048 x 1w: jmp_off)
 //   word 933000..998535   : RIP-Relative .rodata Patch Table (32768 x 2w: patch_off, ro_off)
 //   byte 7176192..7184383 : IMP_STR_BYTES (8 KiB)
 //   byte 7184384..7188479 : DIR_BYTES (4 KiB base directory prefix)

@@ -1511,12 +1511,11 @@ fn compile_match_arm(st: Buf, pay_ty: Bits, pay_slot: Bits, pat_off: Bits, pat_l
     }
 }
 
-fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
-    (st1, _) = expect_tok(st, 11)
+fn compile_match_scrutinee(st: Buf) -> (Buf, Bits, Bits, Bits, Bits) {
     // Coproduct beta-contraction: fold `(a < b) ▶ match` and `(a == b) ▶ match` directly into `cmp + jae/jne`!
-    (st2, l_slot, l_ty) = compile_add(st1, 0)
+    (st2, l_slot, l_ty) = compile_add(st, 0)
     (st3, ck) = peek_kind(st2)
-    (st10, ty_l, ty_r, pay_slot, j_right) = match ck == 34 {
+    match ck == 34 {
         left(_) => {
             (u0, _) = advance_tok(st3)
             (u1, rk0) = peek_kind(u0)
@@ -1591,6 +1590,11 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
             }
         }
     }
+}
+
+fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
+    (st1, _) = expect_tok(st, 11)
+    (st10, ty_l, ty_r, pay_slot, j_right) = compile_match_scrutinee(st1)
 
     (st11, saved_vc) = load_buf(st10, 7)
     (st11b, vbase) = load_buf(st11, 51)
@@ -1643,6 +1647,220 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st49, out_base, l_ty_out)
 }
 
+// Elgot Coproduct Continuation Fusion (`[exit, cont] o f` for `f: S -> B + S`):
+// Proven parallel-safe direct-to-destination tuple copy + tail-position `inl`/`inr`/`match` direct jumps.
+fn args_hazard_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, end_i, dst_base, cur_dst) = s
+    match i < end_i {
+        left(_) => {
+            (st1, aslot) = load_buf(st, 864000 + i * 2)
+            (st2, aty) = load_buf(st1, 864000 + i * 2 + 1)
+            (st3, sz) = ty_slots(st2, aty)
+            // Hazard iff [aslot, aslot+sz) overlaps already-written prefix [dst_base, cur_dst)
+            hit = match dst_base < aslot + sz {
+                left(_) => match aslot < cur_dst { left(_) => 1, right(_) => 0 },
+                right(_) => 0
+            }
+            match hit == 1 {
+                left(_) => inl((st3, 1)),
+                right(_) => inr((st3, i + 1, end_i, dst_base, cur_dst + sz))
+            }
+        },
+        right(_) => inl((st, 0))
+    }
+}
+
+fn compile_expr_to_dst(st: Buf, dst: Bits, dst_sz: Bits, exp_ty: Bits) -> Buf {
+    (st0, k) = peek_kind(st)
+    (st1, ek) = ty_kind(st0, exp_ty)
+    is_tup = match ek == 5 { left(_) => match k == 20 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+    match is_tup == 1 {
+        left(_) => {
+            (st2, _) = advance_tok(st1)
+            (st3, nk) = peek_kind(st2)
+            match nk == 21 {
+                left(_) => {
+                    (st4, _) = advance_tok(st3)
+                    st4
+                },
+                right(_) => {
+                    (st4, s0, t0) = compile_expr_single(st3, 0)
+                    (st5, k2) = peek_kind(st4)
+                    match k2 == 26 {
+                        left(_) => {
+                            (st6, _) = advance_tok(st5)
+                            (st7, abase) = load_buf(st6, 16)
+                            st8 = push_arg(st7, s0, t0)
+                            st9 = parse_arg_list_tail(st8)
+                            (st10, _) = expect_tok(st9, 21)
+                            (st11, aend) = load_buf(st10, 16)
+                            (st12, haz) = loop(args_hazard_step, (st11, abase, aend, dst, dst))
+                            st13 = match haz == 1 {
+                                left(_) => {
+                                    (u0, tmp) = alloc_slots(st12, dst_sz)
+                                    u1 = loop(copy_args_step, (u0, abase, aend, tmp))
+                                    copy_slots(u1, dst, tmp, dst_sz)
+                                },
+                                right(_) => loop(copy_args_step, (st12, abase, aend, dst))
+                            }
+                            store_buf(st13, 16, abase)
+                        },
+                        right(_) => {
+                            (st6, _) = expect_tok(st5, 21)
+                            copy_slots(st6, dst, s0, dst_sz)
+                        }
+                    }
+                }
+            }
+        },
+        right(_) => {
+            (st2, vs, _) = compile_expr_single(st1, exp_ty)
+            copy_slots(st2, dst, vs, dst_sz)
+        }
+    }
+}
+
+fn push_elgot_exit_jmp(st: Buf) -> Buf {
+    st1 = emit_u8(st, 233)
+    (st2, poff) = load_buf(st1, 3)
+    st3 = emit_u32(st2, 0)
+    (st4, esp) = load_buf(st3, 54)
+    st5 = store_buf(st4, 912048 + esp, poff)
+    store_buf(st5, 54, esp + 1)
+}
+
+fn patch_elgot_exits_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, end_i, done_pos) = s
+    match i < end_i {
+        left(_) => {
+            (st1, poff) = load_buf(st, 912048 + i)
+            st2 = patch_rel32(st1, poff, done_pos)
+            inr((st2, i + 1, end_i, done_pos))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn skip_opt_ty_annot(st: Buf) -> Buf {
+    (st1, nk) = peek_kind(st)
+    match nk == 22 {
+        left(_) => {
+            (s0, _) = advance_tok(st1)
+            (s1, _) = parse_type(s0)
+            (s2, _) = expect_tok(s1, 23)
+            s2
+        },
+        right(_) => st1
+    }
+}
+
+fn compile_elgot_arm(st: Buf, pay_ty: Bits, pay_slot: Bits, pat_off: Bits, pat_len: Bits, sum_ty: Bits, b_ty: Bits, s_ty: Bits, b_sz: Bits, s_sz: Bits, st_base: Bits, out_base: Bits, lp_top: Bits) -> Buf {
+    st1 = var_add(st, pat_off, pat_len, pay_ty, pay_slot)
+    (st2, k) = peek_kind(st1)
+    match k == 24 {
+        left(_) => {
+            (st3, _) = advance_tok(st2)
+            st4 = compile_stmts(st3)
+            st5 = compile_elgot_tail(st4, sum_ty, b_ty, s_ty, b_sz, s_sz, st_base, out_base, lp_top)
+            (st6, _) = expect_tok(st5, 25)
+            st6
+        },
+        right(_) => compile_elgot_tail(st2, sum_ty, b_ty, s_ty, b_sz, s_sz, st_base, out_base, lp_top)
+    }
+}
+
+fn compile_elgot_tail(st: Buf, sum_ty: Bits, b_ty: Bits, s_ty: Bits, b_sz: Bits, s_sz: Bits, st_base: Bits, out_base: Bits, lp_top: Bits) -> Buf {
+    (st1, k) = peek_kind(st)
+    match k == 15 {
+        left(_) => {
+            // `inl(b)` -> write B directly to `out_base` and `jmp DONE` (0 tag write, 0 match copy!)
+            (s0, _) = advance_tok(st1)
+            s1 = skip_opt_ty_annot(s0)
+            (s2, _) = expect_tok(s1, 20)
+            s3 = compile_expr_to_dst(s2, out_base, b_sz, b_ty)
+            (s4, _) = expect_tok(s3, 21)
+            push_elgot_exit_jmp(s4)
+        },
+        right(_) => match k == 16 {
+            left(_) => {
+                // `inr(s')` -> write S directly to `st_base` and `jmp lp_top` (0 tuple/sum/tag/latch!)
+                (s0, _) = advance_tok(st1)
+                s1 = skip_opt_ty_annot(s0)
+                (s2, _) = expect_tok(s1, 20)
+                s3 = compile_expr_to_dst(s2, st_base, s_sz, s_ty)
+                (s4, _) = expect_tok(s3, 21)
+                s5 = emit_u8(s4, 233)
+                (s6, j_bk) = load_buf(s5, 3)
+                s7 = emit_u32(s6, 0)
+                patch_rel32(s7, j_bk, lp_top)
+            },
+            right(_) => match k == 11 {
+                left(_) => {
+                    // Distribute Elgot continuation directly into both `match` arms (0 sum out_base!)
+                    (s0, _) = advance_tok(st1)
+                    (s1, ty_l, ty_r, pay_slot, j_right) = compile_match_scrutinee(s0)
+                    (s2, saved_vc) = load_buf(s1, 7)
+                    (s3, vbase) = load_buf(s2, 51)
+                    vc_n = saved_vc - vbase
+                    (s4, orig_sp) = lin_push_uses(s3, vbase, vc_n)
+
+                    (s5, _) = expect_tok(s4, 12)
+                    (s6, _) = expect_tok(s5, 20)
+                    (s7, lt) = expect_tok(s6, 1)
+                    (s8, _, loff, llen) = tok_info(s7, lt)
+                    (s9, _) = expect_tok(s8, 21)
+                    (s10, _) = expect_tok(s9, 37)
+                    s11 = compile_elgot_arm(s10, ty_l, pay_slot, loff, llen, sum_ty, b_ty, s_ty, b_sz, s_sz, st_base, out_base, lp_top)
+
+                    (s12, l_end_vc) = load_buf(s11, 7)
+                    s13 = loop(lin_check_step, (s12, saved_vc, l_end_vc, 10))
+                    (s14, left_sp) = lin_push_uses(s13, vbase, vc_n)
+                    s15 = loop(lin_restore_step, (s14, 0, vc_n, orig_sp, vbase))
+                    s16 = store_buf(s15, 7, saved_vc)
+
+                    (s17, right_pos) = load_buf(s16, 3)
+                    s18 = patch_rel32(s17, j_right, right_pos)
+
+                    (s19, _) = expect_tok(s18, 26)
+                    (s20, _) = expect_tok(s19, 13)
+                    (s21, _) = expect_tok(s20, 20)
+                    (s22, rt) = expect_tok(s21, 1)
+                    (s23, _, roff, rlen) = tok_info(s22, rt)
+                    (s24, _) = expect_tok(s23, 21)
+                    (s25, _) = expect_tok(s24, 37)
+                    s26 = compile_elgot_arm(s25, ty_r, pay_slot, roff, rlen, sum_ty, b_ty, s_ty, b_sz, s_sz, st_base, out_base, lp_top)
+
+                    (s27, r_end_vc) = load_buf(s26, 7)
+                    s28 = loop(lin_check_step, (s27, saved_vc, r_end_vc, 11))
+                    s29 = loop(lin_verify_eq_step, (s28, 0, vc_n, left_sp, vbase))
+                    s30 = store_buf(s29, 14, orig_sp)
+                    s31 = store_buf(s30, 7, saved_vc)
+                    (s32, _) = expect_tok(s31, 25)
+                    s32
+                },
+                right(_) => {
+                    // General fallback: arbitrary expression returning `B | S`
+                    (s0, res_slot, _) = compile_expr_single(st1, sum_ty)
+                    s1 = ld_rax_slot(s0, res_slot)
+                    s2 = emit3(s1, 72, 133, 192)
+                    s3 = emit2(s2, 15, 133)
+                    (s4, j_cont) = load_buf(s3, 3)
+                    s5 = emit_u32(s4, 0)
+                    s6 = copy_slots(s5, out_base, res_slot + 1, b_sz)
+                    s7 = push_elgot_exit_jmp(s6)
+                    (s8, c_pos) = load_buf(s7, 3)
+                    s9 = patch_rel32(s8, j_cont, c_pos)
+                    s10 = copy_slots(s9, st_base, res_slot + 1, s_sz)
+                    s11 = emit_u8(s10, 233)
+                    (s12, j_bk) = load_buf(s11, 3)
+                    s13 = emit_u32(s12, 0)
+                    patch_rel32(s13, j_bk, lp_top)
+                }
+            }
+        }
+    }
+}
+
 fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
     (st1, _) = expect_tok(st, 14)
     (st2, _) = expect_tok(st1, 20)
@@ -1657,13 +1875,13 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
     (st10, sum_ty) = load_buf(st9, 67000 + out0)
     (st11, b_ty) = ty_a(st10, sum_ty)
     (st12, s_sz) = ty_slots(st11, s_ty)
-    (st13, res_sz) = ty_slots(st12, sum_ty)
+    (st12b, b_sz) = ty_slots(st12, b_ty)
+    (st13, res_sz) = ty_slots(st12b, sum_ty)
 
-    (st14, init_slot, _) = compile_expr_single(st13, s_ty)
-    (st15, _) = expect_tok(st14, 21)
+    (st14, st_base) = alloc_slots(st13, s_sz)
+    st15 = compile_expr_to_dst(st14, st_base, s_sz, s_ty)
+    (st17, _) = expect_tok(st15, 21)
 
-    (st16, st_base) = alloc_slots(st15, s_sz)
-    st17 = copy_slots(st16, st_base, init_slot, s_sz)
     (st18, inl_d) = load_buf(st17, 50)
     (st19, cur_f) = load_buf(st18, 9)
     (st19b, btok_len) = load_buf(st19, fbase + 12)
@@ -1677,8 +1895,10 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
 
     match do_inline == 1 {
         left(_) => {
-            // Size-bounded Elgot Unfolding Axiom: inline compact tight step_fn directly (0 CALL/RET per iter!)
-            (u0, lp_top) = load_buf(st19b, 3)
+            // Size-bounded Elgot Unfolding Axiom + Coproduct Continuation Fusion (`[exit, cont] o f`)!
+            (u00, out_base) = alloc_slots(st19b, b_sz)
+            (u01, exit_base) = load_buf(u00, 54)
+            (u0, lp_top) = load_buf(u01, 3)
             (u1, saved_tok) = load_buf(u0, 2)
             (u2, saved_vc) = load_buf(u1, 7)
             (u3, saved_vb) = load_buf(u2, 51)
@@ -1695,9 +1915,8 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
 
             (u13, _) = expect_tok(u12, 24)
             u14 = compile_stmts(u13)
-            u15 = compile_expr_multi(u14, sum_ty)
-            (u16, res_slot) = load_buf(u15, 860000)
-            (u17, _) = expect_tok(u16, 25)
+            u15 = compile_elgot_tail(u14, sum_ty, b_ty, s_ty, b_sz, s_sz, st_base, out_base, lp_top)
+            (u17, _) = expect_tok(u15, 25)
             (u18, end_vc) = load_buf(u17, 7)
             u19 = loop(lin_check_step, (u18, saved_vc, end_vc, 14))
 
@@ -1707,20 +1926,11 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
             u23 = store_buf(u22, 9, cur_f)
             u24 = store_buf(u23, 50, inl_d)
 
-            u25 = ld_rax_slot(u24, res_slot)
-            u26 = emit3(u25, 72, 133, 192)
-            u27 = emit2(u26, 15, 132)
-            (u28, j_done) = load_buf(u27, 3)
-            u29 = emit_u32(u28, 0)
-
-            u30 = copy_slots(u29, st_base, res_slot + 1, s_sz)
-            u31 = emit_u8(u30, 233)
-            (u32, j_bk) = load_buf(u31, 3)
-            u33 = emit_u32(u32, 0)
-            u34 = patch_rel32(u33, j_bk, lp_top)
-            (u35, done_pos) = load_buf(u34, 3)
-            u36 = patch_rel32(u35, j_done, done_pos)
-            (u36, res_slot + 1, b_ty)
+            (u25, exit_end) = load_buf(u24, 54)
+            (u26, done_pos) = load_buf(u25, 3)
+            u27 = loop(patch_elgot_exits_step, (u26, exit_base, exit_end, done_pos))
+            u28 = store_buf(u27, 54, exit_base)
+            (u28, out_base, b_ty)
         },
         right(_) => {
             (u0, res_base) = alloc_slots(st19b, res_sz)
