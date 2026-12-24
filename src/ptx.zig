@@ -419,9 +419,9 @@ fn emitTileLoadToSmem(
     prec: IoPrecision,
 ) !void {
     const eb = prec.elemBytes();
-    const smem_stride: u32 = 80; // 40 bf16 = 80B (16B aligned & 0-bank-conflict for 32-lane warp!)
     if (k_is_inner) {
-        // Matrix is [MN, K] row-major: 128 threads load 2 rows x 8 k-elems (128-bit coalesced!)
+        // Matrix is [MN, K] row-major -> store directly into smem[64][40] (stride = 80B, 16B aligned).
+        const smem_stride: u32 = 80;
         const r_rsub = b.allocR();
         const r_csub = b.allocR();
         try b.emitFmt(gpa, "    shr.u32 %r{d}, %r2, 2;\n", .{r_rsub});
@@ -434,6 +434,7 @@ fn emitTileLoadToSmem(
             const rd_off = b.allocRd();
             const rd_g = b.allocRd();
             const r_sm = b.allocR();
+            const r_sc = b.allocR();
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_rl, r_rsub, h * 32 });
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gr, r_mn0, r_rl });
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gc, r_ko, r_csub });
@@ -451,14 +452,15 @@ fn emitTileLoadToSmem(
                 try b.emitFmt(gpa, "    ld.global.v4.f32 {{%f{d}, %f{d}, %f{d}, %f{d}}}, [%rd{d}+16];\n", .{ fs[4], fs[5], fs[6], fs[7], rd_g });
                 for (0..4) |q| try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ p[q], fs[2 * q + 1], fs[2 * q] });
             }
-            const r_sc = b.allocR();
             try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 1;\n", .{ r_sc, r_csub });
             try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_sm, r_rl, smem_stride, r_sc });
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sm, r_sm, r_sbase });
             try b.emitFmt(gpa, "    st.shared.v4.u32 [%r{d}+{d}], {{%r{d}, %r{d}, %r{d}, %r{d}}};\n", .{ r_sm, smem_byte_off, p[0], p[1], p[2], p[3] });
         }
     } else {
-        // Matrix is [K, MN] row-major: 128 threads load 2 k-rows x 8 contiguous mn-elems, transpose into smem[mn, k]!
+        // Matrix is [K, MN] row-major -> store directly 128-bit into smem[32][72] (stride = 144B, 16B aligned);
+        // hardware `ldmatrix.sync.aligned.m8n8.x4.trans` transposes at 0 extra cycles!
+        const smem_stride: u32 = 144;
         const r_ksub = b.allocR();
         const r_msub = b.allocR();
         try b.emitFmt(gpa, "    shr.u32 %r{d}, %r2, 3;\n", .{r_ksub});
@@ -470,6 +472,8 @@ fn emitTileLoadToSmem(
             const r_gm = b.allocR();
             const rd_off = b.allocRd();
             const rd_g = b.allocRd();
+            const r_sm = b.allocR();
+            const r_mb = b.allocR();
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_kl, r_ksub, h * 16 });
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gk, r_ko, r_kl });
             try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gm, r_mn0, r_msub });
@@ -487,23 +491,16 @@ fn emitTileLoadToSmem(
                 try b.emitFmt(gpa, "    ld.global.v4.f32 {{%f{d}, %f{d}, %f{d}, %f{d}}}, [%rd{d}+16];\n", .{ fs[4], fs[5], fs[6], fs[7], rd_g });
                 for (0..4) |q| try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ p[q], fs[2 * q + 1], fs[2 * q] });
             }
-            const r_k2 = b.allocR();
-            const r_sm0 = b.allocR();
-            try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 1;\n", .{ r_k2, r_kl });
-            try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_sm0, r_msub, smem_stride, r_k2 });
-            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sm0, r_sm0, r_sbase });
-            for (0..4) |q| {
-                const r_hi = b.allocR();
-                try b.emitFmt(gpa, "    shr.u32 %r{d}, %r{d}, 16;\n", .{ r_hi, p[q] });
-                try b.emitFmt(gpa, "    st.shared.u16 [%r{d}+{d}], %r{d};\n", .{ r_sm0, smem_byte_off + (2 * q) * smem_stride, p[q] });
-                try b.emitFmt(gpa, "    st.shared.u16 [%r{d}+{d}], %r{d};\n", .{ r_sm0, smem_byte_off + (2 * q + 1) * smem_stride, r_hi });
-            }
+            try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 1;\n", .{ r_mb, r_msub });
+            try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_sm, r_kl, smem_stride, r_mb });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sm, r_sm, r_sbase });
+            try b.emitFmt(gpa, "    st.shared.v4.u32 [%r{d}+{d}], {{%r{d}, %r{d}, %r{d}, %r{d}}};\n", .{ r_sm, smem_byte_off, p[0], p[1], p[2], p[3] });
         }
     }
 }
 
-/// Emits a 64x64x32 tiled Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` GEMM kernel
-/// (4 warps = 128 threads, 10 KiB bank-conflict-free shared memory, works on both `sm_120a` & `sm_86`, 0 spills!).
+/// Emits a 64x64x32 tiled Tensor Core `mma.sync.aligned.m16n8k16` + `ldmatrix.sync.aligned.m8n8.x4` GEMM kernel
+/// (4 warps = 128 threads, 10 KiB smem, 128-bit coalesced global/shared I/O for ALL 4 layouts, 0 spills sm_120a & sm_86!).
 fn emitMatmulTensorCoreBody(
     gpa: std.mem.Allocator,
     b: *PtxBody,
@@ -513,7 +510,6 @@ fn emitMatmulTensorCoreBody(
     const eb = prec.elemBytes();
     const tiles_n = mm.n / 64;
     const tiles_mn = (mm.m / 64) * tiles_n;
-    const smem_stride: u32 = 80;
 
     // Decode 1D CTA id into (batch_idx, tile_m, tile_n); guard batch_idx >= N.
     const r_batch = b.allocR();
@@ -569,19 +565,59 @@ fn emitMatmulTensorCoreBody(
     try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 5;\n", .{ r_wn, r_wn });
     try b.emitFmt(gpa, "    mov.u32 %r{d}, smem;\n", .{r_sbase});
 
-    // Precompute warp-specific base shared pointers for A and B fragment loads!
-    const r_sa_base = b.allocR();
-    const r_sb_base = b.allocR();
-    const r_t4 = b.allocR();
-    const r_wmg = b.allocR();
-    const r_wng = b.allocR();
-    try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 2;\n", .{ r_t4, r_tidx }); // tidx * 2 * 2 bytes
-    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_wmg, r_wm, r_grp });
-    try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_sa_base, r_wmg, smem_stride, r_t4 });
-    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sa_base, r_sa_base, r_sbase });
-    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_wng, r_wn, r_grp });
-    try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_sb_base, r_wng, smem_stride, r_t4 });
-    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sb_base, r_sb_base, r_sbase });
+    // Precompute per-lane `ldmatrix.x4` base shared pointers for A (`+0`) and B (`+5120`).
+    const r_ldm_a = b.allocR();
+    const r_ldm_b = b.allocR();
+    const r_l7 = b.allocR();
+    const r_l15 = b.allocR();
+    const r_lhi = b.allocR();
+    const r_lmid = b.allocR();
+    try b.emitFmt(gpa, "    and.b32 %r{d}, %r{d}, 7;\n", .{ r_l7, r_lane });
+    try b.emitFmt(gpa, "    and.b32 %r{d}, %r{d}, 15;\n", .{ r_l15, r_lane });
+    try b.emitFmt(gpa, "    shr.u32 %r{d}, %r{d}, 4;\n", .{ r_lhi, r_lane });
+    try b.emitFmt(gpa, "    shr.u32 %r{d}, %r{d}, 3;\n", .{ r_lmid, r_lane });
+    try b.emitFmt(gpa, "    and.b32 %r{d}, %r{d}, 1;\n", .{ r_lmid, r_lmid });
+
+    if (!mm.trans_a) {
+        // A in smem[64][40] (80B): row = wm + (lane & 15), col_bytes = (lane >> 4) * 16
+        const r_ra = b.allocR();
+        const r_ca = b.allocR();
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ra, r_wm, r_l15 });
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 4;\n", .{ r_ca, r_lhi });
+        try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, 80, %r{d};\n", .{ r_ldm_a, r_ra, r_ca });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ldm_a, r_ldm_a, r_sbase });
+    } else {
+        // A in smem[32][72] (144B): k = (lane & 7) + (lane >> 4)*8, m_bytes = (wm + ((lane>>3)&1)*8) * 2
+        const r_ka = b.allocR();
+        const r_ma = b.allocR();
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 3;\n", .{ r_ka, r_lhi });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ka, r_ka, r_l7 });
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 3;\n", .{ r_ma, r_lmid });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ma, r_ma, r_wm });
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 1;\n", .{ r_ma, r_ma });
+        try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, 144, %r{d};\n", .{ r_ldm_a, r_ka, r_ma });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ldm_a, r_ldm_a, r_sbase });
+    }
+
+    if (mm.trans_b) {
+        // B in smem[64][40] (80B) at +5120: n = wn + (lane & 7) + (lane >> 4)*8, k_bytes = ((lane>>3)&1) * 16
+        const r_nb = b.allocR();
+        const r_kb = b.allocR();
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 3;\n", .{ r_nb, r_lhi });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_nb, r_nb, r_l7 });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_nb, r_nb, r_wn });
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 4;\n", .{ r_kb, r_lmid });
+        try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, 80, %r{d};\n", .{ r_ldm_b, r_nb, r_kb });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ldm_b, r_ldm_b, r_sbase });
+    } else {
+        // B in smem[32][72] (144B) at +5120: k = (lane & 15), n_bytes = (wn + (lane >> 4)*8) * 2
+        const r_nb = b.allocR();
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 3;\n", .{ r_nb, r_lhi });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_nb, r_nb, r_wn });
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 1;\n", .{ r_nb, r_nb });
+        try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, 144, %r{d};\n", .{ r_ldm_b, r_l15, r_nb });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ldm_b, r_ldm_b, r_sbase });
+    }
 
     // Zero 32 FP32 accumulator registers `c[mi][ni][0..3]`.
     var acc: [2][4][4]u32 = undefined;
@@ -604,7 +640,7 @@ fn emitMatmulTensorCoreBody(
     try emitTileLoadToSmem(b, gpa, rd_b, r_n0, r_ko, mm.n, mm.k, mm.trans_b, 5120, r_sbase, prec);
     try b.emitFmt(gpa, "    bar.sync 0;\n", .{});
 
-    // Two k-steps of 16 (`kk = 0, 16`) issuing 16 Tensor Core `mma.sync.aligned.m16n8k16` ops per K-tile!
+    // Two k-steps of 16 (`kk = 0, 16`) using 4 hardware `ldmatrix.x4` loads + 16 Tensor Core `mma.sync` ops!
     var a_reg: [2][4]u32 = undefined;
     var b_reg: [4][2]u32 = undefined;
     for (0..2) |mi| for (0..4) |q| {
@@ -614,18 +650,30 @@ fn emitMatmulTensorCoreBody(
         b_reg[ni][q] = b.allocR();
     };
 
-    for ([_]u32{ 0, 32 }) |kk_bytes| {
+    const a_op: []const u8 = if (!mm.trans_a) "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16";
+    const b_op: []const u8 = if (mm.trans_b) "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16";
+    const r_addr = b.allocR();
+
+    for ([_]u32{ 0, 16 }) |kk| {
         for (0..2) |mi| {
-            const mo: u32 = @intCast(mi * 16 * smem_stride);
-            try b.emitFmt(gpa, "    ld.shared.u32 %r{d}, [%r{d}+{d}];\n", .{ a_reg[mi][0], r_sa_base, mo + kk_bytes });
-            try b.emitFmt(gpa, "    ld.shared.u32 %r{d}, [%r{d}+{d}];\n", .{ a_reg[mi][1], r_sa_base, mo + 8 * smem_stride + kk_bytes });
-            try b.emitFmt(gpa, "    ld.shared.u32 %r{d}, [%r{d}+{d}];\n", .{ a_reg[mi][2], r_sa_base, mo + kk_bytes + 16 });
-            try b.emitFmt(gpa, "    ld.shared.u32 %r{d}, [%r{d}+{d}];\n", .{ a_reg[mi][3], r_sa_base, mo + 8 * smem_stride + kk_bytes + 16 });
+            const off_a: u32 = if (!mm.trans_a)
+                @as(u32, @intCast(mi)) * 16 * 80 + kk * 2
+            else
+                kk * 144 + @as(u32, @intCast(mi)) * 16 * 2;
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_addr, r_ldm_a, off_a });
+            try b.emitFmt(gpa, "    {s} {{%r{d}, %r{d}, %r{d}, %r{d}}}, [%r{d}];\n", .{
+                a_op, a_reg[mi][0], a_reg[mi][1], a_reg[mi][2], a_reg[mi][3], r_addr,
+            });
         }
-        for (0..4) |ni| {
-            const no: u32 = 5120 + @as(u32, @intCast(ni * 8 * smem_stride));
-            try b.emitFmt(gpa, "    ld.shared.u32 %r{d}, [%r{d}+{d}];\n", .{ b_reg[ni][0], r_sb_base, no + kk_bytes });
-            try b.emitFmt(gpa, "    ld.shared.u32 %r{d}, [%r{d}+{d}];\n", .{ b_reg[ni][1], r_sb_base, no + kk_bytes + 16 });
+        for (0..2) |ni2| {
+            const off_b: u32 = 5120 + (if (mm.trans_b)
+                @as(u32, @intCast(ni2)) * 16 * 80 + kk * 2
+            else
+                kk * 144 + @as(u32, @intCast(ni2)) * 16 * 2);
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_addr, r_ldm_b, off_b });
+            try b.emitFmt(gpa, "    {s} {{%r{d}, %r{d}, %r{d}, %r{d}}}, [%r{d}];\n", .{
+                b_op, b_reg[ni2 * 2][0], b_reg[ni2 * 2][1], b_reg[ni2 * 2 + 1][0], b_reg[ni2 * 2 + 1][1], r_addr,
+            });
         }
         for (0..2) |mi| {
             for (0..4) |ni| {
@@ -645,9 +693,11 @@ fn emitMatmulTensorCoreBody(
     try b.emitFmt(gpa, "    @%p{d} bra K_LOOP;\n", .{p_k});
 
     // Epilogue: store 32 FP32 accumulators to C[batch, M, N] (`v2.f32` or `cvt.rn.bf16x2.f32` + `u32`).
+    const r_wmg = b.allocR();
     const r_rbase = b.allocR();
     const r_cbase = b.allocR();
     const r_t2 = b.allocR();
+    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_wmg, r_wm, r_grp });
     try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_rbase, r_m0, r_wmg });
     try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 1;\n", .{ r_t2, r_tidx });
     try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_cbase, r_n0, r_wn });
