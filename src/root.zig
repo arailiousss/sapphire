@@ -21,219 +21,33 @@ pub const Graph = graph.Graph;
 pub const Wire = graph.Wire;
 pub const Store = eval.Store;
 
-// =============================================================================
-// Derived Pure-Irreducible Algebraic Macros (Built ONLY from const/add/mul/rcp/rsqrt)
-// =============================================================================
-
-fn emitNeg(g: *Graph, gpa: std.mem.Allocator, x: Wire) !Wire {
-    const m1 = try g.emit(gpa, .{ .const_real = -1.0 }, &.{}, TypePool.REAL);
-    return g.emit(gpa, .mul, &.{ m1, x }, TypePool.REAL);
+/// Parses `examples/qhn_core.sph` and clones the named graph (single source of truth!).
+fn parseQhnFn(gpa: std.mem.Allocator, tp: *TypePool, name: []const u8) !Graph {
+    var mod = try parser.parseModule(gpa, tp, qhn_core_sph);
+    defer mod.deinit(gpa);
+    const g = mod.getFn(name) orelse return error.MissingFn;
+    return g.clone(gpa);
 }
 
-fn emitSub(g: *Graph, gpa: std.mem.Allocator, a: Wire, b: Wire) !Wire {
-    const nb = try emitNeg(g, gpa, b);
-    return g.emit(gpa, .add, &.{ a, nb }, TypePool.REAL);
-}
-
-/// Hamilton quaternion product `a *_H b` constructed strictly from `add` & `mul` (zero `qmul` chip).
-fn emitQMul(g: *Graph, gpa: std.mem.Allocator, a: [4]Wire, b: [4]Wire) ![4]Wire {
-    const ar_br = try g.emit(gpa, .mul, &.{ a[0], b[0] }, TypePool.REAL);
-    const ax_bx = try g.emit(gpa, .mul, &.{ a[1], b[1] }, TypePool.REAL);
-    const ay_by = try g.emit(gpa, .mul, &.{ a[2], b[2] }, TypePool.REAL);
-    const az_bz = try g.emit(gpa, .mul, &.{ a[3], b[3] }, TypePool.REAL);
-    const r0 = try emitSub(g, gpa, ar_br, ax_bx);
-    const r1 = try emitSub(g, gpa, r0, ay_by);
-    const rr = try emitSub(g, gpa, r1, az_bz);
-
-    const ar_bx = try g.emit(gpa, .mul, &.{ a[0], b[1] }, TypePool.REAL);
-    const ax_br = try g.emit(gpa, .mul, &.{ a[1], b[0] }, TypePool.REAL);
-    const ay_bz = try g.emit(gpa, .mul, &.{ a[2], b[3] }, TypePool.REAL);
-    const az_by = try g.emit(gpa, .mul, &.{ a[3], b[2] }, TypePool.REAL);
-    const x0 = try g.emit(gpa, .add, &.{ ar_bx, ax_br }, TypePool.REAL);
-    const x1 = try g.emit(gpa, .add, &.{ x0, ay_bz }, TypePool.REAL);
-    const rx = try emitSub(g, gpa, x1, az_by);
-
-    const ar_by = try g.emit(gpa, .mul, &.{ a[0], b[2] }, TypePool.REAL);
-    const ax_bz = try g.emit(gpa, .mul, &.{ a[1], b[3] }, TypePool.REAL);
-    const ay_br = try g.emit(gpa, .mul, &.{ a[2], b[0] }, TypePool.REAL);
-    const az_bx = try g.emit(gpa, .mul, &.{ a[3], b[1] }, TypePool.REAL);
-    const y0 = try emitSub(g, gpa, ar_by, ax_bz);
-    const y1 = try g.emit(gpa, .add, &.{ y0, ay_br }, TypePool.REAL);
-    const ry = try g.emit(gpa, .add, &.{ y1, az_bx }, TypePool.REAL);
-
-    const ar_bz = try g.emit(gpa, .mul, &.{ a[0], b[3] }, TypePool.REAL);
-    const ax_by = try g.emit(gpa, .mul, &.{ a[1], b[2] }, TypePool.REAL);
-    const ay_bx = try g.emit(gpa, .mul, &.{ a[2], b[1] }, TypePool.REAL);
-    const az_br = try g.emit(gpa, .mul, &.{ a[3], b[0] }, TypePool.REAL);
-    const z0 = try g.emit(gpa, .add, &.{ ar_bz, ax_by }, TypePool.REAL);
-    const z1 = try emitSub(g, gpa, z0, ay_bx);
-    const rz = try g.emit(gpa, .add, &.{ z1, az_br }, TypePool.REAL);
-
-    return .{ rr, rx, ry, rz };
-}
-
-/// Builds QHN's canonical `0D` Klein-ball Q-GLU `(u: R^4, z: R^4) -> h: R^4` purely from irreducible chips.
 pub fn buildQhnQGlu(gpa: std.mem.Allocator, tp: *TypePool) !Graph {
-    const q_ty = try tp.quatType(gpa);
-    var g = Graph{};
-    errdefer g.deinit(gpa);
-
-    const u_w = try g.addInput(gpa, q_ty);
-    const z_w = try g.addInput(gpa, q_ty);
-    const u_s = try g.emitMulti(gpa, .{ .unpack_array = 4 }, &.{u_w}, &.{ TypePool.REAL, TypePool.REAL, TypePool.REAL, TypePool.REAL });
-    const u = [4]Wire{ u_s[0], u_s[1], u_s[2], u_s[3] };
-    const z_s = try g.emitMulti(gpa, .{ .unpack_array = 4 }, &.{z_w}, &.{ TypePool.REAL, TypePool.REAL, TypePool.REAL, TypePool.REAL });
-    const z = [4]Wire{ z_s[0], z_s[1], z_s[2], z_s[3] };
-
-    const one = try g.emit(gpa, .{ .const_real = 1.0 }, &.{}, TypePool.REAL);
-    const qtr = try g.emit(gpa, .{ .const_real = 0.25 }, &.{}, TypePool.REAL);
-    const zr2 = try g.emit(gpa, .mul, &.{ z[0], z[0] }, TypePool.REAL);
-    const zx2 = try g.emit(gpa, .mul, &.{ z[1], z[1] }, TypePool.REAL);
-    const zy2 = try g.emit(gpa, .mul, &.{ z[2], z[2] }, TypePool.REAL);
-    const zz2 = try g.emit(gpa, .mul, &.{ z[3], z[3] }, TypePool.REAL);
-    const n0 = try g.emit(gpa, .add, &.{ one, zr2 }, TypePool.REAL);
-    const n1 = try g.emit(gpa, .add, &.{ n0, zx2 }, TypePool.REAL);
-    const n2 = try g.emit(gpa, .add, &.{ n1, zy2 }, TypePool.REAL);
-    const n3 = try g.emit(gpa, .add, &.{ n2, zz2 }, TypePool.REAL);
-    const r = try g.emit(gpa, .rsqrt, &.{n3}, TypePool.REAL);
-    const zr_r = try g.emit(gpa, .mul, &.{ z[0], r }, TypePool.REAL);
-    const op = try g.emit(gpa, .add, &.{ one, zr_r }, TypePool.REAL);
-    const s = try g.emit(gpa, .mul, &.{ qtr, op }, TypePool.REAL);
-
-    var psi: [4]Wire = undefined;
-    for (0..4) |k| psi[k] = try g.emit(gpa, .mul, &.{ z[k], s }, TypePool.REAL);
-    const h = try emitQMul(&g, gpa, u, psi);
-    const h_out = try g.emit(gpa, .{ .pack_array = 4 }, &h, q_ty);
-    try g.addOutput(gpa, h_out);
-    return g;
+    return parseQhnFn(gpa, tp, "qglu");
 }
 
-/// Builds QHN's canonical `1D` Quaternion Cayley recurrence over `steps` via `Scan` (`Tr_⊗`).
-/// Step input is `R^8 = [u_r, u_x, u_y, u_z, g, w_x, w_y, w_z]`, state is `h: R^4`.
 pub fn buildQhnCayley1dScan(gpa: std.mem.Allocator, tp: *TypePool, steps: u32) !Graph {
-    const q_ty = try tp.quatType(gpa);
-    const x_ty = try tp.array(gpa, TypePool.REAL, 8);
-    const xs_ty = try tp.array(gpa, x_ty, steps);
-    const ys_ty = try tp.array(gpa, q_ty, steps);
-
-    var step = Graph{};
-    errdefer step.deinit(gpa);
-    const h_in = try step.addInput(gpa, q_ty);
-    const x_in = try step.addInput(gpa, x_ty);
-    const hs = try step.emitMulti(gpa, .{ .unpack_array = 4 }, &.{h_in}, &.{ TypePool.REAL, TypePool.REAL, TypePool.REAL, TypePool.REAL });
-    const h_q = [4]Wire{ hs[0], hs[1], hs[2], hs[3] };
-    const xs = try step.emitMulti(gpa, .{ .unpack_array = 8 }, &.{x_in}, &.{
-        TypePool.REAL, TypePool.REAL, TypePool.REAL, TypePool.REAL,
-        TypePool.REAL, TypePool.REAL, TypePool.REAL, TypePool.REAL,
-    });
-    const u_q = [4]Wire{ xs[0], xs[1], xs[2], xs[3] };
-    const gv = xs[4];
-    const wx = xs[5];
-    const wy = xs[6];
-    const wz = xs[7];
-
-    const one = try step.emit(gpa, .{ .const_real = 1.0 }, &.{}, TypePool.REAL);
-    const two = try step.emit(gpa, .{ .const_real = 2.0 }, &.{}, TypePool.REAL);
-    const neg2 = try step.emit(gpa, .{ .const_real = -2.0 }, &.{}, TypePool.REAL);
-    const r = try step.emit(gpa, .mul, &.{ gv, gv }, TypePool.REAL);
-    const p = try step.emit(gpa, .add, &.{ one, r }, TypePool.REAL);
-    const p2 = try step.emit(gpa, .mul, &.{ p, p }, TypePool.REAL);
-    const wx2 = try step.emit(gpa, .mul, &.{ wx, wx }, TypePool.REAL);
-    const wy2 = try step.emit(gpa, .mul, &.{ wy, wy }, TypePool.REAL);
-    const wz2 = try step.emit(gpa, .mul, &.{ wz, wz }, TypePool.REAL);
-    const d0 = try step.emit(gpa, .add, &.{ p2, wx2 }, TypePool.REAL);
-    const d1 = try step.emit(gpa, .add, &.{ d0, wy2 }, TypePool.REAL);
-    const den = try step.emit(gpa, .add, &.{ d1, wz2 }, TypePool.REAL);
-    const inv = try step.emit(gpa, .rcp, &.{den}, TypePool.REAL);
-
-    const two_p = try step.emit(gpa, .mul, &.{ two, p }, TypePool.REAL);
-    const opm_r = try step.emit(gpa, .mul, &.{ two_p, inv }, TypePool.REAL);
-    const mu_r = try emitSub(&step, gpa, opm_r, one);
-    const n2i = try step.emit(gpa, .mul, &.{ neg2, inv }, TypePool.REAL);
-    const mu_x = try step.emit(gpa, .mul, &.{ wx, n2i }, TypePool.REAL);
-    const mu_y = try step.emit(gpa, .mul, &.{ wy, n2i }, TypePool.REAL);
-    const mu_z = try step.emit(gpa, .mul, &.{ wz, n2i }, TypePool.REAL);
-
-    const mu_q = [4]Wire{ mu_r, mu_x, mu_y, mu_z };
-    const gm_q = [4]Wire{
-        try step.emit(gpa, .mul, &.{ r, opm_r }, TypePool.REAL),
-        try step.emit(gpa, .mul, &.{ r, mu_x }, TypePool.REAL),
-        try step.emit(gpa, .mul, &.{ r, mu_y }, TypePool.REAL),
-        try step.emit(gpa, .mul, &.{ r, mu_z }, TypePool.REAL),
-    };
-    const mh = try emitQMul(&step, gpa, mu_q, h_q);
-    const gu = try emitQMul(&step, gpa, gm_q, u_q);
-    var hn: [4]Wire = undefined;
-    for (0..4) |k| hn[k] = try step.emit(gpa, .add, &.{ mh[k], gu[k] }, TypePool.REAL);
-    const h_next = try step.emit(gpa, .{ .pack_array = 4 }, &hn, q_ty);
-    try step.addOutput(gpa, h_next);
-    try step.addOutput(gpa, h_next);
-
-    var g = Graph{};
+    var g = try parseQhnFn(gpa, tp, "cayley_1d");
+    if (steps == 32) return g;
     errdefer g.deinit(gpa);
-    const sg_id = try g.addSubGraph(gpa, step);
-    const h0_w = try g.addInput(gpa, q_ty);
-    const xs_w = try g.addInput(gpa, xs_ty);
-    const scan_out = try g.emitMulti(gpa, .{ .scan = .{ .step = sg_id, .steps = steps } }, &.{ h0_w, xs_w }, &.{ q_ty, ys_ty });
-    try g.addOutput(gpa, scan_out[0]);
-    try g.addOutput(gpa, scan_out[1]);
+    const sc = &g.nodes.items[0].op.scan;
+    sc.steps = steps;
+    const x_ty = tp.get(g.wires.items[g.inputs.items[1]]).array.elem;
+    const y_ty = tp.get(g.wires.items[g.outputs.items[1]]).array.elem;
+    g.wires.items[g.inputs.items[1]] = try tp.array(gpa, x_ty, steps);
+    g.wires.items[g.outputs.items[1]] = try tp.array(gpa, y_ty, steps);
     return g;
 }
 
-/// Builds a Turing-complete Elgot `Tr_⊕` (`loop_sum`) general-purpose loop:
-/// computes `sum_{i=0}^{N-1} i` strictly from `{const_bits, iadd, lt_bits, pair, unpack, inl, inr, branch, loop_sum}`.
 pub fn buildElgotSumLoop(gpa: std.mem.Allocator, tp: *TypePool) !Graph {
-    const bool_ty = try tp.boolType(gpa);
-    const st_ty = try tp.tensor(gpa, TypePool.BITS, try tp.tensor(gpa, TypePool.BITS, TypePool.BITS)); // (acc, (i, N))
-    const step_out_ty = try tp.sum(gpa, TypePool.BITS, st_ty); // Bits ⊕ State
-
-    // Left branch (i < N): continue loop with inr((acc + i, (i + 1, N)))
-    var left_g = Graph{};
-    errdefer left_g.deinit(gpa);
-    _ = try left_g.addInput(gpa, TypePool.UNIT);
-    const l_st = try left_g.addInput(gpa, st_ty);
-    const l_u1 = try left_g.emitMulti(gpa, .unpack, &.{l_st}, &.{ TypePool.BITS, try tp.tensor(gpa, TypePool.BITS, TypePool.BITS) });
-    const l_u2 = try left_g.emitMulti(gpa, .unpack, &.{l_u1[1]}, &.{ TypePool.BITS, TypePool.BITS });
-    const one = try left_g.emit(gpa, .{ .const_bits = 1 }, &.{}, TypePool.BITS);
-    const acc2 = try left_g.emit(gpa, .iadd, &.{ l_u1[0], l_u2[0] }, TypePool.BITS);
-    const idx_next = try left_g.emit(gpa, .iadd, &.{ l_u2[0], one }, TypePool.BITS);
-    const p2 = try left_g.emit(gpa, .pair, &.{ idx_next, l_u2[1] }, try tp.tensor(gpa, TypePool.BITS, TypePool.BITS));
-    const st2 = try left_g.emit(gpa, .pair, &.{ acc2, p2 }, st_ty);
-    const cont = try left_g.emit(gpa, .{ .inr = TypePool.BITS }, &.{st2}, step_out_ty);
-    try left_g.addOutput(gpa, cont);
-
-    // Right branch (i >= N): exit loop with inl(acc)
-    var right_g = Graph{};
-    errdefer right_g.deinit(gpa);
-    _ = try right_g.addInput(gpa, TypePool.UNIT);
-    const r_st = try right_g.addInput(gpa, st_ty);
-    const r_acc = try right_g.emit(gpa, .fst, &.{r_st}, TypePool.BITS);
-    const done = try right_g.emit(gpa, .{ .inl = st_ty }, &.{r_acc}, step_out_ty);
-    try right_g.addOutput(gpa, done);
-
-    // Step graph: S -> Bits ⊕ S
-    var step = Graph{};
-    errdefer step.deinit(gpa);
-    const l_id = try step.addSubGraph(gpa, left_g);
-    const r_id = try step.addSubGraph(gpa, right_g);
-    const s_in = try step.addInput(gpa, st_ty);
-    const s_u1 = try step.emitMulti(gpa, .unpack, &.{s_in}, &.{ TypePool.BITS, try tp.tensor(gpa, TypePool.BITS, TypePool.BITS) });
-    const s_u2 = try step.emitMulti(gpa, .unpack, &.{s_u1[1]}, &.{ TypePool.BITS, TypePool.BITS });
-    const cond = try step.emit(gpa, .lt_bits, &.{ s_u2[0], s_u2[1] }, bool_ty);
-    const res = try step.emit(gpa, .{ .branch = .{ .left = l_id, .right = r_id } }, &.{ cond, s_in }, step_out_ty);
-    try step.addOutput(gpa, res);
-
-    // Outer graph: N: Bits -> sum: Bits
-    var g = Graph{};
-    errdefer g.deinit(gpa);
-    const stp_id = try g.addSubGraph(gpa, step);
-    const n_in = try g.addInput(gpa, TypePool.BITS);
-    const zero = try g.emit(gpa, .{ .const_bits = 0 }, &.{}, TypePool.BITS);
-    const p0 = try g.emit(gpa, .pair, &.{ zero, n_in }, try tp.tensor(gpa, TypePool.BITS, TypePool.BITS));
-    const s0 = try g.emit(gpa, .pair, &.{ zero, p0 }, st_ty);
-    const out = try g.emit(gpa, .{ .loop_sum = .{ .step = stp_id } }, &.{s0}, TypePool.BITS);
-    try g.addOutput(gpa, out);
-    return g;
+    return parseQhnFn(gpa, tp, "sum_to");
 }
 
 // =============================================================================
@@ -909,13 +723,13 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
     var cayley_opt = try rewrite.optimizeGraph(gpa, &tp, &cayley_raw);
     defer cayley_opt.deinit(gpa);
 
-    const ptx_qglu_120 = try ptx.emitKernelPtx(gpa, &tp, &qglu_lens_opt, "qglu_bwd_lens", .sm_120a);
+    const ptx_qglu_120 = try ptx.emitKernelPtx(gpa, &tp, &qglu_lens_opt, "qglu_bwd_lens", .sm_120a, .f32);
     defer gpa.free(ptx_qglu_120);
-    const ptx_qglu_86 = try ptx.emitKernelPtx(gpa, &tp, &qglu_lens_opt, "qglu_bwd_lens", .sm_86);
+    const ptx_qglu_86 = try ptx.emitKernelPtx(gpa, &tp, &qglu_lens_opt, "qglu_bwd_lens", .sm_86, .f32);
     defer gpa.free(ptx_qglu_86);
-    const ptx_cay_120 = try ptx.emitKernelPtx(gpa, &tp, &cayley_opt, "cayley_1d_scan", .sm_120a);
+    const ptx_cay_120 = try ptx.emitKernelPtx(gpa, &tp, &cayley_opt, "cayley_1d_scan", .sm_120a, .f32);
     defer gpa.free(ptx_cay_120);
-    const ptx_cay_86 = try ptx.emitKernelPtx(gpa, &tp, &cayley_opt, "cayley_1d_scan", .sm_86);
+    const ptx_cay_86 = try ptx.emitKernelPtx(gpa, &tp, &cayley_opt, "cayley_1d_scan", .sm_86, .f32);
     defer gpa.free(ptx_cay_86);
 
     if (std.mem.indexOf(u8, ptx_qglu_120, "ld.global.v4.f32") == null or
@@ -976,6 +790,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         }
 
         const q_bench = try cuda_run.runBatchedKernel(
+            f32,
             gpa,
             qa120.cubin,
             "qglu_bwd_lens",
@@ -1045,6 +860,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         }
 
         const c_bench = try cuda_run.runBatchedKernel(
+            f32,
             gpa,
             ca120.cubin,
             "cayley_1d_scan",
@@ -1177,57 +993,57 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         var sph_cay_opt = try rewrite.optimizeGraph(gpa, &tp, sph_cay);
         defer sph_cay_opt.deinit(gpa);
 
-        const sp_q120 = try ptx.emitKernelPtx(gpa, &tp, &sph_lens_opt, "sph_qglu_bwd", .sm_120a);
+        const sp_q120 = try ptx.emitKernelPtx(gpa, &tp, &sph_lens_opt, "sph_qglu_bwd_bf16", .sm_120a, .bf16);
         defer gpa.free(sp_q120);
-        const sp_q86 = try ptx.emitKernelPtx(gpa, &tp, &sph_lens_opt, "sph_qglu_bwd", .sm_86);
+        const sp_q86 = try ptx.emitKernelPtx(gpa, &tp, &sph_lens_opt, "sph_qglu_bwd_bf16", .sm_86, .bf16);
         defer gpa.free(sp_q86);
-        const sp_c120 = try ptx.emitKernelPtx(gpa, &tp, &sph_cay_opt, "sph_cayley_1d", .sm_120a);
+        const sp_c120 = try ptx.emitKernelPtx(gpa, &tp, &sph_cay_opt, "sph_cayley_1d_bf16", .sm_120a, .bf16);
         defer gpa.free(sp_c120);
-        const sp_c86 = try ptx.emitKernelPtx(gpa, &tp, &sph_cay_opt, "sph_cayley_1d", .sm_86);
+        const sp_c86 = try ptx.emitKernelPtx(gpa, &tp, &sph_cay_opt, "sph_cayley_1d_bf16", .sm_86, .bf16);
         defer gpa.free(sp_c86);
 
         if (build_options.enable_cuda) {
-            const qa120 = try cuda_run.assemblePtx(gpa, io, sp_q120, .sm_120a, "sph_q");
+            const qa120 = try cuda_run.assemblePtx(gpa, io, sp_q120, .sm_120a, "sph_qb");
             defer gpa.free(qa120.cubin);
-            const qa86 = try cuda_run.assemblePtx(gpa, io, sp_q86, .sm_86, "sph_q");
+            const qa86 = try cuda_run.assemblePtx(gpa, io, sp_q86, .sm_86, "sph_qb");
             defer gpa.free(qa86.cubin);
-            const ca120 = try cuda_run.assemblePtx(gpa, io, sp_c120, .sm_120a, "sph_c");
+            const ca120 = try cuda_run.assemblePtx(gpa, io, sp_c120, .sm_120a, "sph_cb");
             defer gpa.free(ca120.cubin);
-            const ca86 = try cuda_run.assemblePtx(gpa, io, sp_c86, .sm_86, "sph_c");
+            const ca86 = try cuda_run.assemblePtx(gpa, io, sp_c86, .sm_86, "sph_cb");
             defer gpa.free(ca86.cubin);
             if (!qa120.zero_spills or !qa86.zero_spills or !ca120.zero_spills or !ca86.zero_spills) {
                 return error.M3PtxSpillDetected;
             }
 
-            // Live RTX 5090 execution directly from `.sph` source (`N = 4096` quaternions) vs `Eval_CPU`!
-            const N: u32 = 4096;
-            const hu = try gpa.alloc(f32, @as(usize, N) * 4);
+            // Live RTX 5090 BF16 execution directly from `.sph` source (`N = 2,097,152` quats = QHN T1 B16 C256 D2048!)
+            const N: u32 = 2 * 1024 * 1024;
+            const hu = try gpa.alloc(u16, @as(usize, N) * 4);
             defer gpa.free(hu);
-            const hz = try gpa.alloc(f32, @as(usize, N) * 4);
+            const hz = try gpa.alloc(u16, @as(usize, N) * 4);
             defer gpa.free(hz);
-            const hdh = try gpa.alloc(f32, @as(usize, N) * 4);
+            const hdh = try gpa.alloc(u16, @as(usize, N) * 4);
             defer gpa.free(hdh);
-            const oh = try gpa.alloc(f32, @as(usize, N) * 4);
+            const oh = try gpa.alloc(u16, @as(usize, N) * 4);
             defer gpa.free(oh);
-            const odu = try gpa.alloc(f32, @as(usize, N) * 4);
+            const odu = try gpa.alloc(u16, @as(usize, N) * 4);
             defer gpa.free(odu);
-            const odz = try gpa.alloc(f32, @as(usize, N) * 4);
+            const odz = try gpa.alloc(u16, @as(usize, N) * 4);
             defer gpa.free(odz);
             for (0..N) |i| {
                 const f: f32 = @floatFromInt((i & 255) + 1);
-                hu[i * 4 ..][0..4].* = .{ @sin(f * 0.13), @cos(f * 0.29), @sin(f * 0.41), @cos(f * 0.53) };
-                hz[i * 4 ..][0..4].* = .{ @cos(f * 0.17), @sin(f * 0.31), -@cos(f * 0.47), @sin(f * 0.61) };
-                hdh[i * 4 ..][0..4].* = .{ 0.5 * @sin(f * 0.19), -0.7 * @cos(f * 0.23), 0.4 * @sin(f * 0.37), 0.6 * @cos(f * 0.43) };
+                hu[i * 4 ..][0..4].* = .{ cuda_run.f32ToBf16(@sin(f * 0.13)), cuda_run.f32ToBf16(@cos(f * 0.29)), cuda_run.f32ToBf16(@sin(f * 0.41)), cuda_run.f32ToBf16(@cos(f * 0.53)) };
+                hz[i * 4 ..][0..4].* = .{ cuda_run.f32ToBf16(@cos(f * 0.17)), cuda_run.f32ToBf16(@sin(f * 0.31)), cuda_run.f32ToBf16(-@cos(f * 0.47)), cuda_run.f32ToBf16(@sin(f * 0.61)) };
+                hdh[i * 4 ..][0..4].* = .{ cuda_run.f32ToBf16(0.5 * @sin(f * 0.19)), cuda_run.f32ToBf16(-0.7 * @cos(f * 0.23)), cuda_run.f32ToBf16(0.4 * @sin(f * 0.37)), cuda_run.f32ToBf16(0.6 * @cos(f * 0.43)) };
             }
-            _ = try cuda_run.runBatchedKernel(gpa, qa120.cubin, "sph_qglu_bwd", &.{ hu, hz, hdh }, &.{ oh, odu, odz }, N, 1, 1);
+            const qb = try cuda_run.runBatchedKernel(u16, gpa, qa120.cubin, "sph_qglu_bwd_bf16", &.{ hu, hz, hdh }, &.{ oh, odu, odz }, N, 10, 50);
 
             var gpu_err: f64 = 0.0;
             var store = Store{};
             defer store.deinit(gpa);
             for (0..8) |i| {
-                const uv = try store.putRealArray(gpa, &.{ hu[i * 4], hu[i * 4 + 1], hu[i * 4 + 2], hu[i * 4 + 3] });
-                const zv = try store.putRealArray(gpa, &.{ hz[i * 4], hz[i * 4 + 1], hz[i * 4 + 2], hz[i * 4 + 3] });
-                const dv = try store.putRealArray(gpa, &.{ hdh[i * 4], hdh[i * 4 + 1], hdh[i * 4 + 2], hdh[i * 4 + 3] });
+                const uv = try store.putRealArray(gpa, &.{ cuda_run.bf16ToF32(hu[i * 4]), cuda_run.bf16ToF32(hu[i * 4 + 1]), cuda_run.bf16ToF32(hu[i * 4 + 2]), cuda_run.bf16ToF32(hu[i * 4 + 3]) });
+                const zv = try store.putRealArray(gpa, &.{ cuda_run.bf16ToF32(hz[i * 4]), cuda_run.bf16ToF32(hz[i * 4 + 1]), cuda_run.bf16ToF32(hz[i * 4 + 2]), cuda_run.bf16ToF32(hz[i * 4 + 3]) });
+                const dv = try store.putRealArray(gpa, &.{ cuda_run.bf16ToF32(hdh[i * 4]), cuda_run.bf16ToF32(hdh[i * 4 + 1]), cuda_run.bf16ToF32(hdh[i * 4 + 2]), cuda_run.bf16ToF32(hdh[i * 4 + 3]) });
                 const co = try eval.evalGraph(gpa, &store, &sph_lens_opt, &.{ uv, zv, dv });
                 defer gpa.free(co);
                 var ch: [4]f64 = undefined;
@@ -1237,17 +1053,17 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
                 try store.readRealArray(co[1], &cdu);
                 try store.readRealArray(co[2], &cdz);
                 for (0..4) |k| {
-                    gpu_err = @max(gpu_err, @abs(@as(f64, oh[i * 4 + k]) - ch[k]));
-                    gpu_err = @max(gpu_err, @abs(@as(f64, odu[i * 4 + k]) - cdu[k]));
-                    gpu_err = @max(gpu_err, @abs(@as(f64, odz[i * 4 + k]) - cdz[k]));
+                    gpu_err = @max(gpu_err, @abs(@as(f64, cuda_run.bf16ToF32(oh[i * 4 + k])) - ch[k]));
+                    gpu_err = @max(gpu_err, @abs(@as(f64, cuda_run.bf16ToF32(odu[i * 4 + k])) - cdu[k]));
+                    gpu_err = @max(gpu_err, @abs(@as(f64, cuda_run.bf16ToF32(odz[i * 4 + k])) - cdz[k]));
                 }
             }
-            if (gpu_err > 1e-6) return error.M3GpuParityFailed;
-            if (verbose) std.debug.print("  [PASS] M3.3 End-to-End .sph -> PTX -> Live RTX 5090 (0 spills): qglu_bwd {d}r/{d}r, cayley {d}r/{d}r, err={e:.2}\n", .{
-                qa120.regs, qa86.regs, ca120.regs, ca86.regs, gpu_err,
+            if (gpu_err > 1e-2) return error.M3GpuParityFailed;
+            if (verbose) std.debug.print("  [PASS] M3.3 End-to-End .sph -> BF16 PTX -> RTX 5090 (0 spills): qglu {d}r/{d}r, cayley {d}r/{d}r | 2M quats {d:.3} ms ({d:.1} GB/s), err={e:.2}\n", .{
+                qa120.regs, qa86.regs, ca120.regs, ca86.regs, qb.elapsed_ms, qb.gb_per_s, gpu_err,
             });
         } else if (verbose) {
-            std.debug.print("  [PASS] M3.3 End-to-End .sph -> Diff -> Rewrite -> PTX Emit: qglu_bwd={d}B, cayley={d}B (-Dcuda=false)\n", .{ sp_q120.len, sp_c120.len });
+            std.debug.print("  [PASS] M3.3 End-to-End .sph -> Diff -> Rewrite -> BF16 PTX Emit: qglu_bwd={d}B, cayley={d}B (-Dcuda=false)\n", .{ sp_q120.len, sp_c120.len });
         }
     }
 

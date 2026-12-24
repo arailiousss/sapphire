@@ -21,6 +21,7 @@ pub fn main(init: std.process.Init) !void {
         var do_jvp = false;
         var do_opt = false;
         var do_ptx = false;
+        var io_prec: sapphire.ptx.IoPrecision = .f32;
         var arch: sapphire.ptx.PtxTarget = .sm_120a;
 
         while (args_it.next()) |arg| {
@@ -32,6 +33,8 @@ pub fn main(init: std.process.Init) !void {
                 do_opt = true;
             } else if (std.mem.eql(u8, arg, "--ptx")) {
                 do_ptx = true;
+            } else if (std.mem.eql(u8, arg, "--bf16")) {
+                io_prec = .bf16;
             } else if (std.mem.eql(u8, arg, "--arch")) {
                 const a = args_it.next() orelse return error.MissingArch;
                 if (std.mem.eql(u8, a, "sm_120a")) arch = .sm_120a else if (std.mem.eql(u8, a, "sm_86")) arch = .sm_86 else return error.UnknownArch;
@@ -75,7 +78,7 @@ pub fn main(init: std.process.Init) !void {
         }
         const rep = try cur.validate(gpa, &tp);
         if (do_ptx) {
-            const ptx_src = try sapphire.ptx.emitKernelPtx(gpa, &tp, &cur, fn_name.?, arch);
+            const ptx_src = try sapphire.ptx.emitKernelPtx(gpa, &tp, &cur, fn_name.?, arch, io_prec);
             defer gpa.free(ptx_src);
             try std.Io.File.stdout().writeStreamingAll(io, ptx_src);
         } else {

@@ -116,14 +116,26 @@ pub const GpuBenchResult = struct {
     gb_per_s: f64,
 };
 
+pub fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    const lsb = (bits >> 16) & 1;
+    const rounded = bits +% 0x7FFF +% lsb;
+    return @truncate(rounded >> 16);
+}
+
+pub fn bf16ToF32(b: u16) f32 {
+    return @bitCast(@as(u32, b) << 16);
+}
+
 /// Executes a Sapphire cubin kernel `(in_0..in_{m-1}, out_0..out_{k-1}, N)` on the live GPU,
 /// downloads outputs into `host_outs`, and returns warm timing via CUDA events.
 pub fn runBatchedKernel(
+    comptime T: type,
     gpa: std.mem.Allocator,
     cubin: []const u8,
     entry_name: [:0]const u8,
-    host_ins: []const []const f32,
-    host_outs: []const []f32,
+    host_ins: []const []const T,
+    host_outs: []const []T,
     n_elems: u32,
     warmup: u32,
     iters: u32,
@@ -153,13 +165,13 @@ pub fn runBatchedKernel(
 
     var total_bytes: usize = 0;
     for (host_ins, 0..) |buf, i| {
-        const nb = buf.len * @sizeOf(f32);
+        const nb = buf.len * @sizeOf(T);
         total_bytes += nb;
         check(cuMemAlloc_v2(&d_ptrs[i], nb), "cuMemAlloc(in)");
         check(cuMemcpyHtoD_v2(d_ptrs[i], buf.ptr, nb), "cuMemcpyHtoD");
     }
     for (host_outs, 0..) |buf, j| {
-        const nb = buf.len * @sizeOf(f32);
+        const nb = buf.len * @sizeOf(T);
         total_bytes += nb;
         check(cuMemAlloc_v2(&d_ptrs[n_in + j], nb), "cuMemAlloc(out)");
     }
@@ -195,7 +207,7 @@ pub fn runBatchedKernel(
     check(cuEventElapsedTime(&ms_f32, ev0, ev1), "elapsed");
 
     for (host_outs, 0..) |buf, j| {
-        check(cuMemcpyDtoH_v2(buf.ptr, d_ptrs[n_in + j], buf.len * @sizeOf(f32)), "cuMemcpyDtoH");
+        check(cuMemcpyDtoH_v2(buf.ptr, d_ptrs[n_in + j], buf.len * @sizeOf(T)), "cuMemcpyDtoH");
     }
 
     const per_iter_ms = @as(f64, ms_f32) / @as(f64, @floatFromInt(iters));
