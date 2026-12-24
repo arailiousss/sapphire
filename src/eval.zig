@@ -86,6 +86,16 @@ pub fn evalGraph(
     g: *const Graph,
     in_vals: []const ValId,
 ) EvalError![]ValId {
+    return evalModuleGraph(gpa, store, null, g, in_vals);
+}
+
+pub fn evalModuleGraph(
+    gpa: std.mem.Allocator,
+    store: *Store,
+    fns: ?[]const Graph,
+    g: *const Graph,
+    in_vals: []const ValId,
+) EvalError![]ValId {
     if (in_vals.len != g.inputs.items.len) return error.RuntimeTypeError;
 
     const wvals = try gpa.alloc(ValId, g.wires.items.len);
@@ -206,7 +216,7 @@ pub fn evalGraph(
                 sub_in[0] = sv.payload;
                 for (ins[1..], 1..) |ew, k| sub_in[k] = wvals[ew];
                 const sg = if (sv.is_right) &g.sub_graphs.items[br.right] else &g.sub_graphs.items[br.left];
-                const sub_out = try evalGraph(gpa, store, sg, sub_in);
+                const sub_out = try evalModuleGraph(gpa, store, fns, sg, sub_in);
                 defer gpa.free(sub_out);
                 for (outs, 0..) |ow, k| wvals[ow] = sub_out[k];
             },
@@ -214,7 +224,7 @@ pub fn evalGraph(
                 const sg = &g.sub_graphs.items[lp.step];
                 var state_v = wvals[ins[0]];
                 while (true) {
-                    const step_out = try evalGraph(gpa, store, sg, &.{state_v});
+                    const step_out = try evalModuleGraph(gpa, store, fns, sg, &.{state_v});
                     defer gpa.free(step_out);
                     const sv = store.get(step_out[0]).sum;
                     if (!sv.is_right) {
@@ -244,7 +254,7 @@ pub fn evalGraph(
                     const t = if (sc.reverse) sc.steps - 1 - k else k;
                     step_in[0] = state_v;
                     for (0..n_in_arr) |i| step_in[1 + i] = in_arrs[i][t];
-                    const step_out = try evalGraph(gpa, store, sg, step_in);
+                    const step_out = try evalModuleGraph(gpa, store, fns, sg, step_in);
                     defer gpa.free(step_out);
                     state_v = step_out[0];
                     for (0..n_out_arr) |j| out_arrs[j][t] = step_out[1 + j];
@@ -261,7 +271,7 @@ pub fn evalGraph(
                 defer gpa.free(step_in);
                 for (0..m.len) |k| {
                     for (ins, 0..) |iw, i| step_in[i] = store.get(wvals[iw]).array[k];
-                    const so = try evalGraph(gpa, store, bg, step_in);
+                    const so = try evalModuleGraph(gpa, store, fns, bg, step_in);
                     defer gpa.free(so);
                     for (0..outs.len) |j| out_arrs[j][k] = so[j];
                 }
@@ -401,7 +411,7 @@ pub fn evalGraph(
                 defer gpa.free(call_in);
                 call_in[0] = wvals[ins[1]];
                 @memcpy(call_in[1..], cl.env);
-                const co = try evalGraph(gpa, store, cl.graph, call_in);
+                const co = try evalModuleGraph(gpa, store, fns, cl.graph, call_in);
                 defer gpa.free(co);
                 wvals[outs[0]] = co[0];
             },
@@ -454,7 +464,7 @@ pub fn evalGraph(
                 const b = store.get(bid).buf;
                 const flags: u32 = @truncate(store.get(wvals[ins[1]]).bits);
                 const fd: i32 = if (builtin.os.tag == .linux) blk: {
-                    const rc = std.os.linux.openat(std.os.linux.AT.FDCWD, @ptrCast(b.ptr), @bitCast(flags), 0o644);
+                    const rc = std.os.linux.openat(std.os.linux.AT.FDCWD, @ptrCast(b.ptr), @bitCast(flags), 0o755);
                     break :blk @bitCast(@as(u32, @truncate(rc)));
                 } else -1;
                 wvals[outs[0]] = bid;
@@ -511,6 +521,16 @@ pub fn evalGraph(
                 if (builtin.os.tag == .linux and fd >= 0) _ = std.os.linux.close(fd);
                 store.vals.items[fid].file = -1;
                 wvals[outs[0]] = try store.put(gpa, .unit);
+            },
+            .call => |fn_idx| {
+                const mod_fns = fns orelse return error.RuntimeTypeError;
+                if (fn_idx >= mod_fns.len) return error.RuntimeTypeError;
+                const call_in = try gpa.alloc(ValId, ins.len);
+                defer gpa.free(call_in);
+                for (ins, 0..) |iw, i| call_in[i] = wvals[iw];
+                const co = try evalModuleGraph(gpa, store, mod_fns, &mod_fns[fn_idx], call_in);
+                defer gpa.free(co);
+                for (outs, 0..) |ow, j| wvals[ow] = co[j];
             },
         }
     }

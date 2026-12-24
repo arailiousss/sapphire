@@ -42,6 +42,10 @@ $$\mathcal{D} \quad \hookrightarrow \quad \mathcal{C} \quad \underset{U}{\overse
   - **8b (Source `line:col` Diagnostics):** Column-exact `file:line:col` + source caret (`^`) rendering for parse errors and Theorem 1 linearity violations.
   - **8c (Multi-File `import`, Named `struct` & Tagged `enum`):** Zero-IR-op bijective desugaring into $\otimes$ and $\oplus$ (smooth structs auto-differentiate in $\mathcal{D}$; linear structs obey Theorem 1; N-variant enums lower to nested `branch`).
   - **8d (Complete Native x86_64 & Real Multi-File ELF64 Tool):** Hardware x87 `exp2`/`log2` (`0` `libm`), `matmul`/`transpose`/`tril`/`tri_solve`/`reshape` on native x86_64 (`R(CrossEntropy256)` exact to `< 1e-13`), plus multi-file [sph_wc.sph](examples/sph_wc.sph) + [sph_lib.sph](examples/sph_lib.sph) compiling straight into a `~2 KiB` standalone static zero-`libc` Linux ELF64 binary.
+- [x] **Milestone 9 (True 3-Stage Self-Hosting Fixed-Point Bootstrap):**
+  - **9a (Module-Level `Op.call`, Recursion & 2-Arg `argv` ELF64):** Two-pass `.sph` function signatures + native x86_64 `CALL rel32` linking (`src/x86.zig`), 2-arg `(Buf, Bits, Buf, Bits) -> Bits` static ELF64 entry stub (`src/elf.zig`), and `0o755` executable file creation in `open_file`.
+  - **9b (Pure `.sph` Stage-1 Self-Hosting Compiler):** [sapphire_s1.sph](stage1/sapphire_s1.sph) (`135` functions in pure Sapphire-Core, single linear `Buf` arena, zero Zig/LLVM/`ld`/`libc`) — lexes, 2-pass parses, enforces Theorem 1 linearity (`Buf`/`File` leak, clone & asymmetric `match` rejection), and emits standalone `0o755` static Linux x86_64 ELF64 executables directly.
+  - **9c (Cryptographic 3-Stage Fixed Point):** Stage 0 (Zig) compiles `sapphire_s1.sph` → `sapphire_s1`; `sapphire_s1` compiles itself → `sapphire_s2` (`13.4%` smaller, `~7 ms`); `sapphire_s2` compiles itself → `sapphire_s3`; **`sha256(sapphire_s2) == sha256(sapphire_s3)`** verified bit-for-bit identically in `zig build test` & `zig build verify`.
 
 ## Build & Verify
 
@@ -63,4 +67,10 @@ zig build verify
 # Compile a .sph function directly to a standalone ~1-2 KiB static Linux x86_64 ELF64 executable
 ./zig-out/bin/sapphire build-elf examples/qhn_core.sph sum_to -o /tmp/sum_to && /tmp/sum_to 1000000
 ./zig-out/bin/sapphire build-elf examples/sph_wc.sph count_lines -o /tmp/sph_wc && /tmp/sph_wc examples/qhn_core.sph
+
+# Execute the full 3-stage self-hosting fixed-point bootstrap (0 Zig, 0 LLVM, 0 ld, 0 libc!)
+./zig-out/bin/sapphire build-elf stage1/sapphire_s1.sph main -o /tmp/sapphire_s1
+/tmp/sapphire_s1 stage1/sapphire_s1.sph /tmp/sapphire_s2
+/tmp/sapphire_s2 stage1/sapphire_s1.sph /tmp/sapphire_s3
+sha256sum /tmp/sapphire_s2 /tmp/sapphire_s3
 ```

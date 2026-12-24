@@ -2874,12 +2874,18 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
             @abs(store.get(so[1]).real - 6.0) > 1e-14 or
             @abs(store.get(so[2]).real - 8.0) > 1e-14) return error.M8StructDiffFailed;
 
-        // 2. 3-variant `enum Tok` match executes identically on Eval_CPU AND native x86_64: 0 + 2*21 + 99 = 141!
-        const es = m_app.getFn("enum_sum") orelse return error.M8MissingFn;
-        const eo = try eval.evalGraph(gpa, &store, es, &.{try store.put(gpa, .{ .bits = 21 })});
+        // 2. 3-variant `enum Tok` match executes identically on Eval_CPU AND native x86_64 (via CALL rel32): 0 + 2*21 + 99 = 141!
+        const es_idx = m_app.getFnIndex("enum_sum") orelse return error.M8MissingFn;
+        const app_gs = try gpa.alloc(Graph, m_app.fns.items.len);
+        defer {
+            for (app_gs) |*g| g.deinit(gpa);
+            gpa.free(app_gs);
+        }
+        for (m_app.fns.items, 0..) |*fe, i| app_gs[i] = try fe.graph.clone(gpa);
+        const eo = try eval.evalModuleGraph(gpa, &store, app_gs, &app_gs[es_idx], &.{try store.put(gpa, .{ .bits = 21 })});
         defer gpa.free(eo);
         if (store.get(eo[0]).bits != 141) return error.M8EnumEvalFailed;
-        var fn_es = try x86.compileX86(gpa, &tp, es);
+        var fn_es = try x86.compileModuleX86(gpa, &tp, app_gs, es_idx);
         defer fn_es.deinit();
         const ein = [1]u64{21};
         var eout = [1]u64{0};
@@ -2959,12 +2965,16 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer gpa.free(wc_src);
         var wc_mod = try parser.parseFileDiag(gpa, io, &tp, wc_path, wc_src, null);
         defer wc_mod.deinit(gpa);
-        const cl = wc_mod.getFn("count_lines") orelse return error.M8MissingFn;
-        var cl_opt = try rewrite.optimizeGraph(gpa, &tp, cl);
-        defer cl_opt.deinit(gpa);
+        const cl_idx = wc_mod.getFnIndex("count_lines") orelse return error.M8MissingFn;
+        const wc_gs = try gpa.alloc(Graph, wc_mod.fns.items.len);
+        defer {
+            for (wc_gs) |*g| g.deinit(gpa);
+            gpa.free(wc_gs);
+        }
+        for (wc_mod.fns.items, 0..) |*fe, i| wc_gs[i] = try rewrite.optimizeGraph(gpa, &tp, &fe.graph);
 
         const bin_path = "/tmp/sapphire_m8_sph_wc";
-        const bin_sz = try elf.writeExecutableElf64(gpa, io, &tp, &cl_opt, bin_path);
+        const bin_sz = try elf.writeExecutableModuleElf64(gpa, io, &tp, wc_gs, cl_idx, bin_path);
         defer std.Io.Dir.cwd().deleteFile(io, bin_path) catch {};
 
         var expected_lines: usize = 0;
@@ -2986,11 +2996,189 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M8 COMPLETE] Full Tier-1 AI + Tier-2 Systems & Static ELF64 Suite PASS!\n", .{});
+        std.debug.print("[SAPPHIRE M9] 3-Stage Self-Hosting Fixed-Point Bootstrap\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M9.1. Module-level `Op.call` (CALL rel32), Self-Recursion & 2-Arg `argv[1..2]` Static ELF64!
+    {
+        const rec_src =
+            \\fn fib(n: Bits) -> Bits {
+            \\    match n < 2 {
+            \\        left(_) => n,
+            \\        right(_) => fib(n - 1) + fib(n - 2)
+            \\    }
+            \\}
+            \\fn two_args(a: Buf, alen: Bits, b: Buf, blen: Bits) -> Bits {
+            \\    _ = free_buf(a)
+            \\    _ = free_buf(b)
+            \\    alen * 100 + blen
+            \\}
+        ;
+        var rmod = try parser.parseModule(gpa, &tp, rec_src);
+        defer rmod.deinit(gpa);
+        const rgs = try gpa.alloc(Graph, rmod.fns.items.len);
+        defer {
+            for (rgs) |*g| g.deinit(gpa);
+            gpa.free(rgs);
+        }
+        for (rmod.fns.items, 0..) |*fe, i| rgs[i] = try rewrite.optimizeGraph(gpa, &tp, &fe.graph);
+
+        const fib_idx = rmod.getFnIndex("fib").?;
+        var store = Store{};
+        defer store.deinit(gpa);
+        const fe_out = try eval.evalModuleGraph(gpa, &store, rgs, &rgs[fib_idx], &.{try store.put(gpa, .{ .bits = 15 })});
+        defer gpa.free(fe_out);
+        if (store.get(fe_out[0]).bits != 610) return error.M9RecEvalFailed;
+
+        var fn_fib = try x86.compileModuleX86(gpa, &tp, rgs, fib_idx);
+        defer fn_fib.deinit();
+        const fin_s = [1]u64{20};
+        var fout_s = [1]u64{0};
+        fn_fib.call(&fin_s, &fout_s);
+        if (fout_s[0] != 6765) return error.M9RecX86Failed;
+
+        const a2_path = "/tmp/sapphire_m9_two_args";
+        const a2_sz = try elf.writeExecutableModuleElf64(gpa, io, &tp, rgs, rmod.getFnIndex("two_args").?, a2_path);
+        defer std.Io.Dir.cwd().deleteFile(io, a2_path) catch {};
+        const a2_run = try std.process.run(gpa, io, .{ .argv = &.{ a2_path, "hello", "sapphire" } });
+        defer gpa.free(a2_run.stdout);
+        defer gpa.free(a2_run.stderr);
+        if (!std.mem.eql(u8, a2_run.stdout, "508\n")) return error.M9TwoArgvFailed;
+
+        if (verbose) std.debug.print("  [PASS] M9.1 Native CALL rel32 Recursion & 2-Arg argv ELF64 ({d}B): fib(15)=610, fib(20)=6765, two_args(\"hello\",\"sapphire\")=508\n", .{a2_sz});
+    }
+
+    // M9.2. Full 3-Stage Self-Hosting Fixed-Point Bootstrap (`stage1/sapphire_s1.sph`):
+    //       Stage 0 (Zig) -> S1; S1(s1.sph) -> S2; S2(s1.sph) -> S3; prove sha256(S2) == sha256(S3)
+    //       + S3 compiles standalone `sum_to` AND rejects Theorem 1 Buf leak/clone violations!
+    {
+        const s1_src_path = "stage1/sapphire_s1.sph";
+        const s1_src = try std.Io.Dir.cwd().readFileAlloc(io, s1_src_path, gpa, .limited(2 * 1024 * 1024));
+        defer gpa.free(s1_src);
+
+        var s1_mod = try parser.parseModule(gpa, &tp, s1_src);
+        defer s1_mod.deinit(gpa);
+        const s1_gs = try gpa.alloc(Graph, s1_mod.fns.items.len);
+        defer {
+            for (s1_gs) |*g| g.deinit(gpa);
+            gpa.free(s1_gs);
+        }
+        for (s1_mod.fns.items, 0..) |*fe, i| s1_gs[i] = try rewrite.optimizeGraph(gpa, &tp, &fe.graph);
+
+        const s1_bin = "/tmp/sapphire_m9_s1";
+        const s2_bin = "/tmp/sapphire_m9_s2";
+        const s3_bin = "/tmp/sapphire_m9_s3";
+        const sum_sph = "/tmp/sapphire_m9_sum.sph";
+        const sum_b1 = "/tmp/sapphire_m9_sum1";
+        const sum_b3 = "/tmp/sapphire_m9_sum3";
+        const leak_sph = "/tmp/sapphire_m9_leak.sph";
+        const leak_bin = "/tmp/sapphire_m9_leak_out";
+        const clone_sph = "/tmp/sapphire_m9_clone.sph";
+        const clone_bin = "/tmp/sapphire_m9_clone_out";
+        defer {
+            std.Io.Dir.cwd().deleteFile(io, s1_bin) catch {};
+            std.Io.Dir.cwd().deleteFile(io, s2_bin) catch {};
+            std.Io.Dir.cwd().deleteFile(io, s3_bin) catch {};
+            std.Io.Dir.cwd().deleteFile(io, sum_sph) catch {};
+            std.Io.Dir.cwd().deleteFile(io, sum_b1) catch {};
+            std.Io.Dir.cwd().deleteFile(io, sum_b3) catch {};
+            std.Io.Dir.cwd().deleteFile(io, leak_sph) catch {};
+            std.Io.Dir.cwd().deleteFile(io, leak_bin) catch {};
+            std.Io.Dir.cwd().deleteFile(io, clone_sph) catch {};
+            std.Io.Dir.cwd().deleteFile(io, clone_bin) catch {};
+        }
+
+        // Stage 0 -> S1
+        const s1_sz = try elf.writeExecutableModuleElf64(gpa, io, &tp, s1_gs, s1_mod.getFnIndex("main").?, s1_bin);
+
+        // Write small test `.sph` files for S1/S3 execution & Theorem 1 enforcement
+        {
+            const f = try std.Io.Dir.cwd().createFile(io, sum_sph, .{});
+            defer f.close(io);
+            try f.writeStreamingAll(io,
+                \\fn sum_step(s: (Bits, Bits)) -> Bits | (Bits, Bits) {
+                \\    (acc, n) = s
+                \\    match n == 0 {
+                \\        left(_) => inl(acc),
+                \\        right(_) => inr((acc + n, n - 1))
+                \\    }
+                \\}
+                \\fn sum_to(n: Bits) -> Bits { loop(sum_step, (0, n)) }
+            );
+            const fl = try std.Io.Dir.cwd().createFile(io, leak_sph, .{});
+            defer fl.close(io);
+            try fl.writeStreamingAll(io, "fn bad_leak(n: Bits) -> Bits { b = alloc_buf(4)\n n + 1 }");
+            const fc = try std.Io.Dir.cwd().createFile(io, clone_sph, .{});
+            defer fc.close(io);
+            try fc.writeStreamingAll(io, "fn bad_clone(n: Bits) -> Bits { b = alloc_buf(4)\n _ = free_buf(b)\n _ = free_buf(b)\n n }");
+        }
+
+        // S1 compiles `sum_to` and runs it!
+        const r_c1 = try std.process.run(gpa, io, .{ .argv = &.{ s1_bin, sum_sph, sum_b1 } });
+        defer gpa.free(r_c1.stdout);
+        defer gpa.free(r_c1.stderr);
+        const r_s1 = try std.process.run(gpa, io, .{ .argv = &.{ sum_b1, "1000000" } });
+        defer gpa.free(r_s1.stdout);
+        defer gpa.free(r_s1.stderr);
+        if (!std.mem.eql(u8, r_s1.stdout, "500000500000\n")) return error.M9S1SumFailed;
+
+        // Stage 1 -> S2 (self-compilation!)
+        const r_s2 = try std.process.run(gpa, io, .{ .argv = &.{ s1_bin, s1_src_path, s2_bin } });
+        defer gpa.free(r_s2.stdout);
+        defer gpa.free(r_s2.stderr);
+
+        // Stage 2 -> S3 (fixed-point self-compilation!)
+        const r_s3 = try std.process.run(gpa, io, .{ .argv = &.{ s2_bin, s1_src_path, s3_bin } });
+        defer gpa.free(r_s3.stdout);
+        defer gpa.free(r_s3.stderr);
+
+        const s2_bytes = try std.Io.Dir.cwd().readFileAlloc(io, s2_bin, gpa, .limited(2 * 1024 * 1024));
+        defer gpa.free(s2_bytes);
+        const s3_bytes = try std.Io.Dir.cwd().readFileAlloc(io, s3_bin, gpa, .limited(2 * 1024 * 1024));
+        defer gpa.free(s3_bytes);
+        if (s2_bytes.len < 50000 or !std.mem.eql(u8, s2_bytes, s3_bytes)) return error.M9FixedPointMismatch;
+
+        var h2: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(s2_bytes, &h2, .{});
+        const hex_lut = "0123456789abcdef";
+        var h2_hex: [64]u8 = undefined;
+        for (h2, 0..) |b, k| {
+            h2_hex[k * 2] = hex_lut[b >> 4];
+            h2_hex[k * 2 + 1] = hex_lut[b & 15];
+        }
+
+        // Verify S3 compiles & runs `sum_to` AND rejects Theorem 1 Buf leak (990014) & clone (990013)!
+        const r_c3 = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, sum_sph, sum_b3 } });
+        defer gpa.free(r_c3.stdout);
+        defer gpa.free(r_c3.stderr);
+        const r_sum3 = try std.process.run(gpa, io, .{ .argv = &.{ sum_b3, "1000000" } });
+        defer gpa.free(r_sum3.stdout);
+        defer gpa.free(r_sum3.stderr);
+        if (!std.mem.eql(u8, r_sum3.stdout, "500000500000\n")) return error.M9S3SumFailed;
+
+        const r_lk = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, leak_sph, leak_bin } });
+        defer gpa.free(r_lk.stdout);
+        defer gpa.free(r_lk.stderr);
+        if (!std.mem.eql(u8, r_lk.stdout, "990014\n")) return error.M9S3LeakCheckFailed;
+
+        const r_cl = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, clone_sph, clone_bin } });
+        defer gpa.free(r_cl.stdout);
+        defer gpa.free(r_cl.stderr);
+        if (!std.mem.eql(u8, r_cl.stdout, "990013\n")) return error.M9S3CloneCheckFailed;
+
+        if (verbose) std.debug.print("  [PASS] M9.2 3-Stage Fixed Point (0 Zig/LLVM/ld/libc): S1={d}B -> S2==S3={d}B (sha256={s}...); S3 sum_to=500000500000; Thm1 leak/clone rejected\n", .{
+            s1_sz, s2_bytes.len, h2_hex[0..16],
+        });
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M9 COMPLETE] Tier-1 AI + Tier-2 Systems + 3-Stage Self-Hosting PASS!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-8 complete categorical proofs, Tier-1 QHN GPU DAG & Tier-2 Systems/ELF64" {
+test "milestone 0-9 complete categorical proofs, Tier-1 QHN GPU DAG, Tier-2 ELF64 & 3-stage self-hosting" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

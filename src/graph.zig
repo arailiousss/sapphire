@@ -96,6 +96,9 @@ pub const Op = union(enum) {
     write_file, // (f: File, b: Buf, nbytes: Bits) -> (File, Buf, Bits)
     write_stdout, // (b: Buf, nbytes: Bits) -> (Buf, Bits)
     close_file, // (f: File) -> 1
+
+    // Module-level native function call (non-D C/L subroutines compiled once via CALL rel32)
+    call: u32,
 };
 
 pub const Node = struct {
@@ -646,6 +649,10 @@ pub const Graph = struct {
                 if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
                 const f0 = tp.get(wt[ins[0]]);
                 if (f0 != .cap or f0.cap != .file or wt[outs[0]] != TypePool.UNIT) return error.TypeMismatch;
+            },
+            .call => {
+                is_diff.* = false;
+                is_pure.* = false;
             },
         }
     }

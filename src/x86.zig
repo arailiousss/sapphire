@@ -60,12 +60,19 @@ pub fn slotSize(tp: *const TypePool, ty: TypeId) usize {
     };
 }
 
+const CallPatch = struct {
+    patch_pos: usize,
+    callee_idx: u32,
+};
+
 const Asm = struct {
     gpa: std.mem.Allocator,
     code: std.ArrayList(u8) = .empty,
+    call_patches: std.ArrayList(CallPatch) = .empty,
     next_slot: usize = 0,
 
     fn deinit(self: *Asm) void {
+        self.call_patches.deinit(self.gpa);
         self.code.deinit(self.gpa);
     }
 
@@ -191,6 +198,7 @@ const Asm = struct {
 fn emitGraphBody(
     gpa: std.mem.Allocator,
     tp: *const TypePool,
+    fns: []const Graph,
     g: *const Graph,
     a: *Asm,
     in_slot_bases: []const usize,
@@ -509,10 +517,10 @@ fn emitGraphBody(
                 try a.ldRaxSlot(wslot[ins[0]]);
                 try a.emit(&.{ 0x48, 0x85, 0xC0 }); // test rax, rax
                 const j_right = try a.emitJumpPlaceholder(&.{ 0x0F, 0x85 }); // jne right
-                try emitGraphBody(gpa, tp, &g.sub_graphs.items[br.left], a, arm_ins, b_outs);
+                try emitGraphBody(gpa, tp, fns, &g.sub_graphs.items[br.left], a, arm_ins, b_outs);
                 const j_done = try a.emitJumpPlaceholder(&.{0xE9}); // jmp done
                 a.patchJump(j_right, a.code.items.len);
-                try emitGraphBody(gpa, tp, &g.sub_graphs.items[br.right], a, arm_ins, b_outs);
+                try emitGraphBody(gpa, tp, fns, &g.sub_graphs.items[br.right], a, arm_ins, b_outs);
                 a.patchJump(j_done, a.code.items.len);
             },
             .loop_sum => |lp| {
@@ -529,7 +537,7 @@ fn emitGraphBody(
 
                 try a.copySlots(st_base, wslot[ins[0]], s_sz);
                 const loop_top = a.code.items.len;
-                try emitGraphBody(gpa, tp, sg, a, &.{st_base}, &.{res_base});
+                try emitGraphBody(gpa, tp, fns, sg, a, &.{st_base}, &.{res_base});
                 try a.ldRaxSlot(res_base); // tag: 0 = done (inl), 1 = continue (inr)
                 try a.emit(&.{ 0x48, 0x85, 0xC0 }); // test rax, rax
                 const j_done = try a.emitJumpPlaceholder(&.{ 0x0F, 0x84 }); // je done
@@ -594,7 +602,7 @@ fn emitGraphBody(
                     }
                 }
 
-                try emitGraphBody(gpa, tp, sg, a, step_ins, step_outs);
+                try emitGraphBody(gpa, tp, fns, sg, a, step_ins, step_outs);
                 try a.copySlots(st_base, st_nxt, s_sz);
 
                 for (0..n_y) |j| {
@@ -753,7 +761,7 @@ fn emitGraphBody(
                         try a.stRaxSlot(in_cur[i] + k);
                     }
                 }
-                try emitGraphBody(gpa, tp, bg, a, in_cur, out_cur);
+                try emitGraphBody(gpa, tp, fns, bg, a, in_cur, out_cur);
                 for (outs, 0..) |ow, j| {
                     try a.movRaxImm64(out_sz[j]);
                     try a.ldRcxSlot(idx_slot);
@@ -821,7 +829,7 @@ fn emitGraphBody(
                 try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x0B, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,11; syscall
             },
             .open_file => {
-                // Linux SYS_openat(AT_FDCWD=-100, path_buf, flags, 0o644) -> fd
+                // Linux SYS_openat(AT_FDCWD=-100, path_buf, flags, 0o755) -> fd
                 const fd_slot = a.allocSlots(1);
                 wslot[outs[0]] = wslot[ins[0]];
                 wslot[outs[1]] = fd_slot;
@@ -830,7 +838,7 @@ fn emitGraphBody(
                 try a.ldRaxSlot(wslot[ins[1]]);
                 try a.emit(&.{ 0x48, 0x89, 0xC2 }); // mov rdx, rax (flags)
                 try a.emit(&.{ 0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF }); // mov rdi, -100 (AT_FDCWD)
-                try a.emit(&.{ 0x49, 0xC7, 0xC2, 0xA4, 0x01, 0x00, 0x00 }); // mov r10, 0o644
+                try a.emit(&.{ 0x49, 0xC7, 0xC2, 0xED, 0x01, 0x00, 0x00 }); // mov r10, 0o755
                 try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x01, 0x01, 0x00, 0x00, 0x0F, 0x05 }); // mov rax, 257; syscall
                 try a.stRaxSlot(fd_slot);
             },
@@ -869,6 +877,37 @@ fn emitGraphBody(
                 try a.emit(&.{ 0x48, 0x89, 0xC7 }); // mov rdi, fd
                 try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax, 3 (SYS_close); syscall
             },
+            .call => |fn_idx| {
+                const callee = &fns[fn_idx];
+                var in_total: usize = 0;
+                for (callee.inputs.items) |iw| in_total += slotSize(tp, callee.wires.items[iw]);
+                var out_total: usize = 0;
+                for (callee.outputs.items) |ow| out_total += slotSize(tp, callee.wires.items[ow]);
+
+                const arg_base = a.allocSlots(in_total);
+                const ret_base = a.allocSlots(out_total);
+                var in_off: usize = 0;
+                for (ins) |iw| {
+                    const sz = slotSize(tp, g.wires.items[iw]);
+                    try a.copySlots(arg_base + in_off, wslot[iw], sz);
+                    in_off += sz;
+                }
+                try a.emit(&.{ 0x48, 0x8D, 0xBC, 0x24 }); // lea rdi, [rsp + disp32]
+                try a.emitU32(Asm.disp(arg_base));
+                try a.emit(&.{ 0x48, 0x8D, 0xB4, 0x24 }); // lea rsi, [rsp + disp32]
+                try a.emitU32(Asm.disp(ret_base));
+                try a.emit(&.{0xE8}); // call rel32
+                const patch_pos = a.code.items.len;
+                try a.emitI32(0);
+                try a.call_patches.append(a.gpa, .{ .patch_pos = patch_pos, .callee_idx = fn_idx });
+
+                var out_off: usize = 0;
+                for (outs) |ow| {
+                    const sz = slotSize(tp, g.wires.items[ow]);
+                    wslot[ow] = ret_base + out_off;
+                    out_off += sz;
+                }
+            },
             else => return error.UnsupportedOpInX86,
         }
     }
@@ -879,12 +918,22 @@ fn emitGraphBody(
     }
 }
 
-/// Emits raw executable SysV x86_64 machine-code bytes for `g` (reusable by both JIT `mmap` and ELF64 emitter!).
-pub fn emitMachineCode(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!struct { code: []u8, in_slots: usize, out_slots: usize } {
-    _ = try g.validate(gpa, tp);
+fn collectCalls(g: *const Graph, reachable: []bool, queue: *std.ArrayList(usize), gpa: std.mem.Allocator) !void {
+    for (g.nodes.items) |n| {
+        if (n.op == .call) {
+            const idx: usize = n.op.call;
+            if (idx < reachable.len and !reachable[idx]) {
+                reachable[idx] = true;
+                try queue.append(gpa, idx);
+            }
+        }
+    }
+    for (g.sub_graphs.items) |*sg| try collectCalls(sg, reachable, queue, gpa);
+}
 
-    var a = Asm{ .gpa = gpa };
-    errdefer a.deinit();
+fn emitOneFn(gpa: std.mem.Allocator, tp: *const TypePool, fns: []const Graph, g: *const Graph, a: *Asm) X86Error!struct { in_slots: usize, out_slots: usize } {
+    _ = try g.validate(gpa, tp);
+    a.next_slot = 0;
 
     // SysV x86_64 prologue: push r12, r13; mov r12, rdi; mov r13, rsi; sub rsp, <frame>
     try a.emit(&.{ 0x41, 0x54, 0x41, 0x55 }); // push r12; push r13
@@ -930,7 +979,7 @@ pub fn emitMachineCode(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Gr
         out_off += sz;
     }
 
-    try emitGraphBody(gpa, tp, g, &a, in_bases, out_bases);
+    try emitGraphBody(gpa, tp, fns, g, a, in_bases, out_bases);
 
     // Store flat output slots to `[r13 + ...]`.
     var w_off: usize = 0;
@@ -964,13 +1013,58 @@ pub fn emitMachineCode(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Gr
     try a.emitU32(frame_bytes);
     try a.emit(&.{ 0x41, 0x5D, 0x41, 0x5C, 0xC3 }); // pop r13; pop r12; ret
 
-    return .{ .code = try a.code.toOwnedSlice(gpa), .in_slots = in_off, .out_slots = out_off };
+    return .{ .in_slots = in_off, .out_slots = out_off };
 }
 
-/// Compiles any validated Sapphire graph into executable native Linux x86_64 machine code!
-pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!CompiledFn {
+/// Emits raw executable SysV x86_64 machine-code bytes for a full module (`entry_idx` placed at offset 0,
+/// reachable `Op.call` targets emitted once and linked via `CALL rel32`).
+pub fn emitModuleMachineCode(
+    gpa: std.mem.Allocator,
+    tp: *const TypePool,
+    fns: []const Graph,
+    entry_idx: usize,
+) X86Error!struct { code: []u8, in_slots: usize, out_slots: usize } {
+    const reachable = try gpa.alloc(bool, fns.len);
+    defer gpa.free(reachable);
+    @memset(reachable, false);
+    var queue: std.ArrayList(usize) = .empty;
+    defer queue.deinit(gpa);
+    reachable[entry_idx] = true;
+    try queue.append(gpa, entry_idx);
+    var head: usize = 0;
+    while (head < queue.items.len) : (head += 1) {
+        try collectCalls(&fns[queue.items[head]], reachable, &queue, gpa);
+    }
+
+    var a = Asm{ .gpa = gpa };
+    errdefer a.code.deinit(gpa);
+    defer a.call_patches.deinit(gpa);
+
+    const fn_offsets = try gpa.alloc(usize, fns.len);
+    defer gpa.free(fn_offsets);
+    @memset(fn_offsets, 0);
+
+    fn_offsets[entry_idx] = 0;
+    const entry_io = try emitOneFn(gpa, tp, fns, &fns[entry_idx], &a);
+    for (0..fns.len) |idx| {
+        if (!reachable[idx] or idx == entry_idx) continue;
+        fn_offsets[idx] = a.code.items.len;
+        _ = try emitOneFn(gpa, tp, fns, &fns[idx], &a);
+    }
+    for (a.call_patches.items) |cp| a.patchJump(cp.patch_pos, fn_offsets[cp.callee_idx]);
+
+    return .{ .code = try a.code.toOwnedSlice(gpa), .in_slots = entry_io.in_slots, .out_slots = entry_io.out_slots };
+}
+
+/// Emits raw executable SysV x86_64 machine-code bytes for a single graph `g`.
+pub fn emitMachineCode(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!struct { code: []u8, in_slots: usize, out_slots: usize } {
+    return emitModuleMachineCode(gpa, tp, &.{g.*}, 0);
+}
+
+/// Compiles a module entry function (and all reachable `Op.call` callees) into executable native Linux x86_64 machine code!
+pub fn compileModuleX86(gpa: std.mem.Allocator, tp: *const TypePool, fns: []const Graph, entry_idx: usize) X86Error!CompiledFn {
     if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedTarget;
-    const mc = try emitMachineCode(gpa, tp, g);
+    const mc = try emitModuleMachineCode(gpa, tp, fns, entry_idx);
     defer gpa.free(mc.code);
 
     const page_sz = std.heap.page_size_min;
@@ -992,4 +1086,9 @@ pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) 
         .in_slots = mc.in_slots,
         .out_slots = mc.out_slots,
     };
+}
+
+/// Compiles any validated single Sapphire graph into executable native Linux x86_64 machine code!
+pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!CompiledFn {
+    return compileModuleX86(gpa, tp, &.{g.*}, 0);
 }

@@ -10,6 +10,7 @@ const builtin = @import("builtin");
 const types = @import("types.zig");
 const graph_mod = @import("graph.zig");
 const x86 = @import("x86.zig");
+const TypeId = types.TypeId;
 const TypePool = types.TypePool;
 const Graph = graph_mod.Graph;
 
@@ -30,84 +31,104 @@ fn patchRel32(buf: []u8, patch_pos: usize, target_pos: usize) void {
     @memcpy(buf[patch_pos .. patch_pos + 4], std.mem.asBytes(&rel));
 }
 
-/// Emits a complete standalone static Linux x86_64 ELF64 executable image for:
-///   - `(Bits?) -> Bits` (parses optional decimal `argv[1]`), OR
-///   - `(Buf, Bits) -> Bits` (copies raw NUL-terminated `argv[1]` bytes into a linear `Buf` + `len`!).
-pub fn emitStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) ![]u8 {
+fn isBufTy(tp: *const TypePool, ty: TypeId) bool {
+    const t = tp.get(ty);
+    return t == .cap and t.cap == .buf;
+}
+
+fn emitCopyArgvToBuf(code: *std.ArrayList(u8), gpa: std.mem.Allocator, arg_idx: u8, dst_off: u8) !void {
+    // Compute `r14 = strlen(argv[arg_idx])` (or 0 if argc <= arg_idx), `r15 = argv[arg_idx]`.
+    try code.appendSlice(gpa, &.{ 0x4D, 0x31, 0xF6, 0x4D, 0x31, 0xFF }); // xor r14,r14; xor r15,r15
+    try code.appendSlice(gpa, &.{ 0x48, 0x83, 0x7D, 0x00, arg_idx + 1, 0x0F, 0x82 }); // cmp qword [rbp], arg_idx+1; jb
+    const j_no_s = code.items.len;
+    try putU32(code, gpa, 0);
+    try code.appendSlice(gpa, &.{ 0x4C, 0x8B, 0x7D, (arg_idx + 1) * 8 }); // mov r15, [rbp + (arg_idx+1)*8]
+    const len_lp = code.items.len;
+    try code.appendSlice(gpa, &.{ 0x43, 0x80, 0x3C, 0x37, 0x00, 0x0F, 0x84 }); // cmp byte [r15+r14], 0; je
+    const j_len_dn = code.items.len;
+    try putU32(code, gpa, 0);
+    try code.appendSlice(gpa, &.{ 0x49, 0xFF, 0xC6, 0xE9 }); // inc r14; jmp len_lp
+    const j_len_bk = code.items.len;
+    try putU32(code, gpa, 0);
+    patchRel32(code.items, j_len_bk, len_lp);
+    const len_dn = code.items.len;
+    patchRel32(code.items, j_no_s, len_dn);
+    patchRel32(code.items, j_len_dn, len_dn);
+
+    // Allocate linear `Buf` via SYS_mmap(0, r14 + 16, PROT_RW, MAP_PRIVATE|ANON, -1, 0) with [ptr-8]=size!
+    try code.appendSlice(gpa, &.{ 0x49, 0x8D, 0x76, 0x10 }); // lea rsi, [r14 + 16]
+    try code.appendSlice(gpa, &.{ 0x49, 0x89, 0xF5 }); // mov r13, rsi
+    try code.appendSlice(gpa, &.{ 0x48, 0x31, 0xFF }); // xor rdi, rdi
+    try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC2, 0x03, 0x00, 0x00, 0x00 }); // mov rdx, 3
+    try code.appendSlice(gpa, &.{ 0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00 }); // mov r10, 0x22
+    try code.appendSlice(gpa, &.{ 0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF }); // mov r8, -1
+    try code.appendSlice(gpa, &.{ 0x4D, 0x31, 0xC9 }); // xor r9, r9
+    try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC0, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // SYS_mmap
+    try code.appendSlice(gpa, &.{ 0x4C, 0x89, 0x28, 0x48, 0x83, 0xC0, 0x08 }); // mov [rax], r13; add rax, 8
+
+    // Copy `r14` bytes from `r15` into `[rax .. rax + r14]` (zero-terminated by mmap!).
+    try code.appendSlice(gpa, &.{ 0x48, 0x31, 0xC9 }); // xor rcx, rcx
+    const cp_lp = code.items.len;
+    try code.appendSlice(gpa, &.{ 0x4C, 0x39, 0xF1, 0x0F, 0x83 }); // cmp rcx, r14; jae cp_dn
+    const j_cp_dn = code.items.len;
+    try putU32(code, gpa, 0);
+    try code.appendSlice(gpa, &.{ 0x41, 0x8A, 0x14, 0x0F }); // mov dl, [r15 + rcx]
+    try code.appendSlice(gpa, &.{ 0x88, 0x14, 0x08 }); // mov [rax + rcx], dl
+    try code.appendSlice(gpa, &.{ 0x48, 0xFF, 0xC1, 0xE9 }); // inc rcx; jmp cp_lp
+    const j_cp_bk = code.items.len;
+    try putU32(code, gpa, 0);
+    patchRel32(code.items, j_cp_bk, cp_lp);
+    patchRel32(code.items, j_cp_dn, code.items.len);
+
+    // Store `(Buf, len)` into `[rsp + dst_off]` and `[rsp + dst_off + 8]`.
+    try code.appendSlice(gpa, &.{ 0x48, 0x89, 0x44, 0x24, dst_off }); // mov [rsp + dst_off], rax
+    try code.appendSlice(gpa, &.{ 0x4C, 0x89, 0x74, 0x24, dst_off + 8 }); // mov [rsp + dst_off + 8], r14
+}
+
+/// Emits a complete standalone static Linux x86_64 ELF64 executable image for a multi-function module:
+///   - `(Bits?) -> Bits` (parses optional decimal `argv[1]`),
+///   - `(Buf, Bits) -> Bits` (copies NUL-terminated `argv[1]` into linear `Buf` + `len`), OR
+///   - `(Buf, Bits, Buf, Bits) -> Bits` (copies `argv[1]` and `argv[2]` into two linear `Buf`s + lengths!).
+pub fn emitModuleStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, fns: []const Graph, entry_idx: usize) ![]u8 {
+    const g = &fns[entry_idx];
     if (g.outputs.items.len != 1 or g.wires.items[g.outputs.items[0]] != TypePool.BITS) return error.TypeMismatch;
-    const is_argv_buf = (g.inputs.items.len == 2 and
-        tp.get(g.wires.items[g.inputs.items[0]]) == .cap and
-        tp.get(g.wires.items[g.inputs.items[0]]).cap == .buf and
+    const is_argv1_buf = (g.inputs.items.len == 2 and
+        isBufTy(tp, g.wires.items[g.inputs.items[0]]) and
         g.wires.items[g.inputs.items[1]] == TypePool.BITS);
-    if (!is_argv_buf) {
+    const is_argv2_buf = (g.inputs.items.len == 4 and
+        isBufTy(tp, g.wires.items[g.inputs.items[0]]) and
+        g.wires.items[g.inputs.items[1]] == TypePool.BITS and
+        isBufTy(tp, g.wires.items[g.inputs.items[2]]) and
+        g.wires.items[g.inputs.items[3]] == TypePool.BITS);
+    if (!is_argv1_buf and !is_argv2_buf) {
         if (g.inputs.items.len > 1) return error.ArityMismatch;
         if (g.inputs.items.len == 1 and g.wires.items[g.inputs.items[0]] != TypePool.BITS) return error.TypeMismatch;
     }
 
-    const mc = try x86.emitMachineCode(gpa, tp, g);
+    const mc = try x86.emitModuleMachineCode(gpa, tp, fns, entry_idx);
     defer gpa.free(mc.code);
 
-    // Build `_start` entry stub + appended function machine code.
+    // Build `_start` entry stub + appended module machine code.
     var code: std.ArrayList(u8) = .empty;
     defer code.deinit(gpa);
 
-    if (is_argv_buf) {
-        // Compute `r14 = strlen(argv[1])` (or 0 if argc < 2), `r15 = argv[1]`.
-        try code.appendSlice(gpa, &.{ 0x4D, 0x31, 0xF6, 0x4D, 0x31, 0xFF }); // xor r14,r14; xor r15,r15
-        try code.appendSlice(gpa, &.{ 0x48, 0x83, 0x3C, 0x24, 0x02, 0x0F, 0x82 }); // cmp qword [rsp], 2; jb
-        const j_no_s = code.items.len;
-        try putU32(&code, gpa, 0);
-        try code.appendSlice(gpa, &.{ 0x4C, 0x8B, 0x7C, 0x24, 0x10 }); // mov r15, [rsp + 16]
-        const len_lp = code.items.len;
-        try code.appendSlice(gpa, &.{ 0x43, 0x80, 0x3C, 0x37, 0x00, 0x0F, 0x84 }); // cmp byte [r15+r14], 0; je
-        const j_len_dn = code.items.len;
-        try putU32(&code, gpa, 0);
-        try code.appendSlice(gpa, &.{ 0x49, 0xFF, 0xC6, 0xE9 }); // inc r14; jmp len_lp
-        const j_len_bk = code.items.len;
-        try putU32(&code, gpa, 0);
-        patchRel32(code.items, j_len_bk, len_lp);
-        const len_dn = code.items.len;
-        patchRel32(code.items, j_no_s, len_dn);
-        patchRel32(code.items, j_len_dn, len_dn);
+    try code.appendSlice(gpa, &.{ 0x48, 0x89, 0xE5 }); // mov rbp, rsp (save argc/argv base)
+    try code.appendSlice(gpa, &.{ 0x48, 0x83, 0xEC, 0x50 }); // sub rsp, 80 (in[0..31], out[32], fmt[48..79])
 
-        // Allocate linear `Buf` via SYS_mmap(0, r14 + 16, PROT_RW, MAP_PRIVATE|ANON, -1, 0) with [ptr-8]=size!
-        try code.appendSlice(gpa, &.{ 0x49, 0x8D, 0x76, 0x10 }); // lea rsi, [r14 + 16]
-        try code.appendSlice(gpa, &.{ 0x49, 0x89, 0xF5 }); // mov r13, rsi (save alloc bytes)
-        try code.appendSlice(gpa, &.{ 0x48, 0x31, 0xFF }); // xor rdi, rdi
-        try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC2, 0x03, 0x00, 0x00, 0x00 }); // mov rdx, 3
-        try code.appendSlice(gpa, &.{ 0x49, 0xC7, 0xC2, 0x22, 0x00, 0x00, 0x00 }); // mov r10, 0x22
-        try code.appendSlice(gpa, &.{ 0x49, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF }); // mov r8, -1
-        try code.appendSlice(gpa, &.{ 0x4D, 0x31, 0xC9 }); // xor r9, r9
-        try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC0, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // SYS_mmap
-        try code.appendSlice(gpa, &.{ 0x4C, 0x89, 0x28, 0x48, 0x83, 0xC0, 0x08 }); // mov [rax], r13; add rax, 8
-
-        // Copy `r14` bytes from `r15` into `[rax .. rax + r14]` (zero-terminated by mmap!).
-        try code.appendSlice(gpa, &.{ 0x48, 0x31, 0xC9 }); // xor rcx, rcx
-        const cp_lp = code.items.len;
-        try code.appendSlice(gpa, &.{ 0x4C, 0x39, 0xF1, 0x0F, 0x83 }); // cmp rcx, r14; jae cp_dn
-        const j_cp_dn = code.items.len;
-        try putU32(&code, gpa, 0);
-        try code.appendSlice(gpa, &.{ 0x41, 0x8A, 0x14, 0x0F }); // mov dl, [r15 + rcx]
-        try code.appendSlice(gpa, &.{ 0x88, 0x14, 0x08 }); // mov [rax + rcx], dl
-        try code.appendSlice(gpa, &.{ 0x48, 0xFF, 0xC1, 0xE9 }); // inc rcx; jmp cp_lp
-        const j_cp_bk = code.items.len;
-        try putU32(&code, gpa, 0);
-        patchRel32(code.items, j_cp_bk, cp_lp);
-        patchRel32(code.items, j_cp_dn, code.items.len);
-
-        // Call compiled Sapphire function `(in_slots = [rax(Buf), r14(len)], out_slots = rsp + 16)`.
-        try code.appendSlice(gpa, &.{ 0x48, 0x83, 0xEC, 0x40 }); // sub rsp, 64
-        try code.appendSlice(gpa, &.{ 0x48, 0x89, 0x04, 0x24 }); // mov [rsp], rax
-        try code.appendSlice(gpa, &.{ 0x4C, 0x89, 0x74, 0x24, 0x08 }); // mov [rsp + 8], r14
+    if (is_argv2_buf) {
+        try emitCopyArgvToBuf(&code, gpa, 1, 0);
+        try emitCopyArgvToBuf(&code, gpa, 2, 16);
+    } else if (is_argv1_buf) {
+        try emitCopyArgvToBuf(&code, gpa, 1, 0);
     } else {
         // Parse optional decimal `argv[1]` into `rax` (defaults to 0 when `argc < 2`).
         try code.appendSlice(gpa, &.{ 0x48, 0x31, 0xC0 }); // xor rax, rax
-        try code.appendSlice(gpa, &.{ 0x48, 0x83, 0x3C, 0x24, 0x02 }); // cmp qword [rsp], 2
+        try code.appendSlice(gpa, &.{ 0x48, 0x83, 0x7D, 0x00, 0x02 }); // cmp qword [rbp], 2
         try code.appendSlice(gpa, &.{ 0x0F, 0x82 }); // jb .arg_done
         const j_no_arg = code.items.len;
         try putU32(&code, gpa, 0);
 
-        try code.appendSlice(gpa, &.{ 0x48, 0x8B, 0x4C, 0x24, 0x10 }); // mov rcx, [rsp + 16] (argv[1])
+        try code.appendSlice(gpa, &.{ 0x48, 0x8B, 0x4D, 0x10 }); // mov rcx, [rbp + 16] (argv[1])
         const parse_lp = code.items.len;
         try code.appendSlice(gpa, &.{ 0x48, 0x0F, 0xB6, 0x11 }); // movzx rdx, byte [rcx]
         try code.appendSlice(gpa, &.{ 0x48, 0x83, 0xEA, 0x30 }); // sub rdx, '0'
@@ -126,20 +147,17 @@ pub fn emitStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Gr
         const arg_done = code.items.len;
         patchRel32(code.items, j_no_arg, arg_done);
         patchRel32(code.items, j_done_digit, arg_done);
-
-        // Call compiled Sapphire function `(in_slots = rsp, out_slots = rsp + 16)`.
-        try code.appendSlice(gpa, &.{ 0x48, 0x83, 0xEC, 0x40 }); // sub rsp, 64
         try code.appendSlice(gpa, &.{ 0x48, 0x89, 0x04, 0x24 }); // mov [rsp], rax
     }
     try code.appendSlice(gpa, &.{ 0x48, 0x89, 0xE7 }); // mov rdi, rsp
-    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x74, 0x24, 0x10 }); // lea rsi, [rsp + 16]
+    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x74, 0x24, 0x20 }); // lea rsi, [rsp + 32]
     try code.appendSlice(gpa, &.{0xE8}); // call fn_body
     const call_patch = code.items.len;
     try putU32(&code, gpa, 0);
 
-    // Format u64 result `[rsp + 16]` as decimal + '\n' into `[rsp + 32 .. 63]`.
-    try code.appendSlice(gpa, &.{ 0x48, 0x8B, 0x44, 0x24, 0x10 }); // mov rax, [rsp + 16]
-    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x7C, 0x24, 0x3F }); // lea rdi, [rsp + 63]
+    // Format u64 result `[rsp + 32]` as decimal + '\n' into `[rsp + 48 .. 79]`.
+    try code.appendSlice(gpa, &.{ 0x48, 0x8B, 0x44, 0x24, 0x20 }); // mov rax, [rsp + 32]
+    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x7C, 0x24, 0x4F }); // lea rdi, [rsp + 79]
     try code.appendSlice(gpa, &.{ 0xC6, 0x07, 0x0A }); // mov byte [rdi], '\n'
     try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC1, 0x0A, 0x00, 0x00, 0x00 }); // mov rcx, 10
     const fmt_lp = code.items.len;
@@ -151,8 +169,8 @@ pub fn emitStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Gr
     try putU32(&code, gpa, 0);
     patchRel32(code.items, j_fmt, fmt_lp);
 
-    // SYS_write(1, rdi, (rsp + 64) - rdi) + SYS_exit(0)
-    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x54, 0x24, 0x40, 0x48, 0x29, 0xFA }); // lea rdx,[rsp+64]; sub rdx,rdi
+    // SYS_write(1, rdi, (rsp + 80) - rdi) + SYS_exit(0)
+    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x54, 0x24, 0x50, 0x48, 0x29, 0xFA }); // lea rdx,[rsp+80]; sub rdx,rdi
     try code.appendSlice(gpa, &.{ 0x48, 0x89, 0xFE }); // mov rsi, rdi
     try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00 }); // mov rdi, 1
     try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,1; syscall
@@ -201,15 +219,21 @@ pub fn emitStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Gr
     return elf.toOwnedSlice(gpa);
 }
 
-/// Emits and writes a standalone executable static Linux x86_64 ELF64 binary (`0o755`) to `path`.
-pub fn writeExecutableElf64(
+/// Emits a standalone static Linux x86_64 ELF64 executable for a single graph `g`.
+pub fn emitStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) ![]u8 {
+    return emitModuleStaticElf64(gpa, tp, &.{g.*}, 0);
+}
+
+/// Emits and writes a standalone executable static Linux x86_64 ELF64 binary (`0o755`) for a module.
+pub fn writeExecutableModuleElf64(
     gpa: std.mem.Allocator,
     io: std.Io,
     tp: *const TypePool,
-    g: *const Graph,
+    fns: []const Graph,
+    entry_idx: usize,
     path: []const u8,
 ) !usize {
-    const img = try emitStaticElf64(gpa, tp, g);
+    const img = try emitModuleStaticElf64(gpa, tp, fns, entry_idx);
     defer gpa.free(img);
     const f = try std.Io.Dir.cwd().createFile(io, path, .{});
     defer f.close(io);
@@ -218,4 +242,15 @@ pub fn writeExecutableElf64(
         _ = std.os.linux.fchmod(f.handle, 0o755);
     }
     return img.len;
+}
+
+/// Emits and writes a standalone executable static Linux x86_64 ELF64 binary (`0o755`) to `path`.
+pub fn writeExecutableElf64(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    tp: *const TypePool,
+    g: *const Graph,
+    path: []const u8,
+) !usize {
+    return writeExecutableModuleElf64(gpa, io, tp, &.{g.*}, 0, path);
 }

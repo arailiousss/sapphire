@@ -315,6 +315,10 @@ pub const EnumDef = struct {
 pub const FnEntry = struct {
     name: []const u8,
     line: u32 = 1,
+    in_tys: []TypeId = &.{},
+    out_tys: []TypeId = &.{},
+    body_parsed: bool = false,
+    is_diff: bool = false,
     graph: Graph,
 };
 
@@ -326,6 +330,8 @@ pub const Module = struct {
     pub fn deinit(self: *Module, gpa: std.mem.Allocator) void {
         for (self.fns.items) |*f| {
             gpa.free(f.name);
+            if (f.in_tys.len > 0) gpa.free(f.in_tys);
+            if (f.out_tys.len > 0) gpa.free(f.out_tys);
             f.graph.deinit(gpa);
         }
         self.fns.deinit(gpa);
@@ -354,6 +360,13 @@ pub const Module = struct {
     pub fn getFnEntry(self: *const Module, name: []const u8) ?*const FnEntry {
         for (self.fns.items) |*f| {
             if (std.mem.eql(u8, f.name, name)) return f;
+        }
+        return null;
+    }
+
+    pub fn getFnIndex(self: *const Module, name: []const u8) ?usize {
+        for (self.fns.items, 0..) |*f, idx| {
+            if (std.mem.eql(u8, f.name, name)) return idx;
         }
         return null;
     }
@@ -589,23 +602,29 @@ const Parser = struct {
         try self.mod.enums.append(self.gpa, .{ .name = nm_dup, .variants = v_sl, .ty = tails[0], .tail_tys = tails });
     }
 
-    fn parseFn(self: *Parser) ParseError!void {
+    const PendingFn = struct {
+        fn_idx: usize,
+        param_names: [][]const u8,
+        body_pos: usize,
+    };
+
+    fn parseFnHeader(self: *Parser) ParseError!PendingFn {
         _ = try self.expect(.kw_fn);
         const name_tok = try self.expect(.ident);
         _ = try self.expect(.lparen);
 
-        var g = Graph{};
-        errdefer g.deinit(self.gpa);
-        var env: std.ArrayList(Binding) = .empty;
-        defer env.deinit(self.gpa);
+        var param_names: std.ArrayList([]const u8) = .empty;
+        errdefer param_names.deinit(self.gpa);
+        var in_tys: std.ArrayList(TypeId) = .empty;
+        errdefer in_tys.deinit(self.gpa);
 
         if (self.peek().kind != .rparen) {
             while (true) {
                 const pn = try self.expect(.ident);
                 _ = try self.expect(.colon);
                 const pt = try self.parseType();
-                const pw = try g.addInput(self.gpa, pt);
-                try addBinding(&env, self.gpa, pn.text, pw);
+                try param_names.append(self.gpa, pn.text);
+                try in_tys.append(self.gpa, pt);
                 if (self.peek().kind != .comma) break;
                 _ = self.advance();
             }
@@ -614,27 +633,87 @@ const Parser = struct {
         _ = try self.expect(.arrow);
 
         var ret_tys: std.ArrayList(TypeId) = .empty;
-        defer ret_tys.deinit(self.gpa);
+        errdefer ret_tys.deinit(self.gpa);
         try ret_tys.append(self.gpa, try self.parseType());
         while (self.peek().kind == .comma) {
             _ = self.advance();
             try ret_tys.append(self.gpa, try self.parseType());
         }
 
+        const body_pos = self.pos;
         _ = try self.expect(.lbrace);
-        const out_ws = try self.parseBlock(&g, &env, ret_tys.items);
-        defer self.gpa.free(out_ws);
-        _ = try self.expect(.rbrace);
-
-        if (out_ws.len != ret_tys.items.len) return error.ArityMismatch;
-        for (out_ws, 0..) |ow, i| {
-            if (g.wires.items[ow] != ret_tys.items[i]) return error.TypeMismatch;
-            try g.addOutput(self.gpa, ow);
+        var depth: usize = 1;
+        while (depth > 0) {
+            const tk = self.peek();
+            if (tk.kind == .eof) return error.UnexpectedToken;
+            _ = self.advance();
+            if (tk.kind == .lbrace) depth += 1 else if (tk.kind == .rbrace) depth -= 1;
         }
 
         const name_copy = try self.gpa.dupe(u8, name_tok.text);
         errdefer self.gpa.free(name_copy);
-        try self.mod.fns.append(self.gpa, .{ .name = name_copy, .line = name_tok.line, .graph = g });
+        const in_sl = try in_tys.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(in_sl);
+        const out_sl = try ret_tys.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(out_sl);
+        const pnames_sl = try param_names.toOwnedSlice(self.gpa);
+        errdefer self.gpa.free(pnames_sl);
+
+        const fn_idx = self.mod.fns.items.len;
+        try self.mod.fns.append(self.gpa, .{
+            .name = name_copy,
+            .line = name_tok.line,
+            .in_tys = in_sl,
+            .out_tys = out_sl,
+            .body_parsed = false,
+            .is_diff = false,
+            .graph = .{},
+        });
+        return .{ .fn_idx = fn_idx, .param_names = pnames_sl, .body_pos = body_pos };
+    }
+
+    fn parseFnBody(self: *Parser, pf: PendingFn) ParseError!void {
+        self.pos = pf.body_pos;
+        const ce = &self.mod.fns.items[pf.fn_idx];
+        var g = Graph{};
+        errdefer g.deinit(self.gpa);
+        var env: std.ArrayList(Binding) = .empty;
+        defer env.deinit(self.gpa);
+
+        for (pf.param_names, 0..) |pn, i| {
+            const pw = try g.addInput(self.gpa, ce.in_tys[i]);
+            if (!std.mem.eql(u8, pn, "_")) try addBinding(&env, self.gpa, pn, pw);
+        }
+
+        _ = try self.expect(.lbrace);
+        const out_ws = try self.parseBlock(&g, &env, ce.out_tys);
+        defer self.gpa.free(out_ws);
+        _ = try self.expect(.rbrace);
+
+        if (out_ws.len != ce.out_tys.len) return error.ArityMismatch;
+        for (out_ws, 0..) |ow, i| {
+            if (g.wires.items[ow] != ce.out_tys[i]) return error.TypeMismatch;
+            try g.addOutput(self.gpa, ow);
+        }
+
+        ce.graph = g;
+        ce.body_parsed = true;
+        ce.is_diff = isGraphSmooth(self.tp, &ce.graph);
+    }
+
+    fn emitUserCall(self: *Parser, g: *Graph, callee_idx: usize, args: []const Wire) ParseError![]Wire {
+        const ce = &self.mod.fns.items[callee_idx];
+        if (args.len != ce.in_tys.len) return error.ArityMismatch;
+        for (args, 0..) |aw, i| {
+            if (g.wires.items[aw] != ce.in_tys[i]) return error.TypeMismatch;
+        }
+        const should_inline = ce.body_parsed and (ce.is_diff or
+            (ce.graph.nodes.items.len <= 8 and ce.graph.sub_graphs.items.len == 0 and !graphHasCall(&ce.graph)));
+        if (should_inline) {
+            return g.inlineGraph(self.gpa, &ce.graph, args);
+        }
+        const outs = try g.emitMulti(self.gpa, .{ .call = @intCast(callee_idx) }, args, ce.out_tys);
+        return self.gpa.dupe(Wire, outs);
     }
 
     fn isBindingStmt(self: *const Parser) bool {
@@ -809,8 +888,8 @@ const Parser = struct {
                 const outs = try g.emitMulti(self.gpa, .write_stdout, &.{ bw, nw }, &.{ bty, TypePool.BITS });
                 return self.gpa.dupe(Wire, outs);
             }
-            if (self.mod.getFn(self.peek().text)) |callee| {
-                if (callee.outputs.items.len > 1) {
+            if (self.mod.getFnIndex(self.peek().text)) |callee_idx| {
+                if (self.mod.fns.items[callee_idx].out_tys.len > 1) {
                     _ = self.advance();
                     _ = try self.expect(.lparen);
                     var args: std.ArrayList(Wire) = .empty;
@@ -823,8 +902,7 @@ const Parser = struct {
                         }
                     }
                     _ = try self.expect(.rparen);
-                    if (args.items.len != callee.inputs.items.len) return error.ArityMismatch;
-                    return g.inlineGraph(self.gpa, callee, args.items);
+                    return self.emitUserCall(g, callee_idx, args.items);
                 }
             }
         }
@@ -1349,7 +1427,10 @@ const Parser = struct {
                         const is_arm_pat = (k >= 2 and self.toks[k - 1].kind == .lparen and
                             (self.toks[k - 2].kind == .kw_left or self.toks[k - 2].kind == .kw_right or
                                 (k >= 3 and self.toks[k - 2].kind == .ident and (self.toks[k - 3].kind == .lbrace or self.toks[k - 3].kind == .comma))));
-                        const is_call = k + 1 < self.toks.len and (self.toks[k + 1].kind == .lparen or self.toks[k + 1].kind == .colon_colon or self.toks[k + 1].kind == .lbrace);
+                        const is_call = k + 1 < self.toks.len and
+                            ((self.toks[k + 1].kind == .lparen and self.toks[k + 1].line == self.toks[k].line) or
+                                self.toks[k + 1].kind == .colon_colon or
+                                (self.toks[k + 1].kind == .lbrace and self.mod.getStruct(self.toks[k].text) != null));
                         const is_field = k >= 1 and self.toks[k - 1].kind == .dot;
                         if (!is_arm_pat and !is_call and !is_field) {
                             if (lookupBinding(env, self.toks[k].text)) |ow| {
@@ -1617,9 +1698,9 @@ const Parser = struct {
             const out_row = try self.tp.array(self.gpa, TypePool.REAL, n);
             const out_ty = try self.tp.array(self.gpa, out_row, m);
             return g.emit(self.gpa, .{ .matmul = .{ .m = m, .n = n, .k = k, .trans_a = false, .trans_b = false } }, a, out_ty);
-        } else if (self.mod.getFn(name)) |callee| {
-            if (a.len != callee.inputs.items.len or callee.outputs.items.len != 1) return error.ArityMismatch;
-            const outs = try g.inlineGraph(self.gpa, callee, a);
+        } else if (self.mod.getFnIndex(name)) |callee_idx| {
+            if (self.mod.fns.items[callee_idx].out_tys.len != 1) return error.ArityMismatch;
+            const outs = try self.emitUserCall(g, callee_idx, a);
             defer self.gpa.free(outs);
             return outs[0];
         }
@@ -1661,7 +1742,57 @@ pub fn parseModule(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8) Parse
     return parseModuleDiag(gpa, tp, src, null);
 }
 
-/// Parses `.sph` source into `mod`, supporting top-level `struct`, `enum`, `fn` (and `import` when `io`/`base_dir` provided).
+fn isGraphSmooth(tp: *const TypePool, g: *const Graph) bool {
+    for (g.wires.items) |ty| {
+        if (!tp.isAdditive(ty) and ty != TypePool.BITS) return false;
+    }
+    for (g.outputs.items) |ow| {
+        if (!tp.isAdditive(g.wires.items[ow])) return false;
+    }
+    for (g.nodes.items) |n| {
+        switch (n.op) {
+            .const_unit, .const_real, .add, .mul, .rcp, .rsqrt, .exp2, .log2, .pair, .unpack, .fst, .snd, .pack_array, .unpack_array, .reshape, .index, .scatter_add, .reduce, .max_grad, .broadcast, .transpose, .matmul, .tril, .tri_solve => {},
+            .scan => |sc| if (!isGraphSmooth(tp, &g.sub_graphs.items[sc.step])) return false,
+            .map => |m| if (!isGraphSmooth(tp, &g.sub_graphs.items[m.body])) return false,
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn graphHasCall(g: *const Graph) bool {
+    for (g.nodes.items) |n| if (n.op == .call) return true;
+    for (g.sub_graphs.items) |*sg| if (graphHasCall(sg)) return true;
+    return false;
+}
+
+fn fillParseDiag(p: *const Parser, diag: ?*Diagnostic, err: anyerror) void {
+    if (diag) |d| {
+        const tk = if (p.pos > 0 and (err == error.UnknownIdent or err == error.UnknownFunction or err == error.DuplicateBinding))
+            p.toks[p.pos - 1]
+        else
+            p.peek();
+        d.* = .{
+            .line = tk.line,
+            .col = tk.col,
+            .msg = switch (err) {
+                error.UnexpectedToken => "unexpected token",
+                error.ExpectedIdent => "expected identifier",
+                error.ExpectedType => "expected type",
+                error.ExpectedNumber => "expected number literal",
+                error.DuplicateBinding => "duplicate wire binding (single-assignment SSA)",
+                error.UnknownIdent => "unknown wire identifier",
+                error.UnknownFunction => "unknown function",
+                error.ArityMismatch => "argument/return arity mismatch",
+                error.TypeMismatch => "type mismatch",
+                error.AmbiguousSumType => "ambiguous sum type (specify inl[T]/inr[T])",
+                else => @errorName(err),
+            },
+        };
+    }
+}
+
+/// Parses `.sph` source into `mod`, supporting top-level `struct`, `enum`, 2-pass `fn` (recursion + `Op.call`), and `import`.
 fn parseIntoModule(
     gpa: std.mem.Allocator,
     io_opt: ?std.Io,
@@ -1681,6 +1812,13 @@ fn parseIntoModule(
         .mod = mod,
         .toks = toks,
     };
+    var pending: std.ArrayList(Parser.PendingFn) = .empty;
+    defer {
+        for (pending.items) |pf| gpa.free(pf.param_names);
+        pending.deinit(gpa);
+    }
+
+    // Pass 1: resolve imports, structs, enums, and register all `fn` signatures (enables mutual/self recursion via Op.call!).
     while (p.peek().kind != .eof) {
         if (p.peek().kind == .kw_import) {
             _ = p.advance();
@@ -1708,35 +1846,29 @@ fn parseIntoModule(
             }
             continue;
         }
-        const item_res = switch (p.peek().kind) {
-            .kw_struct => p.parseStructDef(),
-            .kw_enum => p.parseEnumDef(),
-            else => p.parseFn(),
-        };
-        item_res catch |err| {
-            if (diag) |d| {
-                const tk = if (p.pos > 0 and (err == error.UnknownIdent or err == error.UnknownFunction or err == error.DuplicateBinding))
-                    p.toks[p.pos - 1]
-                else
-                    p.peek();
-                d.* = .{
-                    .line = tk.line,
-                    .col = tk.col,
-                    .msg = switch (err) {
-                        error.UnexpectedToken => "unexpected token",
-                        error.ExpectedIdent => "expected identifier",
-                        error.ExpectedType => "expected type",
-                        error.ExpectedNumber => "expected number literal",
-                        error.DuplicateBinding => "duplicate wire binding (single-assignment SSA)",
-                        error.UnknownIdent => "unknown wire identifier",
-                        error.UnknownFunction => "unknown function",
-                        error.ArityMismatch => "argument/return arity mismatch",
-                        error.TypeMismatch => "type mismatch",
-                        error.AmbiguousSumType => "ambiguous sum type (specify inl[T]/inr[T])",
-                        else => @errorName(err),
-                    },
+        switch (p.peek().kind) {
+            .kw_struct => p.parseStructDef() catch |err| {
+                fillParseDiag(&p, diag, err);
+                return err;
+            },
+            .kw_enum => p.parseEnumDef() catch |err| {
+                fillParseDiag(&p, diag, err);
+                return err;
+            },
+            else => {
+                const pf = p.parseFnHeader() catch |err| {
+                    fillParseDiag(&p, diag, err);
+                    return err;
                 };
-            }
+                try pending.append(gpa, pf);
+            },
+        }
+    }
+
+    // Pass 2: parse all function bodies in order.
+    for (pending.items) |pf| {
+        p.parseFnBody(pf) catch |err| {
+            fillParseDiag(&p, diag, err);
             return err;
         };
     }

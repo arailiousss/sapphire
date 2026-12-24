@@ -23,6 +23,21 @@ fn validateOrReport(entry: *const sapphire.parser.FnEntry, gpa: std.mem.Allocato
     };
 }
 
+fn optimizeModule(gpa: std.mem.Allocator, tp: *const sapphire.TypePool, mod: *const sapphire.parser.Module, path: []const u8, src: []const u8) ![]sapphire.Graph {
+    const out = try gpa.alloc(sapphire.Graph, mod.fns.items.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |*g| g.deinit(gpa);
+        gpa.free(out);
+    }
+    for (mod.fns.items, 0..) |*fe, i| {
+        _ = try validateOrReport(fe, gpa, tp, path, src);
+        out[i] = try sapphire.rewrite.optimizeGraph(gpa, tp, &fe.graph);
+        built = i + 1;
+    }
+    return out;
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -45,12 +60,14 @@ pub fn main(init: std.process.Init) !void {
         defer tp.deinit(gpa);
         var mod = try loadModuleOrReport(gpa, io, &tp, path, src);
         defer mod.deinit(gpa);
-        const entry = mod.getFnEntry(fn_name) orelse return error.UnknownFunction;
-        _ = try validateOrReport(entry, gpa, &tp, path, src);
-        const base = &entry.graph;
-        var opt = try sapphire.rewrite.optimizeGraph(gpa, &tp, base);
-        defer opt.deinit(gpa);
-        var compiled = try sapphire.x86.compileX86(gpa, &tp, &opt);
+        const entry_idx = mod.getFnIndex(fn_name) orelse return error.UnknownFunction;
+        const opt_fns = try optimizeModule(gpa, &tp, &mod, path, src);
+        defer {
+            for (opt_fns) |*g| g.deinit(gpa);
+            gpa.free(opt_fns);
+        }
+        const opt = &opt_fns[entry_idx];
+        var compiled = try sapphire.x86.compileModuleX86(gpa, &tp, opt_fns, entry_idx);
         defer compiled.deinit();
 
         const in_buf = try gpa.alloc(u64, compiled.in_slots);
@@ -121,12 +138,13 @@ pub fn main(init: std.process.Init) !void {
         defer tp.deinit(gpa);
         var mod = try loadModuleOrReport(gpa, io, &tp, path, src);
         defer mod.deinit(gpa);
-        const entry = mod.getFnEntry(fn_name) orelse return error.UnknownFunction;
-        _ = try validateOrReport(entry, gpa, &tp, path, src);
-        const base = &entry.graph;
-        var opt = try sapphire.rewrite.optimizeGraph(gpa, &tp, base);
-        defer opt.deinit(gpa);
-        const nbytes = try sapphire.elf.writeExecutableElf64(gpa, io, &tp, &opt, dest);
+        const entry_idx = mod.getFnIndex(fn_name) orelse return error.UnknownFunction;
+        const opt_fns = try optimizeModule(gpa, &tp, &mod, path, src);
+        defer {
+            for (opt_fns) |*g| g.deinit(gpa);
+            gpa.free(opt_fns);
+        }
+        const nbytes = try sapphire.elf.writeExecutableModuleElf64(gpa, io, &tp, opt_fns, entry_idx, dest);
         std.debug.print("[sapphire] emitted standalone static Linux x86_64 ELF64: {s} ({d} bytes, 0 LLVM, 0 ld, 0 libc)\n", .{ dest, nbytes });
     } else if (std.mem.eql(u8, cmd, "compile")) {
         const path = args_it.next() orelse {

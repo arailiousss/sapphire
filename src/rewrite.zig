@@ -393,6 +393,19 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
     return out;
 }
 
+fn graphHasSideEffects(g: *const Graph) bool {
+    for (g.nodes.items) |n| {
+        switch (n.op) {
+            .free_buf, .close_file, .write_file, .write_stdout, .store_buf, .open_file, .read_file, .call => return true,
+            else => {},
+        }
+    }
+    for (g.sub_graphs.items) |*sg| {
+        if (graphHasSideEffects(sg)) return true;
+    }
+    return false;
+}
+
 fn deadWireElim(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !Graph {
     const nw = src.wires.items.len;
     const nn = src.nodes.items.len;
@@ -411,7 +424,12 @@ fn deadWireElim(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) 
         ni -= 1;
         const n = src.nodes.items[ni];
         const outs = src.nodeOutputs(n);
-        var keep = (n.op == .free_buf or n.op == .close_file or n.op == .write_file or n.op == .write_stdout);
+        var keep = switch (n.op) {
+            .free_buf, .close_file, .write_file, .write_stdout, .call => true,
+            .branch => |br| graphHasSideEffects(&src.sub_graphs.items[br.left]) or graphHasSideEffects(&src.sub_graphs.items[br.right]),
+            .loop_sum => |lp| graphHasSideEffects(&src.sub_graphs.items[lp.step]),
+            else => false,
+        };
         for (outs) |ow| {
             if (wire_live[ow]) keep = true;
             if (!tp.isCopyable(src.wires.items[ow])) {
