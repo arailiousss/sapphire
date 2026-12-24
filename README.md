@@ -37,6 +37,11 @@ $$\mathcal{D} \quad \hookrightarrow \quad \mathcal{C} \quad \underset{U}{\overse
   - **7b (`reduce(.max)`, `index`/`scatter_add`, `CrossEntropy256`, `Embed256` & Hamilton-4 MTP):** Auto-differentiated `CrossEntropy256` (`24r/26r` `0` spills, `0.015 ms`, `err = 1.76e-7`), tied `Embed256` atomic `red.global.add.f32` auto-bwd (`26r/26r` `0` spills, `0.00e0`), and Hamilton-4 orthogonal projection (`5.55e-17`).
   - **7c (QHN `2D` Householder Compact WY & Exact `2D` RTRL):** `tril` + `tri_solve` (4-warp `shfl.sync.idx.b32` `0`-spill solver at `36r/36r`, `0.019 ms`), `M%32==0` Tensor Core `mma.sync` (`0.005 ms` on 64 T1 heads), 15-line `.sph` `wy_2d_chunk` matching sequential `2D` Householder to `2.22e-16` and cross-tile `2D` RTRL to `1.25e-16`.
   - **7d (`.sph`-Driven Multi-Stream GPU DAG Compiler & Epilogue Fusion):** `src/gpu_dag.zig` compiles single `.sph` functions (`qhn_ffn_block`, `muon_polar_step`) directly into fused Tensor Core scaled-residual epilogues, half-FLOP `SYRK`s, and automatic `s0 || s1` concurrent CUDA Graphs.
+- [x] **Milestone 8 (Tier-2 Systems & Self-Hosting Readiness):**
+  - **8a (Byte `Buf`, Linear `File` OS Syscalls & `argv` ELF64):** Byte-addressable `load_u8`/`store_u8` (`0` new IR ops), linear `File` syscalls (`open_file`/`read_file`/`write_file`/`write_stdout`/`close_file` with Theorem 1 leak & use-after-close rejection), char/string literals & `write_str`, and `(Buf, Bits) -> Bits` `argv[1]` static ELF64 entry stub.
+  - **8b (Source `line:col` Diagnostics):** Column-exact `file:line:col` + source caret (`^`) rendering for parse errors and Theorem 1 linearity violations.
+  - **8c (Multi-File `import`, Named `struct` & Tagged `enum`):** Zero-IR-op bijective desugaring into $\otimes$ and $\oplus$ (smooth structs auto-differentiate in $\mathcal{D}$; linear structs obey Theorem 1; N-variant enums lower to nested `branch`).
+  - **8d (Complete Native x86_64 & Real Multi-File ELF64 Tool):** Hardware x87 `exp2`/`log2` (`0` `libm`), `matmul`/`transpose`/`tril`/`tri_solve`/`reshape` on native x86_64 (`R(CrossEntropy256)` exact to `< 1e-13`), plus multi-file [sph_wc.sph](examples/sph_wc.sph) + [sph_lib.sph](examples/sph_lib.sph) compiling straight into a `~2 KiB` standalone static zero-`libc` Linux ELF64 binary.
 
 ## Build & Verify
 
@@ -55,6 +60,7 @@ zig build verify
 ./zig-out/bin/sapphire run examples/qhn_core.sph sum_to 1000000
 ./zig-out/bin/sapphire run examples/qhn_core.sph buf_sum 42
 
-# Compile a .sph function directly to a standalone ~1 KiB static Linux x86_64 ELF64 executable
+# Compile a .sph function directly to a standalone ~1-2 KiB static Linux x86_64 ELF64 executable
 ./zig-out/bin/sapphire build-elf examples/qhn_core.sph sum_to -o /tmp/sum_to && /tmp/sum_to 1000000
+./zig-out/bin/sapphire build-elf examples/sph_wc.sph count_lines -o /tmp/sph_wc && /tmp/sph_wc examples/qhn_core.sph
 ```

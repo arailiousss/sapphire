@@ -1,0 +1,31 @@
+// Standalone Zero-Libc File Line Counter in Pure Sapphire (.sph):
+// Compiles directly via `sapphire build-elf examples/sph_wc.sph count_lines -o /tmp/sph_wc`
+// into a ~2 KiB static Linux x86_64 ELF64 binary (0 LLVM, 0 ld, 0 libc).
+import "sph_lib.sph"
+
+fn wc_step(st: ScanState) -> (Buf, Bits) | ScanState {
+    (b, pos, len, lines) = st
+    match pos < len {
+        left(_) => {
+            (b2, ch) = load_u8(b, pos)
+            inc = match classify_byte(ch) {
+                Newline(_) => 1,
+                Space(_) => 0,
+                Other(_) => 0
+            }
+            inr(ScanState { buf: b2, pos: pos + 1, len: len, lines: lines + inc })
+        },
+        right(_) => inl((b, lines))
+    }
+}
+
+fn count_lines(path: Buf, _plen: Bits) -> Bits {
+    (p2, f) = open_file(path, 0)
+    _ = free_buf(p2)
+    b0 = alloc_buf(4096)
+    (f2, b1, n) = read_file(f, b0, 32768)
+    _ = close_file(f2)
+    (b2, lines) = loop(wc_step, ScanState { buf: b1, pos: 0, len: n, lines: 0 })
+    _ = free_buf(b2)
+    lines
+}

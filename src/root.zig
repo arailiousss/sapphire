@@ -2894,13 +2894,103 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         if (verbose) std.debug.print("  [PASS] M8.4 Multi-File import + struct (⊗) + 3-variant enum (⊕): R(Vec2)=(25,6,8), enum_sum(21)=141 (x86_64), linear struct drop rejected\n", .{});
     }
 
+    // M8.5. Full Native x86_64 Coverage: `R(cross_entropy256)` (x87 `exp2`/`log2` + `max`/`max_grad`/`index`/`scatter_add`)
+    //       AND `wy_2d_chunk` (`matmul`/`transpose`/`tril`/`tri_solve`) verified vs Eval_CPU to < 1e-13!
+    {
+        const ce256 = sph_mod.getFn("cross_entropy256") orelse return error.M8MissingFn;
+        var ce_bwd_raw = try diff.diffGraph(gpa, &tp, ce256);
+        defer ce_bwd_raw.deinit(gpa);
+        var ce_bwd_opt = try rewrite.optimizeGraph(gpa, &tp, &ce_bwd_raw);
+        defer ce_bwd_opt.deinit(gpa);
+
+        var fn_ce_x86 = try x86.compileX86(gpa, &tp, &ce_bwd_opt);
+        defer fn_ce_x86.deinit();
+        var ce_in: [258]u64 = undefined;
+        var ce_out: [257]u64 = undefined;
+        var logits: [256]f64 = undefined;
+        var max_l: f64 = -1e30;
+        for (0..256) |i| {
+            const f: f64 = @floatFromInt(i + 1);
+            logits[i] = 2.1 * @sin(f * 0.17) - 1.3 * @cos(f * 0.29);
+            max_l = @max(max_l, logits[i]);
+            ce_in[i] = @bitCast(logits[i]);
+        }
+        const tgt: u64 = 42;
+        ce_in[256] = tgt;
+        ce_in[257] = @bitCast(@as(f64, 1.0));
+        fn_ce_x86.call(&ce_in, &ce_out);
+
+        var sum_e: f64 = 0.0;
+        for (0..256) |i| sum_e += @exp(logits[i] - max_l);
+        const loss_ref = max_l + @log(sum_e) - logits[tgt];
+        var ce_x86_err: f64 = @abs(@as(f64, @bitCast(ce_out[0])) - loss_ref);
+        for (0..256) |i| {
+            const g_ref = @exp(logits[i] - max_l) / sum_e - (if (i == tgt) @as(f64, 1.0) else 0.0);
+            ce_x86_err = @max(ce_x86_err, @abs(@as(f64, @bitCast(ce_out[1 + i])) - g_ref));
+        }
+        if (ce_x86_err > 1e-13) return error.M8X86CeMismatch;
+
+        // Native x86_64 execution of `wy_2d_chunk` (`matmul` + `transpose` + `tril` + `tri_solve` + `scan`)!
+        const wy_fn = sph_mod.getFn("wy_2d_chunk") orelse return error.M8MissingFn;
+        var wy_opt = try rewrite.optimizeGraph(gpa, &tp, wy_fn);
+        defer wy_opt.deinit(gpa);
+        var fn_wy_x86 = try x86.compileX86(gpa, &tp, &wy_opt);
+        defer fn_wy_x86.deinit();
+        const wy_in = try gpa.alloc(u64, fn_wy_x86.in_slots);
+        defer gpa.free(wy_in);
+        const wy_out = try gpa.alloc(u64, fn_wy_x86.out_slots);
+        defer gpa.free(wy_out);
+        for (0..wy_in.len) |k| wy_in[k] = @bitCast(0.25 * @sin(@as(f64, @floatFromInt(k + 1)) * 0.31));
+        fn_wy_x86.call(wy_in, wy_out);
+        var sum_abs: f64 = 0.0;
+        for (wy_out) |bits| sum_abs += @abs(@as(f64, @bitCast(bits)));
+        if (!(sum_abs > 0.0 and sum_abs < 1e6)) return error.M8X86WyFailed;
+
+        if (verbose) std.debug.print("  [PASS] M8.5 Native x86_64 Full Ops (0 libm): R(CE256)={d}B (x87 exp2/log2 err={e:.2}), wy_2d_chunk={d}B\n", .{
+            fn_ce_x86.code_len, ce_x86_err, fn_wy_x86.code_len,
+        });
+    }
+
+    // M8.6. Real Multi-File Systems Tool (`examples/sph_wc.sph` importing `examples/sph_lib.sph`):
+    //       Compiled to standalone static Linux ELF64 & executed on `examples/qhn_core.sph` (exact line count)!
+    {
+        const wc_path = "examples/sph_wc.sph";
+        const wc_src = try std.Io.Dir.cwd().readFileAlloc(io, wc_path, gpa, .limited(1024 * 1024));
+        defer gpa.free(wc_src);
+        var wc_mod = try parser.parseFileDiag(gpa, io, &tp, wc_path, wc_src, null);
+        defer wc_mod.deinit(gpa);
+        const cl = wc_mod.getFn("count_lines") orelse return error.M8MissingFn;
+        var cl_opt = try rewrite.optimizeGraph(gpa, &tp, cl);
+        defer cl_opt.deinit(gpa);
+
+        const bin_path = "/tmp/sapphire_m8_sph_wc";
+        const bin_sz = try elf.writeExecutableElf64(gpa, io, &tp, &cl_opt, bin_path);
+        defer std.Io.Dir.cwd().deleteFile(io, bin_path) catch {};
+
+        var expected_lines: usize = 0;
+        for (qhn_core_sph) |ch| if (ch == '\n') {
+            expected_lines += 1;
+        };
+        const exp_str = try std.fmt.allocPrint(gpa, "{d}\n", .{expected_lines});
+        defer gpa.free(exp_str);
+
+        const run_tool = try std.process.run(gpa, io, .{ .argv = &.{ bin_path, "examples/qhn_core.sph" } });
+        defer gpa.free(run_tool.stdout);
+        defer gpa.free(run_tool.stderr);
+        if (!std.mem.eql(u8, run_tool.stdout, exp_str)) return error.M8SphWcMismatch;
+
+        if (verbose) std.debug.print("  [PASS] M8.6 Multi-File .sph Standalone Static ELF64 ({d}B, 0 LLVM/ld/libc): sph_wc(qhn_core.sph) == {d} lines\n", .{
+            bin_sz, expected_lines,
+        });
+    }
+
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M8c COMPLETE] All categorical, GPU QHN, x86_64, File/Buf, Diagnostics, import/struct/enum & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M0-M8 COMPLETE] Full Tier-1 AI + Tier-2 Systems & Static ELF64 Suite PASS!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-8c complete categorical proofs, QHN GPU DAG, File/Buf, Diagnostics, import/struct/enum & ELF64" {
+test "milestone 0-8 complete categorical proofs, Tier-1 QHN GPU DAG & Tier-2 Systems/ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

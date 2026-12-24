@@ -1,0 +1,25 @@
+// Sapphire Multi-File Systems Library Example:
+// Named Struct (⊗), 3-Variant Tagged Enum (⊕), and Byte Classification.
+
+enum CharKind {
+    Newline: 1,
+    Space: 1,
+    Other: 1,
+}
+
+struct ScanState {
+    buf: Buf,
+    pos: Bits,
+    len: Bits,
+    lines: Bits,
+}
+
+fn classify_byte(ch: Bits) -> CharKind {
+    match ch == '\n' {
+        left(_) => CharKind::Newline(),
+        right(_) => match ch == ' ' {
+            left(_) => CharKind::Space(),
+            right(_) => CharKind::Other()
+        }
+    }
+}
