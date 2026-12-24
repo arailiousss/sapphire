@@ -496,6 +496,504 @@ fn emit_tc_fp8_tile_load(st: Buf, rd_base: Bits, r_mn0: Bits, r_ko: Bits, mn_dim
     }
 }
 
+// MXFP8 (`e4m3` + `ue8m0`) `!k_inner` (`X[K, MN]`) tile loader + K-requantizer:
+// Uses smem[10496..13055] (`stage_e4m3[32][80]`) & smem[13056..13119] (`stage_sf[32]` u16)
+// -> writes K-contiguous `e4m3` to `smem[sm_off]` (64x80) and K-scales to `smem[sf_sm_off]` (64x2).
+fn emit_tc_mxfp8_deq_pair_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, pr, f_rs, f_am, f_s0, f_s1, r_sa, r_sfsa, r_b0, r_b1, r_h, dummy) = s
+    match pr < 4 {
+        left(_) => {
+            e_off = pr * 160
+            sf_off = pr * 4
+            (s0, f0) = rpool_get(st, f_rs + pr * 2)
+            (s1, f1) = rpool_get(s0, f_rs + pr * 2 + 1)
+            (s2, p0) = ps_pos(s1)
+            (s3, p1) = emit_str(s2, p0, "    ld.shared.u8 ")
+            s4 = ptx_r(ps_end(s3, p1), r_b0)
+            (s5, p2) = ps_pos(s4)
+            (s6, p3) = emit_str(s5, p2, ", [")
+            s7b = ptx_r(ps_end(s6, p3), r_sa)
+            s8 = ptx_dec(ptx_b(s7b, '+'), e_off)
+            (s9, p4) = ps_pos(s8)
+            (s10, p5) = emit_str(s9, p4, "];\n    ld.shared.u8 ")
+            s11 = ptx_r(ps_end(s10, p5), r_b1)
+            (s12, p6) = ps_pos(s11)
+            (s13, p7) = emit_str(s12, p6, ", [")
+            s14 = ptx_r(ps_end(s13, p7), r_sa)
+            s15 = ptx_dec(ptx_b(s14, '+'), e_off + 80)
+            (s16, p8) = ps_pos(s15)
+            (s17, p9) = emit_str(s16, p8, "];\n    prmt.b32 ")
+            s18 = ptx_r(ps_end(s17, p9), r_b0)
+            s19 = ptx_r(ptx_cs(s18), r_b0)
+            s20 = ptx_r(ptx_cs(s19), r_b1)
+            (s21, p10) = ps_pos(s20)
+            (s22, p11) = emit_str(s21, p10, ", 0x0040;\n    cvt.u16.u32 %rs0, ")
+            s23 = ptx_r(ps_end(s22, p11), r_b0)
+            (s24, p12) = ps_pos(s23)
+            (s25, p13) = emit_str(s24, p12, ";\n    cvt.rn.f16x2.e4m3x2 ")
+            s26 = ptx_r(ps_end(s25, p13), r_h)
+            (s27, p14) = ps_pos(s26)
+            (s28, p15) = emit_str(s27, p14, ", %rs0;\n    mov.b32 {%rs1, %rs2}, ")
+            s29 = ptx_r(ps_end(s28, p15), r_h)
+            (s30, p16) = ps_pos(s29)
+            (s31, p17) = emit_str(s30, p16, ";\n    cvt.f32.f16 ")
+            s32 = ptx_f(ps_end(s31, p17), f0)
+            (s33, p18) = ps_pos(s32)
+            (s34, p19) = emit_str(s33, p18, ", %rs1;\n    cvt.f32.f16 ")
+            s35 = ptx_f(ps_end(s34, p19), f1)
+            (s36, p20) = ps_pos(s35)
+            (s37, p21) = emit_str(s36, p20, ", %rs2;\n    ld.shared.u8 ")
+            s38 = ptx_r(ps_end(s37, p21), r_b0)
+            (s39, p22) = ps_pos(s38)
+            (s40, p23) = emit_str(s39, p22, ", [")
+            s41 = ptx_r(ps_end(s40, p23), r_sfsa)
+            s42 = ptx_dec(ptx_b(s41, '+'), sf_off)
+            (s43, p24) = ps_pos(s42)
+            (s44, p25) = emit_str(s43, p24, "];\n    ld.shared.u8 ")
+            s45 = ptx_r(ps_end(s44, p25), r_b1)
+            (s46, p26) = ps_pos(s45)
+            (s47, p27) = emit_str(s46, p26, ", [")
+            s48 = ptx_r(ps_end(s47, p27), r_sfsa)
+            s49 = ptx_dec(ptx_b(s48, '+'), sf_off + 2)
+            (s50, p28) = ps_pos(s49)
+            (s51, p29) = emit_str(s50, p28, "];\n    shl.b32 ")
+            s52 = ptx_r(ps_end(s51, p29), r_b0)
+            s53 = ptx_r(ptx_cs(s52), r_b0)
+            (s54, p30) = ps_pos(s53)
+            (s55, p31) = emit_str(s54, p30, ", 23;\n    mov.b32 ")
+            s56 = ptx_f(ps_end(s55, p31), f_s0)
+            s57 = ptx_r(ptx_cs(s56), r_b0)
+            (s58, p32) = ps_pos(s57)
+            (s59, p33) = emit_str(s58, p32, ";\n    mul.f32 ")
+            s60 = ptx_f(ps_end(s59, p33), f0)
+            s61 = ptx_f(ptx_cs(s60), f0)
+            s62 = ptx_f(ptx_cs(s61), f_s0)
+            (s63, p34) = ps_pos(s62)
+            (s64, p35) = emit_str(s63, p34, ";\n    shl.b32 ")
+            s65 = ptx_r(ps_end(s64, p35), r_b1)
+            s66 = ptx_r(ptx_cs(s65), r_b1)
+            (s67, p36) = ps_pos(s66)
+            (s68, p37) = emit_str(s67, p36, ", 23;\n    mov.b32 ")
+            s69 = ptx_f(ps_end(s68, p37), f_s1)
+            s70 = ptx_r(ptx_cs(s69), r_b1)
+            (s71, p38) = ps_pos(s70)
+            (s72, p39) = emit_str(s71, p38, ";\n    mul.f32 ")
+            s73 = ptx_f(ps_end(s72, p39), f1)
+            s74 = ptx_f(ptx_cs(s73), f1)
+            s75 = ptx_f(ptx_cs(s74), f_s1)
+            (s76, p40) = ps_pos(s75)
+            (s77, p41) = emit_str(s76, p40, ";\n    abs.f32 ")
+            s78 = ptx_f(ps_end(s77, p41), f_s0)
+            s79 = ptx_f(ptx_cs(s78), f0)
+            (s80, p42) = ps_pos(s79)
+            (s81, p43) = emit_str(s80, p42, ";\n    max.f32 ")
+            s82 = ptx_f(ps_end(s81, p43), f_am)
+            s83 = ptx_f(ptx_cs(s82), f_am)
+            s84 = ptx_f(ptx_cs(s83), f_s0)
+            (s85, p44) = ps_pos(s84)
+            (s86, p45) = emit_str(s85, p44, ";\n    abs.f32 ")
+            s87 = ptx_f(ps_end(s86, p45), f_s1)
+            s88 = ptx_f(ptx_cs(s87), f1)
+            (s89, p46) = ps_pos(s88)
+            (s90, p47) = emit_str(s89, p46, ";\n    max.f32 ")
+            s91 = ptx_f(ps_end(s90, p47), f_am)
+            s92 = ptx_f(ptx_cs(s91), f_am)
+            s93 = ptx_semi(ptx_f(ptx_cs(s92), f_s1))
+            inr((s93, pr + 1, f_rs, f_am, f_s0, f_s1, r_sa, r_sfsa, r_b0, r_b1, r_h, dummy))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn emit_tc_mxfp8_pack4(st: Buf, dst_r: Bits, f0: Bits, f1: Bits, f2: Bits, f3: Bits) -> Buf {
+    (s0, p0) = ps_pos(st)
+    (s1, p1) = emit_str(s0, p0, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+    s2 = ptx_f(ps_end(s1, p1), f1)
+    s3 = ptx_f(ptx_cs(s2), f0)
+    (s4, p2) = ps_pos(s3)
+    (s5, p3) = emit_str(s4, p2, ";\n    cvt.rn.satfinite.e4m3x2.f32 %rs1, ")
+    s6 = ptx_f(ps_end(s5, p3), f3)
+    s7 = ptx_f(ptx_cs(s6), f2)
+    (s8, p4) = ps_pos(s7)
+    (s9, p5) = emit_str(s8, p4, ";\n    mov.b32 ")
+    s10 = ptx_r(ps_end(s9, p5), dst_r)
+    (s11, p6) = ps_pos(s10)
+    (s12, p7) = emit_str(s11, p6, ", {%rs0, %rs1};\n")
+    ps_end(s12, p7)
+}
+
+fn emit_tc_mxfp8_mninner_mchalf_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, mch, kh, sm_off, sf_sm_off, r_sbase, r_kr, r_ks, f_rs, p_wr) = s
+    match mch < 2 {
+        left(_) => {
+            (s0, f_am) = load_buf(st, 80)
+            (s1, f_invs) = load_buf(s0, 81)
+            (s2, f_s0) = load_buf(s1, 82)
+            (s3, f_s1) = load_buf(s2, 83)
+            (s4, r_sa) = load_buf(s3, 84)
+            (s5, r_sfsa) = load_buf(s4, 85)
+            (s6, r_b0) = load_buf(s5, 86)
+            (s7, r_b1) = load_buf(s6, 87)
+            (s8, r_h) = load_buf(s7, 88)
+            (s9, r_sf) = load_buf(s8, 89)
+            (s10, r_sm) = load_buf(s9, 90)
+            (s11, pk0) = load_buf(s10, 91)
+            (s12, pk1) = load_buf(s11, 92)
+
+            (s13, p0) = ps_pos(s12)
+            (s14, p1) = emit_str(s13, p0, "    mad.lo.u32 ")
+            s15 = ptx_r(ps_end(s14, p1), r_sa)
+            s16 = ptx_r(ptx_cs(s15), r_ks)
+            (s17, p2) = ps_pos(s16)
+            (s18, p3) = emit_str(s17, p2, ", 80, ")
+            s19 = ptx_r(ps_end(s18, p3), r_kr)
+            (s20, p4) = ps_pos(s19)
+            (s21, p5) = emit_str(s20, p4, ";\n    add.u32 ")
+            s22 = ptx_r(ps_end(s21, p5), r_sa)
+            s23 = ptx_r(ptx_cs(s22), r_sa)
+            s24 = ptx_r(ptx_cs(s23), r_sbase)
+            (s25, p6) = ps_pos(s24)
+            (s26, p7) = emit_str(s25, p6, ";\n    add.u32 ")
+            s27 = ptx_r(ps_end(s26, p7), r_sa)
+            s28 = ptx_r(ptx_cs(s27), r_sa)
+            s29 = ptx_dec(ptx_cs(s28), 10496 + mch * 32)
+            (s30, p8) = ps_pos(s29)
+            (s31, p9) = emit_str(s30, p8, ";\n    shl.b32 ")
+            s32 = ptx_r(ps_end(s31, p9), r_sfsa)
+            s33 = ptx_r(ptx_cs(s32), r_ks)
+            (s34, p10) = ps_pos(s33)
+            (s35, p11) = emit_str(s34, p10, ", 1;\n    add.u32 ")
+            s36 = ptx_r(ps_end(s35, p11), r_sfsa)
+            s37 = ptx_r(ptx_cs(s36), r_sfsa)
+            s38 = ptx_r(ptx_cs(s37), r_sbase)
+            (s39, p12) = ps_pos(s38)
+            (s40, p13) = emit_str(s39, p12, ";\n    add.u32 ")
+            s41 = ptx_r(ps_end(s40, p13), r_sfsa)
+            s42 = ptx_r(ptx_cs(s41), r_sfsa)
+            s43 = ptx_dec(ptx_cs(s42), 13056 + mch)
+            (s44, p14) = ps_pos(s43)
+            (s45, p15) = emit_str(s44, p14, ";\n    mov.f32 ")
+            s46 = ptx_f(ps_end(s45, p15), f_am)
+            (s47, p16) = ps_pos(s46)
+            (s48, p17) = emit_str(s47, p16, ", 0f00000000;\n")
+
+            s49 = loop(emit_tc_mxfp8_deq_pair_step, (ps_end(s48, p17), 0, f_rs, f_am, f_s0, f_s1, r_sa, r_sfsa, r_b0, r_b1, r_h, 0))
+            s50 = emit_mxfp8_bfly_max_range(s49, f_am, 2, 1)
+            s51 = emit_mxfp8_sf_and_inv(s50, f_am, r_sf, f_invs)
+            s52 = emit_mxfp8_scale_rpool(s51, f_rs, 8, f_invs)
+            (s53, f0) = rpool_get(s52, f_rs)
+            (s54, f1) = rpool_get(s53, f_rs + 1)
+            (s55, f2) = rpool_get(s54, f_rs + 2)
+            (s56, f3) = rpool_get(s55, f_rs + 3)
+            (s57, f4) = rpool_get(s56, f_rs + 4)
+            (s58, f5) = rpool_get(s57, f_rs + 5)
+            (s59, f6) = rpool_get(s58, f_rs + 6)
+            (s60, f7) = rpool_get(s59, f_rs + 7)
+            s61 = emit_tc_mxfp8_pack4(s60, pk0, f0, f1, f2, f3)
+            s62 = emit_tc_mxfp8_pack4(s61, pk1, f4, f5, f6, f7)
+
+            (s63, p18) = ps_pos(s62)
+            (s64, p19) = emit_str(s63, p18, "    mad.lo.u32 ")
+            s65 = ptx_r(ps_end(s64, p19), r_sm)
+            s66 = ptx_r(ptx_cs(s65), r_kr)
+            (s67, p20) = ps_pos(s66)
+            (s68, p21) = emit_str(s67, p20, ", 80, ")
+            s69 = ptx_r(ps_end(s68, p21), r_ks)
+            (s70, p22) = ps_pos(s69)
+            (s71, p23) = emit_str(s70, p22, ";\n    add.u32 ")
+            s72 = ptx_r(ps_end(s71, p23), r_sm)
+            s73 = ptx_r(ptx_cs(s72), r_sm)
+            s74 = ptx_r(ptx_cs(s73), r_sbase)
+            (s75, p24) = ps_pos(s74)
+            (s76, p25) = emit_str(s75, p24, ";\n    st.shared.v2.u32 [")
+            s77 = ptx_r(ps_end(s76, p25), r_sm)
+            s78 = ptx_dec(ptx_b(s77, '+'), sm_off + mch * 32 * 80 + kh * 32)
+            (s79, p26) = ps_pos(s78)
+            (s80, p27) = emit_str(s79, p26, "], {")
+            s81 = ptx_r(ps_end(s80, p27), pk0)
+            s82 = ptx_r(ptx_cs(s81), pk1)
+            (s83, p28) = ps_pos(s82)
+            (s84, p29) = emit_str(s83, p28, "};\n    shl.b32 ")
+            s85 = ptx_r(ps_end(s84, p29), r_sm)
+            s86 = ptx_r(ptx_cs(s85), r_kr)
+            (s87, p30) = ps_pos(s86)
+            (s88, p31) = emit_str(s87, p30, ", 1;\n    add.u32 ")
+            s89 = ptx_r(ps_end(s88, p31), r_sm)
+            s90 = ptx_r(ptx_cs(s89), r_sm)
+            s91 = ptx_r(ptx_cs(s90), r_sbase)
+            (s92, p32) = ps_pos(s91)
+            (s93, p33) = emit_str(s92, p32, ";\n    @")
+            s94 = ptx_p(ps_end(s93, p33), p_wr)
+            (s95, p34) = ps_pos(s94)
+            (s96, p35) = emit_str(s95, p34, " st.shared.u8 [")
+            s97 = ptx_r(ps_end(s96, p35), r_sm)
+            s98 = ptx_dec(ptx_b(s97, '+'), sf_sm_off + mch * 64 + kh)
+            (s99, p36) = ps_pos(s98)
+            (s100, p37) = emit_str(s99, p36, "], ")
+            s101 = ptx_semi(ptx_r(ps_end(s100, p37), r_sf))
+            inr((s101, mch + 1, kh, sm_off, sf_sm_off, r_sbase, r_kr, r_ks, f_rs, p_wr))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn emit_tc_mxfp8_mninner_kh_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, kh, rd_base, r_mn0, r_ko, mn_dim, k_dim, sm_off, sf_sm_off, r_sbase) = s
+    match kh < 2 {
+        left(_) => {
+            (s0, r_sf) = load_buf(st, 89)
+            (s1, r_sm) = load_buf(s0, 90)
+            (s2, pk0) = load_buf(s1, 91)
+            (s3, pk1) = load_buf(s2, 92)
+            (s4, pk2) = load_buf(s3, 93)
+            (s5, pk3) = load_buf(s4, 94)
+            (s6, r_kr) = load_buf(s5, 95)
+            (s7, r_mc) = load_buf(s6, 96)
+            (s8, r_mnp) = load_buf(s7, 97)
+            (s9, r_ks) = load_buf(s8, 98)
+            (s10, f_rs) = load_buf(s9, 99)
+            (s11, p_lt32) = load_buf(s10, 100)
+            (s12, p_wr) = load_buf(s11, 101)
+            (s13, r_g) = load_buf(s12, 102)
+            (s14, rd_off) = load_buf(s13, 103)
+            (s15, rd_g) = load_buf(s14, 104)
+
+            // 1. Cooperative 128-bit load of 32x64 e4m3 -> stage_e4m3[32][80] (smem+10496)
+            (s16, p0) = ps_pos(s15)
+            (s17, p1) = emit_str(s16, p0, "    add.u32 ")
+            s18 = ptx_r(ps_end(s17, p1), r_g)
+            s19 = ptx_r(ptx_cs(s18), r_ko)
+            s20 = ptx_r(ptx_cs(s19), r_kr)
+            (s21, p2) = ps_pos(s20)
+            s22 = match kh == 1 {
+                left(_) => {
+                    (u0, q0) = emit_str(s21, p2, ";\n    add.u32 ")
+                    u1 = ptx_r(ps_end(u0, q0), r_g)
+                    u2 = ptx_r(ptx_cs(u1), r_g)
+                    ptx_dec(ptx_cs(u2), 32)
+                },
+                right(_) => ps_end(s21, p2)
+            }
+            (s23, p4) = ps_pos(s22)
+            (s24, p5) = emit_str(s23, p4, ";\n    mad.lo.u32 ")
+            s25 = ptx_r(ps_end(s24, p5), r_g)
+            s26 = ptx_r(ptx_cs(s25), r_g)
+            s27 = ptx_dec(ptx_cs(s26), mn_dim)
+            s28 = ptx_r(ptx_cs(s27), r_mn0)
+            (s29, p6) = ps_pos(s28)
+            (s30, p7) = emit_str(s29, p6, ";\n    add.u32 ")
+            s31 = ptx_r(ps_end(s30, p7), r_g)
+            s32 = ptx_r(ptx_cs(s31), r_g)
+            s33 = ptx_r(ptx_cs(s32), r_mc)
+            (s34, p8) = ps_pos(s33)
+            (s35, p9) = emit_str(s34, p8, ";\n    cvt.u64.u32 ")
+            s36 = ptx_rd(ps_end(s35, p9), rd_off)
+            s37 = ptx_r(ptx_cs(s36), r_g)
+            (s38, p10) = ps_pos(s37)
+            (s39, p11) = emit_str(s38, p10, ";\n    add.u64 ")
+            s40 = ptx_rd(ps_end(s39, p11), rd_g)
+            s41 = ptx_rd(ptx_cs(s40), rd_base)
+            s42 = ptx_rd(ptx_cs(s41), rd_off)
+            (s43, p12) = ps_pos(s42)
+            (s44, p13) = emit_str(s43, p12, ";\n    ld.global.v4.u32 {")
+            s45 = ptx_r(ps_end(s44, p13), pk0)
+            s46 = ptx_r(ptx_cs(s45), pk1)
+            s47 = ptx_r(ptx_cs(s46), pk2)
+            s48 = ptx_r(ptx_cs(s47), pk3)
+            (s49, p14) = ps_pos(s48)
+            (s50, p15) = emit_str(s49, p14, "}, [")
+            s51 = ptx_rd(ps_end(s50, p15), rd_g)
+            (s52, p16) = ps_pos(s51)
+            (s53, p17) = emit_str(s52, p16, "+0];\n    mad.lo.u32 ")
+            s54 = ptx_r(ps_end(s53, p17), r_sm)
+            s55 = ptx_r(ptx_cs(s54), r_kr)
+            (s56, p18) = ps_pos(s55)
+            (s57, p19) = emit_str(s56, p18, ", 80, ")
+            s58 = ptx_r(ps_end(s57, p19), r_mc)
+            (s59, p20) = ps_pos(s58)
+            (s60, p21) = emit_str(s59, p20, ";\n    add.u32 ")
+            s61 = ptx_r(ps_end(s60, p21), r_sm)
+            s62 = ptx_r(ptx_cs(s61), r_sm)
+            s63 = ptx_r(ptx_cs(s62), r_sbase)
+            (s64, p22) = ps_pos(s63)
+            (s65, p23) = emit_str(s64, p22, ";\n    st.shared.v4.u32 [")
+            s66 = ptx_r(ps_end(s65, p23), r_sm)
+            (s67, p24) = ps_pos(s66)
+            (s68, p25) = emit_str(s67, p24, "+10496], {")
+            s69 = ptx_r(ps_end(s68, p25), pk0)
+            s70 = ptx_r(ptx_cs(s69), pk1)
+            s71 = ptx_r(ptx_cs(s70), pk2)
+            s72 = ptx_r(ptx_cs(s71), pk3)
+
+            // 2. 32-thread coalesced load of 32 u16 MN-scales -> stage_sf[32] (smem+13056)
+            (s73, p26) = ps_pos(s72)
+            (s74, p27) = emit_str(s73, p26, "};\n    mad.lo.u32 ")
+            s75 = ptx_r(ps_end(s74, p27), r_g)
+            s76 = ptx_r(ptx_cs(s75), r_mnp)
+            s77 = ptx_dec(ptx_cs(s76), k_dim)
+            s78 = ptx_r(ptx_cs(s77), r_ko)
+            (s79, p28) = ps_pos(s78)
+            (s80, p29) = emit_str(s79, p28, ";\n    add.u32 ")
+            s81 = ptx_r(ps_end(s80, p29), r_g)
+            s82 = ptx_r(ptx_cs(s81), r_g)
+            (s83, p30) = ps_pos(s82)
+            (s84, p31) = emit_str(s83, p30, ", %r2;\n")
+            s85 = match kh == 1 {
+                left(_) => {
+                    (u0, q0) = ps_pos(ps_end(s84, p31))
+                    (u1, q1) = emit_str(u0, q0, "    add.u32 ")
+                    u2 = ptx_r(ps_end(u1, q1), r_g)
+                    u3 = ptx_r(ptx_cs(u2), r_g)
+                    ptx_semi(ptx_dec(ptx_cs(u3), 32))
+                },
+                right(_) => ps_end(s84, p31)
+            }
+            (s86, p32) = ps_pos(s85)
+            (s87, p33) = emit_str(s86, p32, "    shl.b32 ")
+            s88 = ptx_r(ps_end(s87, p33), r_g)
+            s89 = ptx_r(ptx_cs(s88), r_g)
+            (s90, p34) = ps_pos(s89)
+            (s91, p35) = emit_str(s90, p34, ", 1;\n    cvt.u64.u32 ")
+            s92 = ptx_rd(ps_end(s91, p35), rd_off)
+            s93 = ptx_r(ptx_cs(s92), r_g)
+            (s94, p36) = ps_pos(s93)
+            (s95, p37) = emit_str(s94, p36, ";\n    add.u64 ")
+            s96 = ptx_rd(ps_end(s95, p37), rd_g)
+            s97 = ptx_rd(ptx_cs(s96), rd_base)
+            s98 = ptx_dec(ptx_cs(s97), k_dim * mn_dim)
+            (s99, p38) = ps_pos(s98)
+            (s100, p39) = emit_str(s99, p38, ";\n    add.u64 ")
+            s101 = ptx_rd(ps_end(s100, p39), rd_g)
+            s102 = ptx_rd(ptx_cs(s101), rd_g)
+            s103 = ptx_rd(ptx_cs(s102), rd_off)
+            (s104, p40) = ps_pos(s103)
+            (s105, p41) = emit_str(s104, p40, ";\n    @")
+            s106 = ptx_p(ps_end(s105, p41), p_lt32)
+            (s107, p42) = ps_pos(s106)
+            (s108, p43) = emit_str(s107, p42, " ld.global.u16 ")
+            s109 = ptx_r(ps_end(s108, p43), r_sf)
+            (s110, p44) = ps_pos(s109)
+            (s111, p45) = emit_str(s110, p44, ", [")
+            s112 = ptx_rd(ps_end(s111, p45), rd_g)
+            (s113, p46) = ps_pos(s112)
+            (s114, p47) = emit_str(s113, p46, "];\n    shl.b32 ")
+            s115 = ptx_r(ps_end(s114, p47), r_sm)
+            (s116, p48) = ps_pos(s115)
+            (s117, p49) = emit_str(s116, p48, ", %r2, 1;\n    add.u32 ")
+            s118 = ptx_r(ps_end(s117, p49), r_sm)
+            s119 = ptx_r(ptx_cs(s118), r_sm)
+            s120 = ptx_r(ptx_cs(s119), r_sbase)
+            (s121, p50) = ps_pos(s120)
+            (s122, p51) = emit_str(s121, p50, ";\n    @")
+            s123 = ptx_p(ps_end(s122, p51), p_lt32)
+            (s124, p52) = ps_pos(s123)
+            (s125, p53) = emit_str(s124, p52, " st.shared.u16 [")
+            s126 = ptx_r(ps_end(s125, p53), r_sm)
+            (s127, p54) = ps_pos(s126)
+            (s128, p55) = emit_str(s127, p54, "+13056], ")
+            s129 = ptx_r(ps_end(s128, p55), r_sf)
+            (s130, p56) = ps_pos(s129)
+            (s131, p57) = emit_str(s130, p56, ";\n    bar.sync 0;\n")
+
+            // 3. Requantize cols 0..31 and cols 32..63 along K -> smem[sm_off] & smem[sf_sm_off]!
+            s132 = loop(emit_tc_mxfp8_mninner_mchalf_step, (ps_end(s131, p57), 0, kh, sm_off, sf_sm_off, r_sbase, r_kr, r_ks, f_rs, p_wr))
+            s133 = match kh == 0 {
+                left(_) => {
+                    (u0, q0) = ps_pos(s132)
+                    (u1, q1) = emit_str(u0, q0, "    bar.sync 0;\n")
+                    ps_end(u1, q1)
+                },
+                right(_) => s132
+            }
+            inr((s133, kh + 1, rd_base, r_mn0, r_ko, mn_dim, k_dim, sm_off, sf_sm_off, r_sbase))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn emit_tc_mxfp8_mninner_tile_load(st: Buf, rd_base: Bits, r_mn0: Bits, r_ko: Bits, mn_dim: Bits, k_dim: Bits, sm_off: Bits, sf_sm_off: Bits, r_sbase: Bits) -> Buf {
+    (s0, f_am) = ptx_alloc_f(st)
+    (s1, f_invs) = ptx_alloc_f(s0)
+    (s2, f_s0) = ptx_alloc_f(s1)
+    (s3, f_s1) = ptx_alloc_f(s2)
+    (s4, r_sa) = ptx_alloc_r(s3)
+    (s5, r_sfsa) = ptx_alloc_r(s4)
+    (s6, r_b0) = ptx_alloc_r(s5)
+    (s7, r_b1) = ptx_alloc_r(s6)
+    (s8, r_h) = ptx_alloc_r(s7)
+    (s9, r_sf) = ptx_alloc_r(s8)
+    (s10, r_sm) = ptx_alloc_r(s9)
+    (s11, pk0) = ptx_alloc_r(s10)
+    (s12, pk1) = ptx_alloc_r(s11)
+    (s13, pk2) = ptx_alloc_r(s12)
+    (s14, pk3) = ptx_alloc_r(s13)
+    (s15, r_kr) = ptx_alloc_r(s14)
+    (s16, r_mc) = ptx_alloc_r(s15)
+    (s17, r_mnp) = ptx_alloc_r(s16)
+    (s18, r_ks) = ptx_alloc_r(s17)
+    (s19, f_rs) = ptx_rpool_alloc(s18, 8)
+    s20 = loop(emit_alloc_fregs_step, (s19, 0, 8, f_rs))
+    (s21, p_lt32) = ptx_alloc_p(s20)
+    (s22, p_wr) = ptx_alloc_p(s21)
+    (s23, r_g) = ptx_alloc_r(s22)
+    (s24, rd_off) = ptx_alloc_rd(s23)
+    (s25, rd_g) = ptx_alloc_rd(s24)
+    s26 = store_buf(s25, 80, f_am)
+    s27 = store_buf(s26, 81, f_invs)
+    s28 = store_buf(s27, 82, f_s0)
+    s29 = store_buf(s28, 83, f_s1)
+    s30 = store_buf(s29, 84, r_sa)
+    s31 = store_buf(s30, 85, r_sfsa)
+    s32 = store_buf(s31, 86, r_b0)
+    s33 = store_buf(s32, 87, r_b1)
+    s34 = store_buf(s33, 88, r_h)
+    s35 = store_buf(s34, 89, r_sf)
+    s36 = store_buf(s35, 90, r_sm)
+    s37 = store_buf(s36, 91, pk0)
+    s38 = store_buf(s37, 92, pk1)
+    s39 = store_buf(s38, 93, pk2)
+    s40 = store_buf(s39, 94, pk3)
+    s41 = store_buf(s40, 95, r_kr)
+    s42 = store_buf(s41, 96, r_mc)
+    s43 = store_buf(s42, 97, r_mnp)
+    s44 = store_buf(s43, 98, r_ks)
+    s45 = store_buf(s44, 99, f_rs)
+    s46 = store_buf(s45, 100, p_lt32)
+    s47 = store_buf(s46, 101, p_wr)
+    s48 = store_buf(s47, 102, r_g)
+    s49 = store_buf(s48, 103, rd_off)
+    s50 = store_buf(s49, 104, rd_g)
+
+    (s51, p0) = ps_pos(s50)
+    (s52, p1) = emit_str(s51, p0, "    shr.u32 ")
+    s53 = ptx_r(ps_end(s52, p1), r_kr)
+    (s54, p2) = ps_pos(s53)
+    (s55, p3) = emit_str(s54, p2, ", %r2, 2;\n    and.b32 ")
+    s56 = ptx_r(ps_end(s55, p3), r_mc)
+    (s57, p4) = ps_pos(s56)
+    (s58, p5) = emit_str(s57, p4, ", %r2, 3;\n    shl.b32 ")
+    s59 = ptx_r(ps_end(s58, p5), r_ks)
+    s60 = ptx_r(ptx_cs(s59), r_mc)
+    (s61, p6) = ps_pos(s60)
+    (s62, p7) = emit_str(s61, p6, ", 3;\n    setp.eq.u32 ")
+    s63 = ptx_p(ps_end(s62, p7), p_wr)
+    s64 = ptx_r(ptx_cs(s63), r_mc)
+    (s65, p8) = ps_pos(s64)
+    (s66, p9) = emit_str(s65, p8, ", 0;\n    shl.b32 ")
+    s67 = ptx_r(ps_end(s66, p9), r_mc)
+    s68 = ptx_r(ptx_cs(s67), r_mc)
+    (s69, p10) = ps_pos(s68)
+    (s70, p11) = emit_str(s69, p10, ", 4;\n    shr.u32 ")
+    s71 = ptx_r(ps_end(s70, p11), r_mnp)
+    s72 = ptx_r(ptx_cs(s71), r_mn0)
+    (s73, p12) = ps_pos(s72)
+    (s74, p13) = emit_str(s73, p12, ", 6;\n    setp.lt.u32 ")
+    s75 = ptx_p(ps_end(s74, p13), p_lt32)
+    (s76, p14) = ps_pos(s75)
+    (s77, p15) = emit_str(s76, p14, ", %r2, 32;\n")
+    loop(emit_tc_mxfp8_mninner_kh_step, (ps_end(s77, p15), 0, rd_base, r_mn0, r_ko, mn_dim, k_dim, sm_off, sf_sm_off, r_sbase))
+}
+
 fn tc_zero_acc_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
     (st, q, acc_rs) = s
     match q < 32 {
@@ -568,14 +1066,20 @@ fn tc_mma_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bi
             (s9, b1) = rpool_get(s8, b_rs + ni * 2 + 1)
             (s9b, prec) = load_buf(s9, 38)
             (s10, p0) = ps_pos(s9b)
-            s11b = match prec == 2 {
+            s11b = match prec == 3 {
                 left(_) => {
-                    (u0, q0) = emit_str(s10, p0, "    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {")
+                    (u0, q0) = emit_str(s10, p0, "    mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 {")
                     ps_end(u0, q0)
                 },
-                right(_) => {
-                    (u0, q0) = emit_str(s10, p0, "    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {")
-                    ps_end(u0, q0)
+                right(_) => match prec == 2 {
+                    left(_) => {
+                        (u0, q0) = emit_str(s10, p0, "    mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {")
+                        ps_end(u0, q0)
+                    },
+                    right(_) => {
+                        (u0, q0) = emit_str(s10, p0, "    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {")
+                        ps_end(u0, q0)
+                    }
                 }
             }
             s12 = ptx_f(s11b, d0)
@@ -598,7 +1102,29 @@ fn tc_mma_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bi
             s29 = ptx_f(ptx_cs(s28), d1)
             s30 = ptx_f(ptx_cs(s29), d2)
             s31 = ptx_f(ptx_cs(s30), d3)
-            s32 = ptx_semi(ptx_b(s31, '}'))
+            s32 = match prec == 3 {
+                left(_) => {
+                    (u0, r_sfa) = load_buf(s31, 64)
+                    (u1, r_sfb) = load_buf(u0, 65)
+                    (u2, ki) = load_buf(u1, 66)
+                    (u3, q0) = ps_pos(u2)
+                    (u4, q1) = emit_str(u3, q0, "}, ")
+                    u5 = ptx_r(ps_end(u4, q1), r_sfa)
+                    (u6, q2) = ps_pos(u5)
+                    (u7, q3) = emit_str(u6, q2, ", {")
+                    u8 = ptx_dec(ps_end(u7, q3), ki)
+                    u9 = ptx_dec(ptx_cs(u8), mi)
+                    (u10, q4) = ps_pos(u9)
+                    (u11, q5) = emit_str(u10, q4, "}, ")
+                    u12 = ptx_r(ps_end(u11, q5), r_sfb)
+                    (u13, q6) = ps_pos(u12)
+                    (u14, q7) = emit_str(u13, q6, ", {")
+                    u15 = ptx_dec(ps_end(u14, q7), ki)
+                    u16 = ptx_dec(ptx_cs(u15), ni)
+                    ptx_semi(ptx_b(u16, '}'))
+                },
+                right(_) => ptx_semi(ptx_b(s31, '}'))
+            }
             inr((s32, mi, ni + 1, acc_rs, a_rs, b_rs))
         },
         right(_) => inl(st)
@@ -633,7 +1159,8 @@ fn tc_kstep_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits))
             (s17, b7) = rpool_get(s16, b_rs + 7)
             s18 = emit_ldm_x4(s17, 1 - tb, r_lb, off_b0, r_addr, b0, b1, b2, b3)
             s19 = emit_ldm_x4(s18, 1 - tb, r_lb, off_b1, r_addr, b4, b5, b6, b7)
-            s20 = loop(tc_mma_n_step, (s19, 0, 0, acc_rs, a_rs, b_rs))
+            s19b = store_buf(s19, 66, kk / 16)
+            s20 = loop(tc_mma_n_step, (s19b, 0, 0, acc_rs, a_rs, b_rs))
             s21 = loop(tc_mma_n_step, (s20, 1, 0, acc_rs, a_rs, b_rs))
             inr((s21, kk + 16, ta, tb, r_la, r_lb, r_addr, a_rs, b_rs, acc_rs))
         },
@@ -1009,11 +1536,578 @@ fn tc_syrk_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits,
     }
 }
 
+// Zero-smem 2-shfl Coalesced-SF MXFP8 Epilogue (+ Fused Scaled Residual Add!)
+fn tc_epil_mxfp8_res_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, mi, ni, acc_rs, rd_d0, rd_d1, f_sd0, f_sd1, fr_rs) = s
+    match ni < 4 {
+        left(_) => {
+            di = (mi * 4 + ni) * 4
+            off = ni * 8
+            s0 = emit_vec_load(st, rd_d0, off, fr_rs, 2, 3)
+            s1 = emit_vec_load(s0, rd_d1, off, fr_rs + 2, 2, 3)
+            (s2, d0) = rpool_get(s1, acc_rs + di)
+            (s3, d1) = rpool_get(s2, acc_rs + di + 1)
+            (s4, d2) = rpool_get(s3, acc_rs + di + 2)
+            (s5, d3) = rpool_get(s4, acc_rs + di + 3)
+            (s6, fd0) = rpool_get(s5, fr_rs)
+            (s7, fd1) = rpool_get(s6, fr_rs + 1)
+            (s8, fd2) = rpool_get(s7, fr_rs + 2)
+            (s9, fd3) = rpool_get(s8, fr_rs + 3)
+            (s10, p0) = ps_pos(s9)
+            (s11, p1) = emit_str(s10, p0, "    fma.rn.f32 ")
+            s12 = ptx_f(ps_end(s11, p1), d0)
+            s13 = ptx_f(ptx_cs(s12), f_sd0)
+            s14 = ptx_f(ptx_cs(s13), fd0)
+            s15 = ptx_f(ptx_cs(s14), d0)
+            (s16, p2) = ps_pos(s15)
+            (s17, p3) = emit_str(s16, p2, ";\n    fma.rn.f32 ")
+            s18 = ptx_f(ps_end(s17, p3), d1)
+            s19 = ptx_f(ptx_cs(s18), f_sd0)
+            s20 = ptx_f(ptx_cs(s19), fd1)
+            s21 = ptx_f(ptx_cs(s20), d1)
+            (s22, p4) = ps_pos(s21)
+            (s23, p5) = emit_str(s22, p4, ";\n    fma.rn.f32 ")
+            s24 = ptx_f(ps_end(s23, p5), d2)
+            s25 = ptx_f(ptx_cs(s24), f_sd1)
+            s26 = ptx_f(ptx_cs(s25), fd2)
+            s27 = ptx_f(ptx_cs(s26), d2)
+            (s28, p6) = ps_pos(s27)
+            (s29, p7) = emit_str(s28, p6, ";\n    fma.rn.f32 ")
+            s30 = ptx_f(ps_end(s29, p7), d3)
+            s31 = ptx_f(ptx_cs(s30), f_sd1)
+            s32 = ptx_f(ptx_cs(s31), fd3)
+            s33 = ptx_semi(ptx_f(ptx_cs(s32), d3))
+            inr((s33, mi, ni + 1, acc_rs, rd_d0, rd_d1, f_sd0, f_sd1, fr_rs))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn tc_epil_mxfp8_amax_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, mi, ni, acc_rs, f_am0, f_am1, f_t) = s
+    match ni < 4 {
+        left(_) => {
+            di = (mi * 4 + ni) * 4
+            (s0, d0) = rpool_get(st, acc_rs + di)
+            (s1, d1) = rpool_get(s0, acc_rs + di + 1)
+            (s2, d2) = rpool_get(s1, acc_rs + di + 2)
+            (s3, d3) = rpool_get(s2, acc_rs + di + 3)
+            (s4, p0) = ps_pos(s3)
+            (s5, p1) = emit_str(s4, p0, "    abs.f32 ")
+            s6 = ptx_f(ps_end(s5, p1), f_t)
+            s7 = ptx_f(ptx_cs(s6), d0)
+            (s8, p2) = ps_pos(s7)
+            (s9, p3) = emit_str(s8, p2, ";\n    max.f32 ")
+            s10 = ptx_f(ps_end(s9, p3), f_am0)
+            s11 = ptx_f(ptx_cs(s10), f_am0)
+            s12 = ptx_f(ptx_cs(s11), f_t)
+            (s13, p4) = ps_pos(s12)
+            (s14, p5) = emit_str(s13, p4, ";\n    abs.f32 ")
+            s15 = ptx_f(ps_end(s14, p5), f_t)
+            s16 = ptx_f(ptx_cs(s15), d1)
+            (s17, p6) = ps_pos(s16)
+            (s18, p7) = emit_str(s17, p6, ";\n    max.f32 ")
+            s19 = ptx_f(ps_end(s18, p7), f_am0)
+            s20 = ptx_f(ptx_cs(s19), f_am0)
+            s21 = ptx_f(ptx_cs(s20), f_t)
+            (s22, p8) = ps_pos(s21)
+            (s23, p9) = emit_str(s22, p8, ";\n    abs.f32 ")
+            s24 = ptx_f(ps_end(s23, p9), f_t)
+            s25 = ptx_f(ptx_cs(s24), d2)
+            (s26, p10) = ps_pos(s25)
+            (s27, p11) = emit_str(s26, p10, ";\n    max.f32 ")
+            s28 = ptx_f(ps_end(s27, p11), f_am1)
+            s29 = ptx_f(ptx_cs(s28), f_am1)
+            s30 = ptx_f(ptx_cs(s29), f_t)
+            (s31, p12) = ps_pos(s30)
+            (s32, p13) = emit_str(s31, p12, ";\n    abs.f32 ")
+            s33 = ptx_f(ps_end(s32, p13), f_t)
+            s34 = ptx_f(ptx_cs(s33), d3)
+            (s35, p14) = ps_pos(s34)
+            (s36, p15) = emit_str(s35, p14, ";\n    max.f32 ")
+            s37 = ptx_f(ps_end(s36, p15), f_am1)
+            s38 = ptx_f(ptx_cs(s37), f_am1)
+            s39 = ptx_semi(ptx_f(ptx_cs(s38), f_t))
+            inr((s39, mi, ni + 1, acc_rs, f_am0, f_am1, f_t))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn tc_epil_mxfp8_st_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, mi, ni, acc_rs, rd_p0, rd_p1, f_inv0, f_inv1, fq0, fq1) = s
+    match ni < 4 {
+        left(_) => {
+            di = (mi * 4 + ni) * 4
+            off = ni * 8
+            (s0, d0) = rpool_get(st, acc_rs + di)
+            (s1, d1) = rpool_get(s0, acc_rs + di + 1)
+            (s2, d2) = rpool_get(s1, acc_rs + di + 2)
+            (s3, d3) = rpool_get(s2, acc_rs + di + 3)
+            (s4, p0) = ps_pos(s3)
+            (s5, p1) = emit_str(s4, p0, "    mul.f32 ")
+            s6 = ptx_f(ps_end(s5, p1), fq0)
+            s7 = ptx_f(ptx_cs(s6), d0)
+            s8 = ptx_f(ptx_cs(s7), f_inv0)
+            (s9, p2) = ps_pos(s8)
+            (s10, p3) = emit_str(s9, p2, ";\n    mul.f32 ")
+            s11 = ptx_f(ps_end(s10, p3), fq1)
+            s12 = ptx_f(ptx_cs(s11), d1)
+            s13 = ptx_f(ptx_cs(s12), f_inv0)
+            (s14, p4) = ps_pos(s13)
+            (s15, p5) = emit_str(s14, p4, ";\n    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+            s16 = ptx_f(ps_end(s15, p5), fq1)
+            s17 = ptx_f(ptx_cs(s16), fq0)
+            (s18, p6) = ps_pos(s17)
+            (s19, p7) = emit_str(s18, p6, ";\n    st.global.b16 [")
+            s20 = ptx_rd(ps_end(s19, p7), rd_p0)
+            s21 = ptx_dec(ptx_b(s20, '+'), off)
+            (s22, p8) = ps_pos(s21)
+            (s23, p9) = emit_str(s22, p8, "], %rs0;\n    mul.f32 ")
+            s24 = ptx_f(ps_end(s23, p9), fq0)
+            s25 = ptx_f(ptx_cs(s24), d2)
+            s26 = ptx_f(ptx_cs(s25), f_inv1)
+            (s27, p10) = ps_pos(s26)
+            (s28, p11) = emit_str(s27, p10, ";\n    mul.f32 ")
+            s29 = ptx_f(ps_end(s28, p11), fq1)
+            s30 = ptx_f(ptx_cs(s29), d3)
+            s31 = ptx_f(ptx_cs(s30), f_inv1)
+            (s32, p12) = ps_pos(s31)
+            (s33, p13) = emit_str(s32, p12, ";\n    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+            s34 = ptx_f(ps_end(s33, p13), fq1)
+            s35 = ptx_f(ptx_cs(s34), fq0)
+            (s36, p14) = ps_pos(s35)
+            (s37, p15) = emit_str(s36, p14, ";\n    st.global.b16 [")
+            s38 = ptx_rd(ps_end(s37, p15), rd_p1)
+            s39 = ptx_dec(ptx_b(s38, '+'), off)
+            (s40, p16) = ps_pos(s39)
+            (s41, p17) = emit_str(s40, p16, "], %rs0;\n")
+            inr((ps_end(s41, p17), mi, ni + 1, acc_rs, rd_p0, rd_p1, f_inv0, f_inv1, fq0, fq1))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn tc_epil_mxfp8_m_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, mi, m_dim, n_dim, r_rbase, r_cbase, rd_c, acc_rs) = s
+    match mi < 2 {
+        left(_) => {
+            (s0, r_tn) = load_buf(st, 69)
+            (s1, r_warp) = load_buf(s0, 71)
+            (s2, r_tidx) = load_buf(s1, 73)
+            (s3, has_res) = load_buf(s2, 56)
+            (s4, rr0) = ptx_alloc_r(s3)
+            (s5, rr1) = ptx_alloc_r(s4)
+            (s6, r_sfo) = ptx_alloc_r(s5)
+            (s7, r_ch) = ptx_alloc_r(s6)
+            (s8, rdp0) = ptx_alloc_rd(s7)
+            (s9, rdp1) = ptx_alloc_rd(s8)
+            (s10, rdt0) = ptx_alloc_rd(s9)
+            (s11, rdt1) = ptx_alloc_rd(s10)
+            (s12, rd_sfo) = ptx_alloc_rd(s11)
+            (s13, rd_sfc0) = ptx_alloc_rd(s12)
+
+            (s14, p0) = ps_pos(s13)
+            (s15, p1) = emit_str(s14, p0, "    add.u32 ")
+            s16 = ptx_r(ps_end(s15, p1), rr0)
+            s17 = ptx_r(ptx_cs(s16), r_rbase)
+            s18 = ptx_dec(ptx_cs(s17), mi * 16)
+            (s19, p2) = ps_pos(s18)
+            (s20, p3) = emit_str(s19, p2, ";\n    add.u32 ")
+            s21 = ptx_r(ps_end(s20, p3), rr1)
+            s22 = ptx_r(ptx_cs(s21), rr0)
+            (s23, p4) = ps_pos(s22)
+            (s24, p5) = emit_str(s23, p4, ", 8;\n    and.b32 ")
+            s25 = ptx_r(ps_end(s24, p5), r_ch)
+            s26 = ptx_r(ptx_cs(s25), r_warp)
+            (s27, p6) = ps_pos(s26)
+            (s28, p7) = emit_str(s27, p6, ", 1;\n    mad.lo.u32 ")
+            s29 = ptx_r(ps_end(s28, p7), r_sfo)
+            s30 = ptx_r(ptx_cs(s29), r_tn)
+            s31 = ptx_dec(ptx_cs(s30), m_dim)
+            s32 = ptx_r(ptx_cs(s31), rr0)
+            (s33, p8) = ps_pos(s32)
+            (s34, p9) = emit_str(s33, p8, ";\n    shl.b32 ")
+            s35 = ptx_r(ps_end(s34, p9), r_sfo)
+            s36 = ptx_r(ptx_cs(s35), r_sfo)
+            (s37, p10) = ps_pos(s36)
+            (s38, p11) = emit_str(s37, p10, ", 1;\n    add.u32 ")
+            s39 = ptx_r(ps_end(s38, p11), r_sfo)
+            s40 = ptx_r(ptx_cs(s39), r_sfo)
+            s41 = ptx_r(ptx_cs(s40), r_ch)
+            (s42, p12) = ps_pos(s41)
+            (s43, p13) = emit_str(s42, p12, ";\n    cvt.u64.u32 ")
+            s44 = ptx_rd(ps_end(s43, p13), rd_sfo)
+            s45 = ptx_r(ptx_cs(s44), r_sfo)
+            (s46, p14) = ps_pos(s45)
+            (s47, p15) = emit_str(s46, p14, ";\n    add.u64 ")
+            s48 = ptx_rd(ps_end(s47, p15), rd_sfo)
+            s49 = ptx_rd(ptx_cs(s48), rd_sfo)
+            s50 = ptx_dec(ptx_cs(s49), m_dim * n_dim)
+            (s51, p16) = ps_pos(s50)
+            (s52, p17) = emit_str(s51, p16, ";\n    add.u64 ")
+            s53 = ptx_rd(ps_end(s52, p17), rd_sfc0)
+            s54 = ptx_rd(ptx_cs(s53), rd_c)
+            s55 = ptx_rd(ptx_cs(s54), rd_sfo)
+            (s56, p18) = ps_pos(s55)
+            (s57, p19) = emit_str(s56, p18, ";\n    mad.lo.u32 ")
+            s58 = ptx_r(ps_end(s57, p19), rr0)
+            s59 = ptx_r(ptx_cs(s58), rr0)
+            s60 = ptx_dec(ptx_cs(s59), n_dim)
+            s61 = ptx_r(ptx_cs(s60), r_cbase)
+            (s62, p20) = ps_pos(s61)
+            (s63, p21) = emit_str(s62, p20, ";\n    cvt.u64.u32 ")
+            s64 = ptx_rd(ps_end(s63, p21), rdt0)
+            s65 = ptx_r(ptx_cs(s64), rr0)
+            (s66, p22) = ps_pos(s65)
+            (s67, p23) = emit_str(s66, p22, ";\n    add.u64 ")
+            s68 = ptx_rd(ps_end(s67, p23), rdp0)
+            s69 = ptx_rd(ptx_cs(s68), rd_c)
+            s70 = ptx_rd(ptx_cs(s69), rdt0)
+            (s71, p24) = ps_pos(s70)
+            (s72, p25) = emit_str(s71, p24, ";\n    mad.lo.u32 ")
+            s73 = ptx_r(ps_end(s72, p25), rr1)
+            s74 = ptx_r(ptx_cs(s73), rr1)
+            s75 = ptx_dec(ptx_cs(s74), n_dim)
+            s76 = ptx_r(ptx_cs(s75), r_cbase)
+            (s77, p26) = ps_pos(s76)
+            (s78, p27) = emit_str(s77, p26, ";\n    cvt.u64.u32 ")
+            s79 = ptx_rd(ps_end(s78, p27), rdt1)
+            s80 = ptx_r(ptx_cs(s79), rr1)
+            (s81, p28) = ps_pos(s80)
+            (s82, p29) = emit_str(s81, p28, ";\n    add.u64 ")
+            s83 = ptx_rd(ps_end(s82, p29), rdp1)
+            s84 = ptx_rd(ptx_cs(s83), rd_c)
+            s85 = ptx_semi(ptx_rd(ptx_cs(s84), rdt1))
+
+            // Optional fused MXFP8 scaled residual add (`C += res_scale * D`)
+            s86 = match has_res == 1 {
+                left(_) => {
+                    (u0, is_one) = load_buf(s85, 57)
+                    (u1, rd_d) = load_buf(u0, 58)
+                    (u2, f_rs) = load_buf(u1, 59)
+                    (u3, rd_d0) = ptx_alloc_rd(u2)
+                    (u4, rd_d1) = ptx_alloc_rd(u3)
+                    (u5, rd_sfd0) = ptx_alloc_rd(u4)
+                    (u6, r_ds0) = ptx_alloc_r(u5)
+                    (u7, r_ds1) = ptx_alloc_r(u6)
+                    (u8, f_sd0) = ptx_alloc_f(u7)
+                    (u9, f_sd1) = ptx_alloc_f(u8)
+                    (u10, fr_rs) = ptx_rpool_alloc(u9, 4)
+                    u11 = loop(emit_alloc_fregs_step, (u10, 0, 4, fr_rs))
+                    (u12, q0) = ps_pos(u11)
+                    (u13, q1) = emit_str(u12, q0, "    add.u64 ")
+                    u14 = ptx_rd(ps_end(u13, q1), rd_d0)
+                    u15 = ptx_rd(ptx_cs(u14), rd_d)
+                    u16 = ptx_rd(ptx_cs(u15), rdt0)
+                    (u17, q2) = ps_pos(u16)
+                    (u18, q3) = emit_str(u17, q2, ";\n    add.u64 ")
+                    u19 = ptx_rd(ps_end(u18, q3), rd_d1)
+                    u20 = ptx_rd(ptx_cs(u19), rd_d)
+                    u21 = ptx_rd(ptx_cs(u20), rdt1)
+                    (u22, q4) = ps_pos(u21)
+                    (u23, q5) = emit_str(u22, q4, ";\n    add.u64 ")
+                    u24 = ptx_rd(ps_end(u23, q5), rd_sfd0)
+                    u25 = ptx_rd(ptx_cs(u24), rd_d)
+                    u26 = ptx_rd(ptx_cs(u25), rd_sfo)
+                    (u27, q6) = ps_pos(u26)
+                    (u28, q7) = emit_str(u27, q6, ";\n    ld.global.u8 ")
+                    u29 = ptx_r(ps_end(u28, q7), r_ds0)
+                    (u30, q8) = ps_pos(u29)
+                    (u31, q9) = emit_str(u30, q8, ", [")
+                    u32 = ptx_rd(ps_end(u31, q9), rd_sfd0)
+                    (u33, q10) = ps_pos(u32)
+                    (u34, q11) = emit_str(u33, q10, "+0];\n    ld.global.u8 ")
+                    u35 = ptx_r(ps_end(u34, q11), r_ds1)
+                    (u36, q12) = ps_pos(u35)
+                    (u37, q13) = emit_str(u36, q12, ", [")
+                    u38 = ptx_rd(ps_end(u37, q13), rd_sfd0)
+                    (u39, q14) = ps_pos(u38)
+                    (u40, q15) = emit_str(u39, q14, "+16];\n")
+                    u41 = emit_mxfp8_ue8m0_to_f32(ps_end(u40, q15), r_ds0, f_sd0)
+                    u42 = emit_mxfp8_ue8m0_to_f32(u41, r_ds1, f_sd1)
+                    u43 = match is_one == 1 {
+                        left(_) => u42,
+                        right(_) => {
+                            (v0, z0) = ps_pos(u42)
+                            (v1, z1) = emit_str(v0, z0, "    mul.f32 ")
+                            v2 = ptx_f(ps_end(v1, z1), f_sd0)
+                            v3 = ptx_f(ptx_cs(v2), f_sd0)
+                            v4 = ptx_f(ptx_cs(v3), f_rs)
+                            (v5, z2) = ps_pos(v4)
+                            (v6, z3) = emit_str(v5, z2, ";\n    mul.f32 ")
+                            v7 = ptx_f(ps_end(v6, z3), f_sd1)
+                            v8 = ptx_f(ptx_cs(v7), f_sd1)
+                            ptx_semi(ptx_f(ptx_cs(v8), f_rs))
+                        }
+                    }
+                    loop(tc_epil_mxfp8_res_n_step, (u43, mi, 0, acc_rs, rd_d0, rd_d1, f_sd0, f_sd1, fr_rs))
+                },
+                right(_) => s85
+            }
+
+            (s87, f_am0) = ptx_alloc_f(s86)
+            (s88, f_am1) = ptx_alloc_f(s87)
+            (s89, f_t) = ptx_alloc_f(s88)
+            (s90, f_inv0) = ptx_alloc_f(s89)
+            (s91, f_inv1) = ptx_alloc_f(s90)
+            (s92, r_sf0) = ptx_alloc_r(s91)
+            (s93, r_sf1) = ptx_alloc_r(s92)
+            (s94, p_t0) = ptx_alloc_p(s93)
+            (s95, p30) = ps_pos(s94)
+            (s96, p31) = emit_str(s95, p30, "    mov.f32 ")
+            s97 = ptx_f(ps_end(s96, p31), f_am0)
+            (s98, p32) = ps_pos(s97)
+            (s99, p33) = emit_str(s98, p32, ", 0f00000000;\n    mov.f32 ")
+            s100 = ptx_f(ps_end(s99, p33), f_am1)
+            (s101, p34) = ps_pos(s100)
+            (s102, p35) = emit_str(s101, p34, ", 0f00000000;\n")
+            s103 = loop(tc_epil_mxfp8_amax_n_step, (ps_end(s102, p35), mi, 0, acc_rs, f_am0, f_am1, f_t))
+            s104 = emit_mxfp8_bfly_max_range(s103, f_am0, 2, 1)
+            s105 = emit_mxfp8_bfly_max_range(s104, f_am1, 2, 1)
+            s106 = emit_mxfp8_sf_and_inv(s105, f_am0, r_sf0, f_inv0)
+            s107 = emit_mxfp8_sf_and_inv(s106, f_am1, r_sf1, f_inv1)
+            s108 = loop(tc_epil_mxfp8_st_n_step, (s107, mi, 0, acc_rs, rdp0, rdp1, f_inv0, f_inv1, f_am0, f_am1))
+            (s109, p36) = ps_pos(s108)
+            (s110, p37) = emit_str(s109, p36, "    setp.eq.u32 ")
+            s111 = ptx_p(ps_end(s110, p37), p_t0)
+            s112 = ptx_r(ptx_cs(s111), r_tidx)
+            (s113, p38) = ps_pos(s112)
+            (s114, p39) = emit_str(s113, p38, ", 0;\n    @")
+            s115 = ptx_p(ps_end(s114, p39), p_t0)
+            (s116, p40) = ps_pos(s115)
+            (s117, p41) = emit_str(s116, p40, " st.global.u8 [")
+            s118 = ptx_rd(ps_end(s117, p41), rd_sfc0)
+            (s119, p42) = ps_pos(s118)
+            (s120, p43) = emit_str(s119, p42, "+0], ")
+            s121 = ptx_r(ps_end(s120, p43), r_sf0)
+            (s122, p44) = ps_pos(s121)
+            (s123, p45) = emit_str(s122, p44, ";\n    @")
+            s124 = ptx_p(ps_end(s123, p45), p_t0)
+            (s125, p46) = ps_pos(s124)
+            (s126, p47) = emit_str(s125, p46, " st.global.u8 [")
+            s127 = ptx_rd(ps_end(s126, p47), rd_sfc0)
+            (s128, p48) = ps_pos(s127)
+            (s129, p49) = emit_str(s128, p48, "+16], ")
+            s130 = ptx_semi(ptx_r(ps_end(s129, p49), r_sf1))
+            inr((s130, mi + 1, m_dim, n_dim, r_rbase, r_cbase, rd_c, acc_rs))
+        },
+        right(_) => inl(st)
+    }
+}
+
+// Zero-smem 3-shfl (`xor 16, 8, 4`) Coalesced-SF MXFP8 SYRK Mirror (`tm < tn`)!
+fn emit_mxfp8_syrk_st2(st: Buf, rd_m: Bits, off0: Bits, off1: Bits, va: Bits, vb: Bits, f_inv: Bits, fq0: Bits, fq1: Bits, r_pk: Bits) -> Buf {
+    (s0, p0) = ps_pos(st)
+    (s1, p1) = emit_str(s0, p0, "    mul.f32 ")
+    s2 = ptx_f(ps_end(s1, p1), fq0)
+    s3 = ptx_f(ptx_cs(s2), va)
+    s4 = ptx_f(ptx_cs(s3), f_inv)
+    (s5, p2) = ps_pos(s4)
+    (s6, p3) = emit_str(s5, p2, ";\n    mul.f32 ")
+    s7 = ptx_f(ps_end(s6, p3), fq1)
+    s8 = ptx_f(ptx_cs(s7), vb)
+    s9 = ptx_f(ptx_cs(s8), f_inv)
+    (s10, p4) = ps_pos(s9)
+    (s11, p5) = emit_str(s10, p4, ";\n    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+    s12 = ptx_f(ps_end(s11, p5), fq1)
+    s13 = ptx_f(ptx_cs(s12), fq0)
+    (s14, p6) = ps_pos(s13)
+    (s15, p7) = emit_str(s14, p6, ";\n    cvt.u32.u16 ")
+    s16 = ptx_r(ps_end(s15, p7), r_pk)
+    (s17, p8) = ps_pos(s16)
+    (s18, p9) = emit_str(s17, p8, ", %rs0;\n    st.global.u8 [")
+    s19 = ptx_rd(ps_end(s18, p9), rd_m)
+    s20 = ptx_dec(ptx_b(s19, '+'), off0)
+    (s21, p10) = ps_pos(s20)
+    (s22, p11) = emit_str(s21, p10, "], ")
+    s23 = ptx_r(ps_end(s22, p11), r_pk)
+    (s24, p12) = ps_pos(s23)
+    (s25, p13) = emit_str(s24, p12, ";\n    shr.u32 ")
+    s26 = ptx_r(ps_end(s25, p13), r_pk)
+    s27 = ptx_r(ptx_cs(s26), r_pk)
+    (s28, p14) = ps_pos(s27)
+    (s29, p15) = emit_str(s28, p14, ", 8;\n    st.global.u8 [")
+    s30 = ptx_rd(ps_end(s29, p15), rd_m)
+    s31 = ptx_dec(ptx_b(s30, '+'), off1)
+    (s32, p16) = ps_pos(s31)
+    (s33, p17) = emit_str(s32, p16, "], ")
+    ptx_semi(ptx_r(ps_end(s33, p17), r_pk))
+}
+
+fn emit_abs_max4(st: Buf, f_am: Bits, f_t: Bits, v0: Bits, v1: Bits, v2: Bits, v3: Bits) -> Buf {
+    (s0, p0) = ps_pos(st)
+    (s1, p1) = emit_str(s0, p0, "    abs.f32 ")
+    s2 = ptx_f(ps_end(s1, p1), f_am)
+    s3 = ptx_f(ptx_cs(s2), v0)
+    (s4, p2) = ps_pos(s3)
+    (s5, p3) = emit_str(s4, p2, ";\n    abs.f32 ")
+    s6 = ptx_f(ps_end(s5, p3), f_t)
+    s7 = ptx_f(ptx_cs(s6), v1)
+    (s8, p4) = ps_pos(s7)
+    (s9, p5) = emit_str(s8, p4, ";\n    max.f32 ")
+    s10 = ptx_f(ps_end(s9, p5), f_am)
+    s11 = ptx_f(ptx_cs(s10), f_am)
+    s12 = ptx_f(ptx_cs(s11), f_t)
+    (s13, p6) = ps_pos(s12)
+    (s14, p7) = emit_str(s13, p6, ";\n    abs.f32 ")
+    s15 = ptx_f(ps_end(s14, p7), f_t)
+    s16 = ptx_f(ptx_cs(s15), v2)
+    (s17, p8) = ps_pos(s16)
+    (s18, p9) = emit_str(s17, p8, ";\n    max.f32 ")
+    s19 = ptx_f(ps_end(s18, p9), f_am)
+    s20 = ptx_f(ptx_cs(s19), f_am)
+    s21 = ptx_f(ptx_cs(s20), f_t)
+    (s22, p10) = ps_pos(s21)
+    (s23, p11) = emit_str(s22, p10, ";\n    abs.f32 ")
+    s24 = ptx_f(ps_end(s23, p11), f_t)
+    s25 = ptx_f(ptx_cs(s24), v3)
+    (s26, p12) = ps_pos(s25)
+    (s27, p13) = emit_str(s26, p12, ";\n    max.f32 ")
+    s28 = ptx_f(ps_end(s27, p13), f_am)
+    s29 = ptx_f(ptx_cs(s28), f_am)
+    ptx_semi(ptx_f(ptx_cs(s29), f_t))
+}
+
+fn tc_syrk_mxfp8_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, ni, n_dim, r_rbase, r_cbase, r_mc, r_idx, rd_c, rd_m0, acc_rs) = s
+    match ni < 4 {
+        left(_) => {
+            (s0, r_tm) = load_buf(st, 70)
+            (s1, r_warp) = load_buf(s0, 71)
+            (s2, r_grp) = load_buf(s1, 72)
+            (s3, r_pack) = load_buf(s2, 46)
+            d0_i = ni * 4
+            d1_i = (4 + ni) * 4
+            (s4, a0) = rpool_get(s3, acc_rs + d0_i)
+            (s5, a1) = rpool_get(s4, acc_rs + d0_i + 1)
+            (s6, a2) = rpool_get(s5, acc_rs + d0_i + 2)
+            (s7, a3) = rpool_get(s6, acc_rs + d0_i + 3)
+            (s8, b0) = rpool_get(s7, acc_rs + d1_i)
+            (s9, b1) = rpool_get(s8, acc_rs + d1_i + 1)
+            (s10, b2) = rpool_get(s9, acc_rs + d1_i + 2)
+            (s11, b3) = rpool_get(s10, acc_rs + d1_i + 3)
+
+            (s12, f_am0) = ptx_alloc_f(s11)
+            (s13, f_am1) = ptx_alloc_f(s12)
+            (s14, f_t) = ptx_alloc_f(s13)
+            (s15, f_inv0) = ptx_alloc_f(s14)
+            (s16, f_inv1) = ptx_alloc_f(s15)
+            (s17, r_sf0) = ptx_alloc_r(s16)
+            (s18, r_sf1) = ptx_alloc_r(s17)
+            (s19, r_mh) = ptx_alloc_r(s18)
+            (s20, rd_m1) = ptx_alloc_rd(s19)
+            (s21, rd_mt) = ptx_alloc_rd(s20)
+            (s22, rd_sfm) = ptx_alloc_rd(s21)
+            (s23, p_g0) = ptx_alloc_p(s22)
+
+            s24 = emit_abs_max4(s23, f_am0, f_t, a0, a2, b0, b2)
+            s25 = emit_abs_max4(s24, f_am1, f_t, a1, a3, b1, b3)
+            s26 = emit_mxfp8_bfly_max_range(s25, f_am0, 16, 4)
+            s27 = emit_mxfp8_bfly_max_range(s26, f_am1, 16, 4)
+            s28 = emit_mxfp8_sf_and_inv(s27, f_am0, r_sf0, f_inv0)
+            s29 = emit_mxfp8_sf_and_inv(s28, f_am1, r_sf1, f_inv1)
+
+            (s30, p0) = ps_pos(s29)
+            (s31, p1) = emit_str(s30, p0, "    add.u32 ")
+            s32 = ptx_r(ps_end(s31, p1), r_mc)
+            s33 = ptx_r(ptx_cs(s32), r_cbase)
+            s34 = ptx_dec(ptx_cs(s33), ni * 8)
+            (s35, p2) = ps_pos(s34)
+            (s36, p3) = emit_str(s35, p2, ";\n    mad.lo.u32 ")
+            s37 = ptx_r(ps_end(s36, p3), r_idx)
+            s38 = ptx_r(ptx_cs(s37), r_mc)
+            s39 = ptx_dec(ptx_cs(s38), n_dim)
+            s40 = ptx_r(ptx_cs(s39), r_rbase)
+            (s41, p4) = ps_pos(s40)
+            (s42, p5) = emit_str(s41, p4, ";\n    cvt.u64.u32 ")
+            s43 = ptx_rd(ps_end(s42, p5), rd_mt)
+            s44 = ptx_r(ptx_cs(s43), r_idx)
+            (s45, p6) = ps_pos(s44)
+            (s46, p7) = emit_str(s45, p6, ";\n    add.u64 ")
+            s47 = ptx_rd(ps_end(s46, p7), rd_m0)
+            s48 = ptx_rd(ptx_cs(s47), rd_c)
+            s49 = ptx_rd(ptx_cs(s48), rd_mt)
+            (s50, p8) = ps_pos(s49)
+            (s51, p9) = emit_str(s50, p8, ";\n    add.u64 ")
+            s52 = ptx_rd(ps_end(s51, p9), rd_m1)
+            s53 = ptx_rd(ptx_cs(s52), rd_m0)
+            s54 = ptx_semi(ptx_dec(ptx_cs(s53), n_dim))
+
+            s55 = emit_mxfp8_syrk_st2(s54, rd_m0, 0, 8, a0, a2, f_inv0, f_am0, f_am1, r_pack)
+            s56 = emit_mxfp8_syrk_st2(s55, rd_m0, 16, 24, b0, b2, f_inv0, f_am0, f_am1, r_pack)
+            s57 = emit_mxfp8_syrk_st2(s56, rd_m1, 0, 8, a1, a3, f_inv1, f_am0, f_am1, r_pack)
+            s58 = emit_mxfp8_syrk_st2(s57, rd_m1, 16, 24, b1, b3, f_inv1, f_am0, f_am1, r_pack)
+
+            (s59, p10) = ps_pos(s58)
+            (s60, p11) = emit_str(s59, p10, "    shr.u32 ")
+            s61 = ptx_r(ps_end(s60, p11), r_mh)
+            s62 = ptx_r(ptx_cs(s61), r_warp)
+            (s63, p12) = ps_pos(s62)
+            (s64, p13) = emit_str(s63, p12, ", 1;\n    mad.lo.u32 ")
+            s65 = ptx_r(ps_end(s64, p13), r_idx)
+            s66 = ptx_r(ptx_cs(s65), r_tm)
+            s67 = ptx_dec(ptx_cs(s66), n_dim)
+            s68 = ptx_r(ptx_cs(s67), r_mc)
+            (s69, p14) = ps_pos(s68)
+            (s70, p15) = emit_str(s69, p14, ";\n    shl.b32 ")
+            s71 = ptx_r(ps_end(s70, p15), r_idx)
+            s72 = ptx_r(ptx_cs(s71), r_idx)
+            (s73, p16) = ps_pos(s72)
+            (s74, p17) = emit_str(s73, p16, ", 1;\n    add.u32 ")
+            s75 = ptx_r(ps_end(s74, p17), r_idx)
+            s76 = ptx_r(ptx_cs(s75), r_idx)
+            s77 = ptx_r(ptx_cs(s76), r_mh)
+            (s78, p18) = ps_pos(s77)
+            (s79, p19) = emit_str(s78, p18, ";\n    cvt.u64.u32 ")
+            s80 = ptx_rd(ps_end(s79, p19), rd_mt)
+            s81 = ptx_r(ptx_cs(s80), r_idx)
+            (s82, p20) = ps_pos(s81)
+            (s83, p21) = emit_str(s82, p20, ";\n    add.u64 ")
+            s84 = ptx_rd(ps_end(s83, p21), rd_sfm)
+            s85 = ptx_rd(ptx_cs(s84), rd_c)
+            s86 = ptx_dec(ptx_cs(s85), n_dim * n_dim)
+            (s87, p22) = ps_pos(s86)
+            (s88, p23) = emit_str(s87, p22, ";\n    add.u64 ")
+            s89 = ptx_rd(ps_end(s88, p23), rd_sfm)
+            s90 = ptx_rd(ptx_cs(s89), rd_sfm)
+            s91 = ptx_rd(ptx_cs(s90), rd_mt)
+            (s92, p24) = ps_pos(s91)
+            (s93, p25) = emit_str(s92, p24, ";\n    setp.eq.u32 ")
+            s94 = ptx_p(ps_end(s93, p25), p_g0)
+            s95 = ptx_r(ptx_cs(s94), r_grp)
+            (s96, p26) = ps_pos(s95)
+            (s97, p27) = emit_str(s96, p26, ", 0;\n    @")
+            s98 = ptx_p(ps_end(s97, p27), p_g0)
+            (s99, p28) = ps_pos(s98)
+            (s100, p29) = emit_str(s99, p28, " st.global.u8 [")
+            s101 = ptx_rd(ps_end(s100, p29), rd_sfm)
+            (s102, p30) = ps_pos(s101)
+            (s103, p31) = emit_str(s102, p30, "+0], ")
+            s104 = ptx_r(ps_end(s103, p31), r_sf0)
+            (s105, p32) = ps_pos(s104)
+            (s106, p33) = emit_str(s105, p32, ";\n    @")
+            s107 = ptx_p(ps_end(s106, p33), p_g0)
+            (s108, p34) = ps_pos(s107)
+            (s109, p35) = emit_str(s108, p34, " st.global.u8 [")
+            s110 = ptx_rd(ps_end(s109, p35), rd_sfm)
+            (s111, p36) = ps_pos(s110)
+            (s112, p37) = emit_str(s111, p36, "+2], ")
+            s113 = ptx_semi(ptx_r(ps_end(s112, p37), r_sf1))
+            inr((s113, ni + 1, n_dim, r_rbase, r_cbase, r_mc, r_idx, rd_c, rd_m0, acc_rs))
+        },
+        right(_) => inl(st)
+    }
+}
+
 fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, prec: Bits, is_syrk: Bits, has_res: Bits, res_scale_bits: Bits) -> Buf {
     eb = prec_eb(prec)
-    a_k_smem = match prec == 2 { left(_) => 1, right(_) => 1 - ta }
-    b_k_smem = match prec == 2 { left(_) => 1, right(_) => tb }
-    bk = match prec == 2 { left(_) => 64, right(_) => 32 }
+    a_k_smem = match 1 < prec { left(_) => 1, right(_) => 1 - ta }
+    b_k_smem = match 1 < prec { left(_) => 1, right(_) => tb }
+    bk = match 1 < prec { left(_) => 64, right(_) => 32 }
+    a_bstride = match prec == 3 { left(_) => (m * k * 33) / 32, right(_) => m * k * eb }
+    b_bstride = match prec == 3 { left(_) => (k * n * 33) / 32, right(_) => k * n * eb }
+    c_bstride = match prec == 3 { left(_) => (m * n * 33) / 32, right(_) => m * n * eb }
     tiles_n = n / 64
     tiles_mn = match is_syrk == 1 { left(_) => (tiles_n * (tiles_n + 1)) / 2, right(_) => ((m + 63) / 64) * tiles_n }
     is_one = match res_scale_bits == 4607182418800017408 { left(_) => 1, right(_) => 0 }
@@ -1172,7 +2266,7 @@ fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: B
     (s39, q3) = emit_str(s38, q2, ", [in_0];\n    mul.wide.u32 ")
     s40 = ptx_rd(ps_end(s39, q3), rd_bo)
     s41 = ptx_r(ptx_cs(s40), r_batch)
-    s42 = ptx_dec(ptx_cs(s41), m * k * eb)
+    s42 = ptx_dec(ptx_cs(s41), a_bstride)
     (s43, q4) = ps_pos(s42)
     (s44, q5) = emit_str(s43, q4, ";\n    add.u64 ")
     s45 = ptx_rd(ps_end(s44, q5), rd_a)
@@ -1190,7 +2284,7 @@ fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: B
             (u5, v3) = emit_str(u4, v2, ", [in_1];\n    mul.wide.u32 ")
             u6 = ptx_rd(ps_end(u5, v3), rd_bo)
             u7 = ptx_r(ptx_cs(u6), r_batch)
-            u8 = ptx_dec(ptx_cs(u7), k * n * eb)
+            u8 = ptx_dec(ptx_cs(u7), b_bstride)
             (u9, v4) = ps_pos(u8)
             (u10, v5) = emit_str(u9, v4, ";\n    add.u64 ")
             u11 = ptx_rd(ps_end(u10, v5), rb)
@@ -1206,7 +2300,7 @@ fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: B
     (s53, q9) = emit_str(s52, q8, ", [out_0];\n    mul.wide.u32 ")
     s54 = ptx_rd(ps_end(s53, q9), rd_bo)
     s55 = ptx_r(ptx_cs(s54), r_batch)
-    s56 = ptx_dec(ptx_cs(s55), m * n * eb)
+    s56 = ptx_dec(ptx_cs(s55), c_bstride)
     (s57, q10) = ps_pos(s56)
     (s58, q11) = emit_str(s57, q10, ";\n    add.u64 ")
     s59 = ptx_rd(ps_end(s58, q11), rd_c)
@@ -1448,24 +2542,275 @@ fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: B
     (s139, p_k) = ptx_alloc_p(s138)
     (s140, r_addr) = ptx_alloc_r(s139)
 
-    (s141, k0) = ps_pos(s140)
+    // Save warp/tile registers for MXFP8 epilogue & SYRK mirror
+    s140a = store_buf(s140, 69, r_tn)
+    s140b = store_buf(s140a, 70, r_tm)
+    s140c = store_buf(s140b, 71, r_warp)
+    s140d = store_buf(s140c, 72, r_grp)
+    s140e = store_buf(s140d, 73, r_tidx)
+
+    // MXFP8 scale-factor setup (`r_sfidx = grp + tidx*8`, coalesced global pointers `rd_sfa`/`rd_sfb`)
+    (s140f, r_sfa, r_sfb, r_sfidx, rd_sfa, rd_sfb) = match prec == 3 {
+        left(_) => {
+            (u0, rsfa) = ptx_alloc_r(s140e)
+            (u1, rsfb) = ptx_alloc_r(u0)
+            (u2, rsfidx) = ptx_alloc_r(u1)
+            (u3, rdsfa) = ptx_alloc_rd(u2)
+            (u4, rdsfb) = ptx_alloc_rd(u3)
+            u5 = store_buf(u4, 64, rsfa)
+            u6 = store_buf(u5, 65, rsfb)
+            (u7, mq0) = ps_pos(u6)
+            (u8, mq1) = emit_str(u7, mq0, "    shl.b32 ")
+            u9 = ptx_r(ps_end(u8, mq1), rsfidx)
+            u10 = ptx_r(ptx_cs(u9), r_tidx)
+            (u11, mq2) = ps_pos(u10)
+            (u12, mq3) = emit_str(u11, mq2, ", 3;\n    add.u32 ")
+            u13 = ptx_r(ps_end(u12, mq3), rsfidx)
+            u14 = ptx_r(ptx_cs(u13), rsfidx)
+            u15 = ptx_semi(ptx_r(ptx_cs(u14), r_grp))
+            u16 = match ta == 0 {
+                left(_) => {
+                    (v0, r_ar) = ptx_alloc_r(u15)
+                    (v1, rd_t) = ptx_alloc_rd(v0)
+                    (v2, z0) = ps_pos(v1)
+                    (v3, z1) = emit_str(v2, z0, "    add.u32 ")
+                    v4 = ptx_r(ps_end(v3, z1), r_ar)
+                    v5 = ptx_r(ptx_cs(v4), r_m0)
+                    v6 = ptx_r(ptx_cs(v5), r_wm)
+                    (v7, z2) = ps_pos(v6)
+                    (v8, z3) = emit_str(v7, z2, ";\n    add.u32 ")
+                    v9 = ptx_r(ps_end(v8, z3), r_ar)
+                    v10 = ptx_r(ptx_cs(v9), r_ar)
+                    v11 = ptx_semi(ptx_r(ptx_cs(v10), rsfidx))
+                    rm64 = m - (m / 64) * 64
+                    v12 = match rm64 == 0 {
+                        left(_) => v11,
+                        right(_) => {
+                            (mw0, mx0) = ps_pos(v11)
+                            (mw1, mx1) = emit_str(mw0, mx0, "    min.u32 ")
+                            mw2 = ptx_r(ps_end(mw1, mx1), r_ar)
+                            mw3 = ptx_r(ptx_cs(mw2), r_ar)
+                            ptx_semi(ptx_dec(ptx_cs(mw3), m - 1))
+                        }
+                    }
+                    (v13, z4) = ps_pos(v12)
+                    (v14, z5) = emit_str(v13, z4, "    shl.b32 ")
+                    v15 = ptx_r(ps_end(v14, z5), r_ar)
+                    v16 = ptx_r(ptx_cs(v15), r_ar)
+                    (v17, z6) = ps_pos(v16)
+                    (v18, z7) = emit_str(v17, z6, ", 1;\n    cvt.u64.u32 ")
+                    v19 = ptx_rd(ps_end(v18, z7), rd_t)
+                    v20 = ptx_r(ptx_cs(v19), r_ar)
+                    (v21, z8) = ps_pos(v20)
+                    (v22, z9) = emit_str(v21, z8, ";\n    add.u64 ")
+                    v23 = ptx_rd(ps_end(v22, z9), rdsfa)
+                    v24 = ptx_rd(ptx_cs(v23), rd_a)
+                    v25 = ptx_dec(ptx_cs(v24), m * k)
+                    (v26, z10) = ps_pos(v25)
+                    (v27, z11) = emit_str(v26, z10, ";\n    add.u64 ")
+                    v28 = ptx_rd(ps_end(v27, z11), rdsfa)
+                    v29 = ptx_rd(ptx_cs(v28), rdsfa)
+                    ptx_semi(ptx_rd(ptx_cs(v29), rd_t))
+                },
+                right(_) => u15
+            }
+            u17 = match tb == 1 {
+                left(_) => {
+                    (v0, r_bc) = ptx_alloc_r(u16)
+                    (v1, rd_t) = ptx_alloc_rd(v0)
+                    (v2, z0) = ps_pos(v1)
+                    (v3, z1) = emit_str(v2, z0, "    add.u32 ")
+                    v4 = ptx_r(ps_end(v3, z1), r_bc)
+                    v5 = ptx_r(ptx_cs(v4), r_n0)
+                    v6 = ptx_r(ptx_cs(v5), r_wn)
+                    (v7, z2) = ps_pos(v6)
+                    (v8, z3) = emit_str(v7, z2, ";\n    add.u32 ")
+                    v9 = ptx_r(ps_end(v8, z3), r_bc)
+                    v10 = ptx_r(ptx_cs(v9), r_bc)
+                    v11 = ptx_semi(ptx_r(ptx_cs(v10), rsfidx))
+                    rn64 = n - (n / 64) * 64
+                    v12 = match rn64 == 0 {
+                        left(_) => v11,
+                        right(_) => {
+                            (mw0, mx0) = ps_pos(v11)
+                            (mw1, mx1) = emit_str(mw0, mx0, "    min.u32 ")
+                            mw2 = ptx_r(ps_end(mw1, mx1), r_bc)
+                            mw3 = ptx_r(ptx_cs(mw2), r_bc)
+                            ptx_semi(ptx_dec(ptx_cs(mw3), n - 1))
+                        }
+                    }
+                    (v13, z4) = ps_pos(v12)
+                    (v14, z5) = emit_str(v13, z4, "    shl.b32 ")
+                    v15 = ptx_r(ps_end(v14, z5), r_bc)
+                    v16 = ptx_r(ptx_cs(v15), r_bc)
+                    (v17, z6) = ps_pos(v16)
+                    (v18, z7) = emit_str(v17, z6, ", 1;\n    cvt.u64.u32 ")
+                    v19 = ptx_rd(ps_end(v18, z7), rd_t)
+                    v20 = ptx_r(ptx_cs(v19), r_bc)
+                    (v21, z8) = ps_pos(v20)
+                    (v22, z9) = emit_str(v21, z8, ";\n    add.u64 ")
+                    v23 = ptx_rd(ps_end(v22, z9), rdsfb)
+                    v24 = ptx_rd(ptx_cs(v23), rd_b)
+                    v25 = ptx_dec(ptx_cs(v24), n * k)
+                    (v26, z10) = ps_pos(v25)
+                    (v27, z11) = emit_str(v26, z10, ";\n    add.u64 ")
+                    v28 = ptx_rd(ps_end(v27, z11), rdsfb)
+                    v29 = ptx_rd(ptx_cs(v28), rdsfb)
+                    ptx_semi(ptx_rd(ptx_cs(v29), rd_t))
+                },
+                right(_) => u16
+            }
+            (u17, rsfa, rsfb, rsfidx, rdsfa, rdsfb)
+        },
+        right(_) => (s140e, 0, 0, 0, 0, 0)
+    }
+
+    (s141, k0) = ps_pos(s140f)
     (s142, k1) = emit_str(s141, k0, "    mov.u32 ")
     s143 = ptx_r(ps_end(s142, k1), r_ko)
     (s144, k2) = ps_pos(s143)
     (s145, k3) = emit_str(s144, k2, ", 0;\nK_LOOP:\n")
 
-    s146 = match prec == 2 {
-        left(_) => emit_tc_fp8_tile_load(ps_end(s145, k3), rd_a, r_m0, r_ko, m, k, 1 - ta, 0, r_sbase),
-        right(_) => emit_tc_tile_load(ps_end(s145, k3), rd_a, r_m0, r_ko, m, k, 1 - ta, 0, r_sbase, prec)
+    s146 = match prec == 3 {
+        left(_) => match ta == 0 {
+            left(_) => {
+                u0 = emit_tc_fp8_tile_load(ps_end(s145, k3), rd_a, r_m0, r_ko, m, k, 1, 0, r_sbase)
+                (u1, mq0) = ps_pos(u0)
+                (u2, mq1) = emit_str(u1, mq0, "    ld.global.u16 ")
+                u3 = ptx_r(ps_end(u2, mq1), r_sfa)
+                (u4, mq2) = ps_pos(u3)
+                (u5, mq3) = emit_str(u4, mq2, ", [")
+                ptx_semi(ptx_b(ptx_rd(ps_end(u5, mq3), rd_sfa), ']'))
+            },
+            right(_) => emit_tc_mxfp8_mninner_tile_load(ps_end(s145, k3), rd_a, r_m0, r_ko, m, k, 0, 10240, r_sbase)
+        },
+        right(_) => match prec == 2 {
+            left(_) => emit_tc_fp8_tile_load(ps_end(s145, k3), rd_a, r_m0, r_ko, m, k, 1 - ta, 0, r_sbase),
+            right(_) => emit_tc_tile_load(ps_end(s145, k3), rd_a, r_m0, r_ko, m, k, 1 - ta, 0, r_sbase, prec)
+        }
     }
-    s147 = match prec == 2 {
-        left(_) => emit_tc_fp8_tile_load(s146, rd_b, r_n0, r_ko, n, k, tb, 5120, r_sbase),
-        right(_) => emit_tc_tile_load(s146, rd_b, r_n0, r_ko, n, k, tb, 5120, r_sbase, prec)
+    s146b = match prec == 3 {
+        left(_) => match ta == 1 {
+            left(_) => match tb == 0 {
+                left(_) => {
+                    (u0, mq0) = ps_pos(s146)
+                    (u1, mq1) = emit_str(u0, mq0, "    bar.sync 0;\n")
+                    ps_end(u1, mq1)
+                },
+                right(_) => s146
+            },
+            right(_) => s146
+        },
+        right(_) => s146
+    }
+    s147 = match prec == 3 {
+        left(_) => match tb == 1 {
+            left(_) => {
+                u0 = emit_tc_fp8_tile_load(s146b, rd_b, r_n0, r_ko, n, k, 1, 5120, r_sbase)
+                (u1, mq0) = ps_pos(u0)
+                (u2, mq1) = emit_str(u1, mq0, "    ld.global.u16 ")
+                u3 = ptx_r(ps_end(u2, mq1), r_sfb)
+                (u4, mq2) = ps_pos(u3)
+                (u5, mq3) = emit_str(u4, mq2, ", [")
+                ptx_semi(ptx_b(ptx_rd(ps_end(u5, mq3), rd_sfb), ']'))
+            },
+            right(_) => emit_tc_mxfp8_mninner_tile_load(s146b, rd_b, r_n0, r_ko, n, k, 5120, 10368, r_sbase)
+        },
+        right(_) => match prec == 2 {
+            left(_) => emit_tc_fp8_tile_load(s146b, rd_b, r_n0, r_ko, n, k, tb, 5120, r_sbase),
+            right(_) => emit_tc_tile_load(s146b, rd_b, r_n0, r_ko, n, k, tb, 5120, r_sbase, prec)
+        }
     }
     (s148, k4) = ps_pos(s147)
     (s149, k5) = emit_str(s148, k4, "    bar.sync 0;\n")
-    s150 = loop(tc_kstep_step, (ps_end(s149, k5), 0, 1 - a_k_smem, b_k_smem, r_la, r_lb, r_addr, a_rs, b_rs, acc_rs))
-    (s151, k6) = ps_pos(s150)
+    s149b = match prec == 3 {
+        left(_) => {
+            u0 = match ta == 1 {
+                left(_) => {
+                    (v0, mq0) = ps_pos(ps_end(s149, k5))
+                    (v1, mq1) = emit_str(v0, mq0, "    add.u32 ")
+                    v2 = ptx_r(ps_end(v1, mq1), r_addr)
+                    v3 = ptx_r(ptx_cs(v2), r_wm)
+                    v4 = ptx_r(ptx_cs(v3), r_sfidx)
+                    (v5, mq2) = ps_pos(v4)
+                    (v6, mq3) = emit_str(v5, mq2, ";\n    shl.b32 ")
+                    v7 = ptx_r(ps_end(v6, mq3), r_addr)
+                    v8 = ptx_r(ptx_cs(v7), r_addr)
+                    (v9, mq4) = ps_pos(v8)
+                    (v10, mq5) = emit_str(v9, mq4, ", 1;\n    add.u32 ")
+                    v11 = ptx_r(ps_end(v10, mq5), r_addr)
+                    v12 = ptx_r(ptx_cs(v11), r_addr)
+                    v13 = ptx_r(ptx_cs(v12), r_sbase)
+                    (v14, mq6) = ps_pos(v13)
+                    (v15, mq7) = emit_str(v14, mq6, ";\n    ld.shared.u16 ")
+                    v16 = ptx_r(ps_end(v15, mq7), r_sfa)
+                    (v17, mq8) = ps_pos(v16)
+                    (v18, mq9) = emit_str(v17, mq8, ", [")
+                    v19 = ptx_r(ps_end(v18, mq9), r_addr)
+                    (v20, mq10) = ps_pos(v19)
+                    (v21, mq11) = emit_str(v20, mq10, "+10240];\n")
+                    ps_end(v21, mq11)
+                },
+                right(_) => ps_end(s149, k5)
+            }
+            match tb == 0 {
+                left(_) => {
+                    (v0, mq0) = ps_pos(u0)
+                    (v1, mq1) = emit_str(v0, mq0, "    add.u32 ")
+                    v2 = ptx_r(ps_end(v1, mq1), r_addr)
+                    v3 = ptx_r(ptx_cs(v2), r_wn)
+                    v4 = ptx_r(ptx_cs(v3), r_sfidx)
+                    (v5, mq2) = ps_pos(v4)
+                    (v6, mq3) = emit_str(v5, mq2, ";\n    shl.b32 ")
+                    v7 = ptx_r(ps_end(v6, mq3), r_addr)
+                    v8 = ptx_r(ptx_cs(v7), r_addr)
+                    (v9, mq4) = ps_pos(v8)
+                    (v10, mq5) = emit_str(v9, mq4, ", 1;\n    add.u32 ")
+                    v11 = ptx_r(ps_end(v10, mq5), r_addr)
+                    v12 = ptx_r(ptx_cs(v11), r_addr)
+                    v13 = ptx_r(ptx_cs(v12), r_sbase)
+                    (v14, mq6) = ps_pos(v13)
+                    (v15, mq7) = emit_str(v14, mq6, ";\n    ld.shared.u16 ")
+                    v16 = ptx_r(ps_end(v15, mq7), r_sfb)
+                    (v17, mq8) = ps_pos(v16)
+                    (v18, mq9) = emit_str(v17, mq8, ", [")
+                    v19 = ptx_r(ps_end(v18, mq9), r_addr)
+                    (v20, mq10) = ps_pos(v19)
+                    (v21, mq11) = emit_str(v20, mq10, "+10368];\n")
+                    ps_end(v21, mq11)
+                },
+                right(_) => u0
+            }
+        },
+        right(_) => ps_end(s149, k5)
+    }
+    s150 = loop(tc_kstep_step, (s149b, 0, 1 - a_k_smem, b_k_smem, r_la, r_lb, r_addr, a_rs, b_rs, acc_rs))
+    s150b = match prec == 3 {
+        left(_) => {
+            u0 = match ta == 0 {
+                left(_) => {
+                    (v0, mq0) = ps_pos(s150)
+                    (v1, mq1) = emit_str(v0, mq0, "    add.u64 ")
+                    v2 = ptx_rd(ps_end(v1, mq1), rd_sfa)
+                    v3 = ptx_rd(ptx_cs(v2), rd_sfa)
+                    ptx_semi(ptx_dec(ptx_cs(v3), m * 2))
+                },
+                right(_) => s150
+            }
+            match tb == 1 {
+                left(_) => {
+                    (v0, mq0) = ps_pos(u0)
+                    (v1, mq1) = emit_str(v0, mq0, "    add.u64 ")
+                    v2 = ptx_rd(ps_end(v1, mq1), rd_sfb)
+                    v3 = ptx_rd(ptx_cs(v2), rd_sfb)
+                    ptx_semi(ptx_dec(ptx_cs(v3), n * 2))
+                },
+                right(_) => u0
+            }
+        },
+        right(_) => s150
+    }
+    (s151, k6) = ps_pos(s150b)
     (s152, k7) = emit_str(s151, k6, "    bar.sync 0;\n    add.u32 ")
     s153 = ptx_r(ps_end(s152, k7), r_ko)
     s154 = ptx_r(ptx_cs(s153), r_ko)
@@ -1544,7 +2889,10 @@ fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: B
         },
         right(_) => s195a
     }
-    s196 = loop(tc_epil_m_step, (s195, 0, n, r_rbase, r_cbase, rd_c, acc_rs, r_pack, prec))
+    s196 = match prec == 3 {
+        left(_) => loop(tc_epil_mxfp8_m_step, (s195, 0, m, n, r_rbase, r_cbase, rd_c, acc_rs)),
+        right(_) => loop(tc_epil_m_step, (s195, 0, n, r_rbase, r_cbase, rd_c, acc_rs, r_pack, prec))
+    }
 
     match is_syrk == 1 {
         left(_) => {
@@ -1565,7 +2913,10 @@ fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: B
             u14 = ptx_p(ps_end(u13, z3), pd)
             (u15, z4) = ps_pos(u14)
             (u16, z5) = emit_str(u15, z4, " bra EXIT;\n")
-            loop(tc_syrk_n_step, (ps_end(u16, z5), 0, n, r_rbase, r_cbase, r_mc, r_mr, r_idx, rd_c, rd_m0, rd_m1, rd_mt, acc_rs))
+            match prec == 3 {
+                left(_) => loop(tc_syrk_mxfp8_n_step, (ps_end(u16, z5), 0, n, r_rbase, r_cbase, r_mc, r_idx, rd_c, rd_m0, acc_rs)),
+                right(_) => loop(tc_syrk_n_step, (ps_end(u16, z5), 0, n, r_rbase, r_cbase, r_mc, r_mr, r_idx, rd_c, rd_m0, rd_m1, rd_mt, acc_rs))
+            }
         },
         right(_) => s196
     }
@@ -2222,6 +3573,17 @@ fn ob_params_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits,
 }
 
 fn emit_kernel_ptx_to_file(st: Buf, gid: Bits, name_off: Bits, name_len: Bits, arch_sm86: Bits, prec_bf16: Bits, out_path: Buf) -> (Buf, Bits) {
+    bad_sm86 = match 1 < prec_bf16 { left(_) => arch_sm86, right(_) => 0 }
+    match bad_sm86 == 1 {
+        left(_) => {
+            _ = free_buf(out_path)
+            (set_err(st, 82), 990082)
+        },
+        right(_) => emit_kernel_ptx_to_file_ok(st, gid, name_off, name_len, arch_sm86, prec_bf16, out_path)
+    }
+}
+
+fn emit_kernel_ptx_to_file_ok(st: Buf, gid: Bits, name_off: Bits, name_len: Bits, arch_sm86: Bits, prec_bf16: Bits, out_path: Buf) -> (Buf, Bits) {
     // Reset PTX body buffer & register counters
     s0 = store_buf(st, 3, 0)
     s1 = store_buf(s0, 32, 0)
@@ -2291,7 +3653,9 @@ fn emit_kernel_ptx_to_file(st: Buf, gid: Bits, name_off: Bits, name_len: Bits, a
             (t5, mb) = gl_get(t4, mi0 + 1)
             syrk = match ma == mb { left(_) => match m == n { left(_) => match ta == tb { left(_) => 0, right(_) => 1 }, right(_) => 0 }, right(_) => 0 }
             t6 = emit_matmul_tc_body(t5, m, n, k, ta, tb, prec_bf16, syrk)
-            (t6, 10240, syrk)
+            need_st = match ta == 1 { left(_) => 1, right(_) => match tb == 0 { left(_) => 1, right(_) => 0 } }
+            mm_smem = match prec_bf16 == 3 { left(_) => match need_st == 1 { left(_) => 13120, right(_) => 10240 }, right(_) => 10240 }
+            (t6, mm_smem, syrk)
         },
         right(_) => match is_tri == 1 {
             left(_) => {
@@ -2391,7 +3755,7 @@ fn emit_kernel_ptx_to_file(st: Buf, gid: Bits, name_off: Bits, name_len: Bits, a
     (ob8, q7) = emit_str(ob7, q6, "    .reg .pred %p<")
     (ob9, q8) = ob_dec(ob8, q7, max2(2, np))
     (ob10, q9) = emit_str(ob9, q8, ">;\n")
-    need_rs = match prec_bf16 == 2 { left(_) => 1, right(_) => is_syrk * prec_bf16 }
+    need_rs = match 1 < prec_bf16 { left(_) => 1, right(_) => is_syrk * prec_bf16 }
     (ob11, q10) = match need_rs == 1 {
         left(_) => {
             (t0, qq0) = emit_str(ob10, q9, "    .reg .b16 %rs<4>;\n")

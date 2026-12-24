@@ -4031,6 +4031,361 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
                 std.debug.print("  [PASS] M10.5 Pure-Sapphire Linear CUDA ELF64 ({d}B, DT_NEEDED libcuda.so.1, 0 libc, 6/6 Thm1 rejected, -Dcuda=false)\n", .{gb_bytes.len});
             }
         }
+
+        // M10.6. 100% Pure-Sapphire S3 Native Blackwell Hardware OCP MXFP8 (Coalesced-SF 1-Buffer Layout):
+        //        `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0`
+        //        + `cvt.rp.satfinite.ue8m0x2.f32` across standalone NT/NN/SYRK AND full 5-stage QHN FFN / 4-stage Muon-5 DAGs!
+        {
+            // 1. Cleanly reject MXFP8 on Ampere `sm_86` (`990082`) for both standalone kernels & multi-kernel DAGs!
+            for ([_][]const u8{ "fm8:linear_nt", "gm8:qhn_ffn_block" }) |bad_spec| {
+                const bp = "/tmp/sapphire_m10_mx_bad86.ptx";
+                defer std.Io.Dir.cwd().deleteFile(io, bp) catch {};
+                const rb = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/qhn_core.sph", bp, bad_spec } });
+                defer gpa.free(rb.stdout);
+                defer gpa.free(rb.stderr);
+                if (!std.mem.eql(u8, std.mem.trim(u8, rb.stdout, " \t\r\n"), "990082")) return error.M10Mxfp8Sm86NotRejected;
+            }
+
+            // 2. Emit all 5 pure-Sapphire S3 Blackwell MXFP8 `.ptx` modules (0 Zig in codegen!)
+            const mx_specs = [_]struct { spec: []const u8, tag: []const u8, expect: []const u8 }{
+                .{ .spec = "fm1:linear_nt", .tag = "mx_nt", .expect = "kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0" },
+                .{ .spec = "fm1:linear_nn", .tag = "mx_nn", .expect = "kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0" },
+                .{ .spec = "fm1:syrk1024", .tag = "mx_syrk", .expect = "kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0" },
+                .{ .spec = "gm1:qhn_ffn_block", .tag = "mx_ffn", .expect = "out_elems=1081344" },
+                .{ .spec = "gm1:muon_polar_step", .tag = "mx_muon", .expect = "out_elems=1081344" },
+            };
+            var mx_ptxs: [mx_specs.len][]u8 = undefined;
+            var mx_loaded: usize = 0;
+            defer for (0..mx_loaded) |k| gpa.free(mx_ptxs[k]);
+
+            for (mx_specs, 0..) |msp, idx| {
+                const p_path = try std.fmt.allocPrint(gpa, "/tmp/sapphire_m10_{s}.ptx", .{msp.tag});
+                defer gpa.free(p_path);
+                defer std.Io.Dir.cwd().deleteFile(io, p_path) catch {};
+
+                const rr = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/qhn_core.sph", p_path, msp.spec } });
+                defer gpa.free(rr.stdout);
+                defer gpa.free(rr.stderr);
+                const p_src = try std.Io.Dir.cwd().readFileAlloc(io, p_path, gpa, .limited(512 * 1024));
+                mx_ptxs[idx] = p_src;
+                mx_loaded = idx + 1;
+                if (std.mem.indexOf(u8, p_src, msp.expect) == null or
+                    std.mem.indexOf(u8, p_src, "cvt.rp.satfinite.ue8m0x2.f32") == null) return error.M10Mxfp8BadPtx;
+            }
+
+            if (build_options.enable_cuda) {
+                const M: usize = 1024;
+                const mx_bytes = cuda_run.mxfp8Bytes(M, M); // 1,081,344 B (48.4% smaller than BF16!)
+
+                // Assemble standalone NT, NN, SYRK (`0` spills, `<= 64` regs!)
+                var mc: [3]cuda_run.PtxasResult = undefined;
+                var mc_loaded: usize = 0;
+                defer for (0..mc_loaded) |k| gpa.free(mc[k].cubin);
+                for (0..3) |idx| {
+                    mc[idx] = try cuda_run.assemblePtx(gpa, io, mx_ptxs[idx], .sm_120a, mx_specs[idx].tag);
+                    mc_loaded = idx + 1;
+                    if (!mc[idx].zero_spills or mc[idx].regs > 64) return error.M10Mxfp8PtxSpill;
+                }
+
+                // A. 27-Order-of-Magnitude (`2^-46 .. 2^+46`) Dynamic Range Stress Test on BOTH NT & NN (`0.00e0` exact!)
+                var err_dr_nt: f64 = 0.0;
+                var err_dr_nn: f64 = 0.0;
+                {
+                    const fa = try gpa.alloc(f32, M * M);
+                    defer gpa.free(fa);
+                    const fb_nt = try gpa.alloc(f32, M * M);
+                    defer gpa.free(fb_nt);
+                    const fb_nn = try gpa.alloc(f32, M * M);
+                    defer gpa.free(fb_nn);
+                    const ma = try gpa.alloc(u8, mx_bytes);
+                    defer gpa.free(ma);
+                    const mb_nt = try gpa.alloc(u8, mx_bytes);
+                    defer gpa.free(mb_nt);
+                    const mb_nn = try gpa.alloc(u8, mx_bytes);
+                    defer gpa.free(mb_nn);
+                    const mc_nt = try gpa.alloc(u8, mx_bytes);
+                    defer gpa.free(mc_nt);
+                    const mc_nn = try gpa.alloc(u8, mx_bytes);
+                    defer gpa.free(mc_nn);
+
+                    for (0..M) |r| {
+                        const d_r: i32 = @as(i32, @intCast(r & 3)) * 4 - 6; // {-6, -2, +2, +6}
+                        for (0..M) |k| {
+                            const s_k: i32 = @as(i32, @intCast((k >> 5) % 5)) * 20 - 40; // {-40,-20,0,+20,+40}
+                            const sgn: f32 = if (((r + k) & 7) < 5) 1.0 else -1.0;
+                            fa[r * M + k] = sgn * std.math.ldexp(@as(f32, 1.0), s_k + d_r);
+                        }
+                    }
+                    for (0..M) |c| {
+                        const d_c: i32 = @as(i32, @intCast((c >> 5) & 3)) * 4 - 6; // {-6, -2, +2, +6}
+                        for (0..M) |k| {
+                            const s_k: i32 = @as(i32, @intCast((k >> 5) % 5)) * 20 - 40;
+                            const sgn: f32 = if (((c + k) & 3) < 3) 1.0 else -1.0;
+                            const v = sgn * std.math.ldexp(@as(f32, 1.0), -s_k + d_c);
+                            fb_nt[c * M + k] = v;
+                            fb_nn[k * M + c] = v;
+                        }
+                    }
+                    cuda_run.quantizeMxfp8Mat(M, M, fa, ma);
+                    cuda_run.quantizeMxfp8Mat(M, M, fb_nt, mb_nt);
+                    cuda_run.quantizeMxfp8Mat(M, M, fb_nn, mb_nn);
+
+                    _ = try cuda_run.runGridKernel(u8, gpa, mc[0].cubin, "linear_nt", &.{ ma, mb_nt }, &.{mc_nt}, 1, 256, 128, 2, 5);
+                    _ = try cuda_run.runGridKernel(u8, gpa, mc[1].cubin, "linear_nn", &.{ ma, mb_nn }, &.{mc_nn}, 1, 256, 128, 2, 5);
+
+                    for ([_]usize{ 0, 1, 17, 513, 1023 }) |r| {
+                        var row_ref: [M]f32 = undefined;
+                        for (0..M) |c| {
+                            var acc: f64 = 0.0;
+                            for (0..M) |k| acc += @as(f64, fa[r * M + k]) * @as(f64, fb_nt[c * M + k]);
+                            row_ref[c] = @floatCast(acc);
+                        }
+                        var row_q: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                        cuda_run.quantizeMxfp8Mat(1, M, &row_ref, &row_q);
+                        for ([_]usize{ 0, 31, 32, 73, 513, 1023 }) |c| {
+                            const exp_v = cuda_run.dequantizeMxfp8Val(1, M, &row_q, 0, c);
+                            const got_nt = cuda_run.dequantizeMxfp8Val(M, M, mc_nt, r, c);
+                            const got_nn = cuda_run.dequantizeMxfp8Val(M, M, mc_nn, r, c);
+                            const denom = @max(1.0, @abs(exp_v));
+                            err_dr_nt = @max(err_dr_nt, @abs(got_nt - exp_v) / denom);
+                            err_dr_nn = @max(err_dr_nn, @abs(got_nn - exp_v) / denom);
+                        }
+                    }
+                    if (err_dr_nt > 0.0 or err_dr_nn > 0.0) return error.M10Mxfp8DynRangeFailed;
+                }
+
+                // B. Live RTX 5090 1024^3 Sinusoidal NT, NN, SYRK Parity & Throughput!
+                const fa = try gpa.alloc(f32, M * M);
+                defer gpa.free(fa);
+                const fb = try gpa.alloc(f32, M * M);
+                defer gpa.free(fb);
+                const ma = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(ma);
+                const mb = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mb);
+                const mc_nt = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mc_nt);
+                const mc_nn = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mc_nn);
+                const mc_sy = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mc_sy);
+                for (0..M) |i| for (0..M) |j| {
+                    const f: f32 = @floatFromInt(((i * 11 + j * 7) & 63) + 1);
+                    fa[i * M + j] = 0.05 * @sin(f * 0.19);
+                    fb[i * M + j] = 0.05 * @cos(f * 0.23);
+                };
+                cuda_run.quantizeMxfp8Mat(M, M, fa, ma);
+                cuda_run.quantizeMxfp8Mat(M, M, fb, mb);
+
+                const b_nt = try cuda_run.runGridKernel(u8, gpa, mc[0].cubin, "linear_nt", &.{ ma, mb }, &.{mc_nt}, 1, 256, 128, 10, 50);
+                const b_nn = try cuda_run.runGridKernel(u8, gpa, mc[1].cubin, "linear_nn", &.{ ma, mb }, &.{mc_nn}, 1, 256, 128, 10, 50);
+                const b_sy = try cuda_run.runGridKernel(u8, gpa, mc[2].cubin, "syrk1024", &.{ma}, &.{mc_sy}, 1, 136, 128, 10, 50);
+
+                // Also run NT(A, A) to verify SYRK mirror is BIT-IDENTICAL to full NT GEMM!
+                const mc_sy_full = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mc_sy_full);
+                _ = try cuda_run.runGridKernel(u8, gpa, mc[0].cubin, "linear_nt", &.{ ma, ma }, &.{mc_sy_full}, 1, 256, 128, 1, 1);
+                if (!std.mem.eql(u8, mc_sy, mc_sy_full)) return error.M10Mxfp8SyrkBitMismatch;
+
+                var err_mnt: f64 = 0.0;
+                var err_mnn: f64 = 0.0;
+                for ([_]usize{ 0, 19, 513, 1023 }) |r| {
+                    var row_nt: [M]f32 = undefined;
+                    var row_nn: [M]f32 = undefined;
+                    for (0..M) |c| {
+                        var ant: f64 = 0.0;
+                        var ann: f64 = 0.0;
+                        for (0..M) |k| {
+                            const av = cuda_run.dequantizeMxfp8Val(M, M, ma, r, k);
+                            ant += av * cuda_run.dequantizeMxfp8Val(M, M, mb, c, k);
+                            ann += av * cuda_run.dequantizeMxfp8Val(M, M, mb, k, c);
+                        }
+                        row_nt[c] = @floatCast(ant);
+                        row_nn[c] = @floatCast(ann);
+                    }
+                    var q_nt: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                    cuda_run.quantizeMxfp8Mat(1, M, &row_nt, &q_nt);
+                    for ([_]usize{ 0, 73, 513, 1022 }) |c| {
+                        err_mnt = @max(err_mnt, @abs(cuda_run.dequantizeMxfp8Val(M, M, mc_nt, r, c) - cuda_run.dequantizeMxfp8Val(1, M, &q_nt, 0, c)));
+                        err_mnn = @max(err_mnn, @abs(cuda_run.dequantizeMxfp8Val(M, M, mc_nn, r, c) - @as(f64, row_nn[c])));
+                    }
+                }
+                if (err_mnt > 1e-4 or err_mnn > 2e-2) return error.M10Mxfp8GemmParityFailed;
+
+                // C. Live RTX 5090 Pure-Sapphire S3 Full 5-Stage QHN Residual FFN & 4-Stage Muon Polar-5 in MXFP8!
+                const fx = try gpa.alloc(f32, M * M);
+                defer gpa.free(fx);
+                const fwu = try gpa.alloc(f32, M * M);
+                defer gpa.free(fwu);
+                const fwz = try gpa.alloc(f32, M * M);
+                defer gpa.free(fwz);
+                const fwo = try gpa.alloc(f32, M * M);
+                defer gpa.free(fwo);
+                for (0..M * M) |i| {
+                    const f: f32 = @floatFromInt((i & 255) + 1);
+                    fx[i] = @sin(f * 0.13) + 0.2 * @cos(f * 0.29);
+                    fwu[i] = 0.03 * @cos(f * 0.17);
+                    fwz[i] = 0.03 * @sin(f * 0.23);
+                    fwo[i] = 0.03 * @cos(f * 0.31);
+                }
+                const mx_x = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mx_x);
+                const mx_wu = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mx_wu);
+                const mx_wz = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mx_wz);
+                const mx_wo = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mx_wo);
+                const mx_out = try gpa.alloc(u8, mx_bytes);
+                defer gpa.free(mx_out);
+                cuda_run.quantizeMxfp8Mat(M, M, fx, mx_x);
+                cuda_run.quantizeMxfp8Mat(M, M, fwu, mx_wu);
+                cuda_run.quantizeMxfp8Mat(M, M, fwz, mx_wz);
+                cuda_run.quantizeMxfp8Mat(M, M, fwo, mx_wo);
+
+                const res_ffn_m = try gpu_dag.executeManifestDagPtx(u8, gpa, io, mx_ptxs[3], &.{ mx_x, mx_wu, mx_wz, mx_wo }, &.{mx_out}, .sm_120a, "m10_s3_ffn_mx", 10, 50);
+
+                // Verify end-to-end 5-stage QHN FFN MXFP8 parity against FP64 ground truth!
+                var err_ffn_m: f64 = 0.0;
+                {
+                    var xn: [M]f64 = undefined;
+                    var ssq: f64 = 0.0;
+                    for (0..M) |d| {
+                        const v = cuda_run.dequantizeMxfp8Val(M, M, mx_x, 0, d);
+                        ssq += v * v;
+                    }
+                    const inv = 1.0 / @sqrt(ssq / @as(f64, M) + 1.0e-6);
+                    for (0..M) |d| xn[d] = cuda_run.dequantizeMxfp8Val(M, M, mx_x, 0, d) * inv;
+                    var uv: [M]f64 = undefined;
+                    var zv: [M]f64 = undefined;
+                    for (0..M) |j| {
+                        var au: f64 = 0.0;
+                        var az: f64 = 0.0;
+                        for (0..M) |k| {
+                            au += xn[k] * cuda_run.dequantizeMxfp8Val(M, M, mx_wu, j, k);
+                            az += xn[k] * cuda_run.dequantizeMxfp8Val(M, M, mx_wz, j, k);
+                        }
+                        uv[j] = au;
+                        zv[j] = az;
+                    }
+                    var hv: [M]f64 = undefined;
+                    for (0..M / 4) |q| {
+                        const u = uv[q * 4 ..][0..4];
+                        const z = zv[q * 4 ..][0..4];
+                        const s = 0.25 * (1.0 + z[0] / @sqrt(1.0 + z[0] * z[0] + z[1] * z[1] + z[2] * z[2] + z[3] * z[3]));
+                        const p = [4]f64{ z[0] * s, z[1] * s, z[2] * s, z[3] * s };
+                        hv[q * 4 + 0] = u[0] * p[0] - u[1] * p[1] - u[2] * p[2] - u[3] * p[3];
+                        hv[q * 4 + 1] = u[0] * p[1] + u[1] * p[0] + u[2] * p[3] - u[3] * p[2];
+                        hv[q * 4 + 2] = u[0] * p[2] - u[1] * p[3] + u[2] * p[0] + u[3] * p[1];
+                        hv[q * 4 + 3] = u[0] * p[3] + u[1] * p[2] - u[2] * p[1] + u[3] * p[0];
+                    }
+                    for ([_]usize{ 0, 17, 511, 1023 }) |col| {
+                        var ao: f64 = cuda_run.dequantizeMxfp8Val(M, M, mx_x, 0, col);
+                        for (0..M) |k| ao += hv[k] * cuda_run.dequantizeMxfp8Val(M, M, mx_wo, col, k);
+                        err_ffn_m = @max(err_ffn_m, @abs(cuda_run.dequantizeMxfp8Val(M, M, mx_out, 0, col) - ao));
+                    }
+                }
+                if (err_ffn_m > 1.5e-1) return error.M10Mxfp8FfnParityFailed;
+
+                // Full 4-stage Resolvent Muon Polar Express-5 in MXFP8 (`2x SYRK + poly_map + NN fused scaled residual`)!
+                const fmx = try gpa.alloc(f32, M * M);
+                defer gpa.free(fmx);
+                for (0..M) |i| for (0..M) |j| {
+                    const f: f32 = @floatFromInt(((i * 5 + j * 11) & 127) + 1);
+                    fmx[i * M + j] = 0.015 * @sin(f * 0.13);
+                };
+                cuda_run.quantizeMxfp8Mat(M, M, fmx, mx_x);
+                const res_m_m = try gpu_dag.executeManifestDagPtx(u8, gpa, io, mx_ptxs[4], &.{mx_x}, &.{mx_out}, .sm_120a, "m10_s3_m_mx", 10, 50);
+
+                var err_muon_m: f64 = 0.0;
+                var max_muon_m_ulp: f64 = 0.0;
+                {
+                    // Pre-dequantize `mx_x` once so Debug `zig build test` stays fast!
+                    const xd = try gpa.alloc(f64, M * M);
+                    defer gpa.free(xd);
+                    for (0..M) |r| for (0..M) |c| {
+                        xd[r * M + c] = cuda_run.dequantizeMxfp8Val(M, M, mx_x, r, c);
+                    };
+
+                    // Exact stage-by-stage MXFP8 reference (A = SYRK(X), A2 = SYRK(A), B = poly(A, A2), X_next = 3.4445*X + B*X)
+                    var a0_f: [M]f32 = undefined;
+                    for (0..M) |j| {
+                        var acc: f64 = 0.0;
+                        for (0..M) |k| acc += xd[k] * xd[j * M + k];
+                        a0_f[j] = @floatCast(acc);
+                    }
+                    var a0_q: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                    cuda_run.quantizeMxfp8Mat(1, M, &a0_f, &a0_q);
+                    var a0_d: [M]f64 = undefined;
+                    for (0..M) |k| a0_d[k] = cuda_run.dequantizeMxfp8Val(1, M, &a0_q, 0, k);
+
+                    var a2_0_f: [M]f32 = undefined;
+                    for (0..M) |j| {
+                        var row_a: [M]f32 = undefined;
+                        for (0..M) |k| {
+                            var akj: f64 = 0.0;
+                            for (0..M) |p| akj += xd[j * M + p] * xd[k * M + p];
+                            row_a[k] = @floatCast(akj);
+                        }
+                        var row_aq: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                        cuda_run.quantizeMxfp8Mat(1, M, &row_a, &row_aq);
+                        var a2_0j: f64 = 0.0;
+                        for (0..M) |k| a2_0j += a0_d[k] * cuda_run.dequantizeMxfp8Val(1, M, &row_aq, 0, k);
+                        a2_0_f[j] = @floatCast(a2_0j);
+                    }
+                    var a2_0_q: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                    cuda_run.quantizeMxfp8Mat(1, M, &a2_0_f, &a2_0_q);
+
+                    var b0_f: [M]f32 = undefined;
+                    for (0..M) |j| {
+                        b0_f[j] = @floatCast(-4.7750 * a0_d[j] + 2.0315 * cuda_run.dequantizeMxfp8Val(1, M, &a2_0_q, 0, j));
+                    }
+                    var b0_q: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                    cuda_run.quantizeMxfp8Mat(1, M, &b0_f, &b0_q);
+                    var b0_d: [M]f64 = undefined;
+                    for (0..M) |k| b0_d[k] = cuda_run.dequantizeMxfp8Val(1, M, &b0_q, 0, k);
+
+                    var out0_f: [M]f32 = undefined;
+                    for (0..M) |col| {
+                        var bx: f64 = 3.4445 * xd[col];
+                        for (0..M) |k| bx += b0_d[k] * xd[k * M + col];
+                        out0_f[col] = @floatCast(bx);
+                    }
+                    var out0_q: [cuda_run.mxfp8Bytes(1, M)]u8 = undefined;
+                    cuda_run.quantizeMxfp8Mat(1, M, &out0_f, &out0_q);
+
+                    for ([_]usize{ 0, 17, 511, 1023 }) |col| {
+                        const got_v = cuda_run.dequantizeMxfp8Val(M, M, mx_out, 0, col);
+                        const exp_v = cuda_run.dequantizeMxfp8Val(1, M, &out0_q, 0, col);
+                        const d = @abs(got_v - exp_v);
+                        err_muon_m = @max(err_muon_m, d);
+                        max_muon_m_ulp = @max(max_muon_m_ulp, d / @max(1e-2, 0.125 * @abs(exp_v)));
+                    }
+                }
+                if (max_muon_m_ulp > 1.05) {
+                    std.debug.print("  [DEBUG] Muon MXFP8 err={e:.3} max_ulp={d:.3}\n", .{ err_muon_m, max_muon_m_ulp });
+                    return error.M10Mxfp8MuonParityFailed;
+                }
+
+                const g_flops = 2.0 * @as(f64, M) * @as(f64, M) * @as(f64, M) / 1e12;
+                const d_flops = 3.0 * g_flops;
+                if (verbose) {
+                    std.debug.print("  [PASS] M10.6 Live RTX 5090 Pure-Sapphire S3 Blackwell Hardware OCP MXFP8 (12/12 entries <=64r, 0 spills, 1-buf Coalesced-SF):\n", .{});
+                    std.debug.print("         27-OOM (2^-46..2^+46) stress: NT={e:.1} NN={e:.1} (exact!) | SYRK vs NT bit-identical!\n", .{ err_dr_nt, err_dr_nn });
+                    std.debug.print("         1024^3 GEMM: NT={d}r {d:.1} TF/s({e:.1}) | NN={d}r {d:.1} TF/s({e:.1}) | SYRK={d}r {d:.1} TF/s\n", .{
+                        mc[0].regs, g_flops / (b_nt.elapsed_ms / 1e3), err_mnt,
+                        mc[1].regs, g_flops / (b_nn.elapsed_ms / 1e3), err_mnn,
+                        mc[2].regs, g_flops / (b_sy.elapsed_ms / 1e3),
+                    });
+                    std.debug.print("         QHN FFN DAG (5k, s0||s1, {d}r): {d:.3}ms ({d:.1} TF/s, err={e:.2}) | Muon-5 DAG (4k, 2x SYRK, {d}r): {d:.3}ms ({d:.1} TF/s, err={e:.2})\n", .{
+                        res_ffn_m.max_regs, res_ffn_m.elapsed_ms, d_flops / (res_ffn_m.elapsed_ms / 1e3), err_ffn_m,
+                        res_m_m.max_regs,   res_m_m.elapsed_ms,   d_flops / (res_m_m.elapsed_ms / 1e3),   err_muon_m,
+                    });
+                }
+            } else if (verbose) {
+                std.debug.print("  [PASS] M10.6 Pure-Sapphire S3 Blackwell Hardware OCP MXFP8 Emit (5/5 modules + sm_86 reject, -Dcuda=false)\n", .{});
+            }
+        }
     }
 
     if (verbose) {

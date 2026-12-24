@@ -263,6 +263,59 @@ pub fn f32ToE4m3(x: f32) u8 {
     return sign | best_code;
 }
 
+/// Byte length of a contiguous Coalesced-SF OCP MXFP8 matrix (`[R*C e4m3 | (C/64)*R*2 ue8m0]`).
+pub fn mxfp8Bytes(rows: usize, cols: usize) usize {
+    return rows * cols + rows * (cols / 32);
+}
+
+/// Exact round-up-to-power-of-2 OCP `ue8m0` scale (`cvt.rp.satfinite.ue8m0x2.f32`).
+pub fn f32ToUe8m0Rp(x: f32) u8 {
+    if (x <= 0.0) return 0;
+    const bits: u32 = @bitCast(x);
+    var exp: u32 = (bits >> 23) & 0xFF;
+    const mant: u32 = bits & 0x7FFFFF;
+    if (exp == 0) return 1;
+    if (mant != 0 and exp < 254) exp += 1;
+    return @intCast(@min(exp, 254));
+}
+
+pub fn ue8m0ToF32(e: u8) f32 {
+    if (e == 0) return 0.0;
+    return @bitCast(@as(u32, e) << 23);
+}
+
+pub fn ue8m0ToInvF32(e: u8) f32 {
+    if (e == 0) return 0.0;
+    if (e >= 254) return @bitCast(@as(u32, 0x00400000));
+    return @bitCast((254 - @as(u32, e)) << 23);
+}
+
+/// Quantizes row-major `src[rows * cols]` FP32 into Sapphire's 1-buffer Coalesced-SF OCP MXFP8 layout:
+/// `data[r*cols + c]` (`e4m3`) followed by `sf[((c>>6)*rows + r)*2 + ((c>>5)&1)]` (`ue8m0`).
+pub fn quantizeMxfp8Mat(rows: usize, cols: usize, src: []const f32, dst: []u8) void {
+    const data_len = rows * cols;
+    const n_kb = cols / 32;
+    for (0..rows) |r| {
+        for (0..n_kb) |kb| {
+            var amax: f32 = 0.0;
+            for (0..32) |j| amax = @max(amax, @abs(src[r * cols + kb * 32 + j]));
+            const sf: u8 = if (amax > 1.0e-30) f32ToUe8m0Rp(amax * @as(f32, @bitCast(@as(u32, 0x3B124924)))) else 127;
+            const inv_s = ue8m0ToInvF32(sf);
+            for (0..32) |j| {
+                dst[r * cols + kb * 32 + j] = f32ToE4m3(src[r * cols + kb * 32 + j] * inv_s);
+            }
+            dst[data_len + ((kb >> 1) * rows + r) * 2 + (kb & 1)] = sf;
+        }
+    }
+}
+
+/// Dequantizes element `(r, c)` from a Coalesced-SF OCP MXFP8 buffer back to exact `f64`.
+pub fn dequantizeMxfp8Val(rows: usize, cols: usize, buf: []const u8, r: usize, c: usize) f64 {
+    const q = e4m3ToF32(buf[r * cols + c]);
+    const sf = buf[rows * cols + ((c >> 6) * rows + r) * 2 + ((c >> 5) & 1)];
+    return @as(f64, q) * @as(f64, ue8m0ToF32(sf));
+}
+
 pub const RunTiming = struct {
     elapsed_ms: f64,
     gb_per_s: f64,

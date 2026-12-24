@@ -384,7 +384,10 @@ fn dag_build_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> (Buf, Bits, Bits, B
                                 (t10, stream, md) = dag_schedule(t9, n_st, snin, aw, in1w, in2w)
                                 hds1 = max2(has_ds, stream)
                                 t11 = store_buf(t10, 927288 + out_w, n_st)
-                                t12 = dag_store_stage(t11, n_st, 0, gx, 128, 1, stream, md, snin, aw, in1w, in2w, out_w, is_sy, has_r, rsb, nid, 10240)
+                                (t11b, dag_prec) = load_buf(t11, 38)
+                                need_st = match ta == 1 { left(_) => 1, right(_) => match tb == 0 { left(_) => 1, right(_) => 0 } }
+                                mm_smem = match dag_prec == 3 { left(_) => match need_st == 1 { left(_) => 13120, right(_) => 10240 }, right(_) => 10240 }
+                                t12 = dag_store_stage(t11b, n_st, 0, gx, 128, 1, stream, md, snin, aw, in1w, in2w, out_w, is_sy, has_r, rsb, nid, mm_smem)
                                 inr((t12, nxt, n_st + 1, nf1, nsyrk1, hds1))
                             },
                             right(_) => match op == 20 {
@@ -402,7 +405,7 @@ fn dag_build_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> (Buf, Bits, Bits, B
 
                                     (t9, r_hd) = g_head(t8, row_g)
                                     (t10, imap_nid) = loop(dag_unwrap_row_step, (t9, r_hd, 999999))
-                                    (t11, kind, gx, bx, narg, tid, smem) = match imap_nid == 999999 {
+                                    (t11, kind, gx, bx, narg, tid, smem, ilen_v) = match imap_nid == 999999 {
                                         left(_) => {
                                             // Row-collective kernel (e.g. rmsnorm1024)
                                             (u0, clen) = loop(detect_coll_step, (t10, r_hd, 0))
@@ -410,20 +413,21 @@ fn dag_build_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> (Buf, Bits, Bits, B
                                                 left(_) => match clen - (clen / 256) * 256 == 0 { left(_) => 256, right(_) => 32 },
                                                 right(_) => 32
                                             }
-                                            (u0, 2, m_len, cbs, m_len, row_g, 32)
+                                            (u0, 2, m_len, cbs, m_len, row_g, 32, 0)
                                         },
                                         right(_) => {
                                             // Flattened nested elementwise map (e.g. qglu_row1024, muon_poly_row1024)
                                             (u0, eg) = gn_p0(t10, imap_nid)
                                             (u1, ilen) = gn_p1(u0, imap_nid)
                                             na = m_len * ilen
-                                            (u1, 1, (na + 255) / 256, 256, na, eg, 0)
+                                            (u1, 1, (na + 255) / 256, 256, na, eg, 0, ilen)
                                         }
                                     }
                                     (t12, stream, md) = dag_schedule(t11, n_st, nin, aw0, aw1, aw2)
                                     hds1 = max2(has_ds, stream)
                                     t13 = store_buf(t12, 927288 + ow, n_st)
-                                    t14 = dag_store_stage(t13, n_st, kind, gx, bx, narg, stream, md, nin, aw0, aw1, aw2, ow, 0, 0, 0, tid, smem)
+                                    mr_v = match kind == 1 { left(_) => m_len, right(_) => 0 }
+                                    t14 = dag_store_stage(t13, n_st, kind, gx, bx, narg, stream, md, nin, aw0, aw1, aw2, ow, mr_v, ilen_v, 0, tid, smem)
                                     inr((t14, nxt, n_st + 1, n_fus, n_syrk, hds1))
                                 },
                                 right(_) => inl((set_err(s5, 81), n_st, n_fus, n_syrk, has_ds))
@@ -457,6 +461,8 @@ fn dag_emit_stage_hdr_step(s: (Buf, Buf, Bits, Bits, Bits)) -> (Buf, Buf, Bits) 
             (s9, ow) = load_buf(s8, sb + 10)
             (s10, ow_ty) = gw_ty(s9, ow)
             (s11, ow_elems) = ty_flat(s10, ow_ty)
+            (s11b, dag_prec) = load_buf(s11, 38)
+            out_el = match dag_prec == 3 { left(_) => (ow_elems * 33) / 32, right(_) => ow_elems }
             (o0, p0) = emit_str(ob, pos, "// STAGE ")
             (o1, p1) = ob_dec(o0, p0, si)
             (o2, p2) = emit_str(o1, p1, " dag_s")
@@ -497,9 +503,9 @@ fn dag_emit_stage_hdr_step(s: (Buf, Buf, Bits, Bits, Bits)) -> (Buf, Buf, Bits) 
             (o16, p16) = emit_str(o15, p15, " outs=")
             (o17, p17) = ob_dec(o16, p16, ow)
             (o18, p18) = emit_str(o17, p17, " out_elems=")
-            (o19, p19) = ob_dec(o18, p18, ow_elems)
+            (o19, p19) = ob_dec(o18, p18, out_el)
             (o20, p20) = emit_str(o19, p19, "\n")
-            inr((s11, o20, p20, si + 1, n_st))
+            inr((s11b, o20, p20, si + 1, n_st))
         },
         right(_) => inl((st, ob, pos))
     }
@@ -523,6 +529,182 @@ fn dag_emit_wire_list_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, 
         },
         right(_) => inl((st, ob, pos))
     }
+}
+
+fn ff_mxfp8_load_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, in0, rd_sfo) = s
+    match i < nin {
+        left(_) => {
+            (s0, iw) = gl_get(st, in0 + i)
+            (s1, ty) = gw_ty(s0, iw)
+            (s2, w) = ty_flat(s1, ty)
+            (s3, rs) = ptx_rpool_alloc(s2, w)
+            s4 = loop(emit_alloc_fregs_step, (s3, 0, w, rs))
+            s5 = emit_batched_param_io(s4, 0, i, rs, w, 3)
+            (s6, rdp) = ptx_alloc_rd(s5)
+            (s7, r_sf) = ptx_alloc_r(s6)
+            (s8, f_s) = ptx_alloc_f(s7)
+            (s9, p0) = ps_pos(s8)
+            (s10, p1) = emit_str(s9, p0, "    ld.param.u64 ")
+            s11 = ptx_rd(ps_end(s10, p1), rdp)
+            (s12, p2) = ps_pos(s11)
+            (s13, p3) = emit_str(s12, p2, ", [in_")
+            s14 = ptx_dec(ps_end(s13, p3), i)
+            (s15, p4) = ps_pos(s14)
+            (s16, p5) = emit_str(s15, p4, "];\n    add.u64 ")
+            s17 = ptx_rd(ps_end(s16, p5), rdp)
+            s18 = ptx_rd(ptx_cs(s17), rdp)
+            s19 = ptx_rd(ptx_cs(s18), rd_sfo)
+            (s20, p6) = ps_pos(s19)
+            (s21, p7) = emit_str(s20, p6, ";\n    ld.global.u8 ")
+            s22 = ptx_r(ps_end(s21, p7), r_sf)
+            (s23, p8) = ps_pos(s22)
+            (s24, p9) = emit_str(s23, p8, ", [")
+            s25 = ptx_semi(ptx_b(ptx_rd(ps_end(s24, p9), rdp), ']'))
+            s26 = emit_mxfp8_ue8m0_to_f32(s25, r_sf, f_s)
+            s27 = emit_mxfp8_scale_rpool(s26, rs, w, f_s)
+            s28 = wm0_set(s27, iw, rs)
+            s29 = wm1_set(s28, iw, w)
+            inr((s29, i + 1, nin, in0, rd_sfo))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn ff_mxfp8_store_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, j, nout, out0, rd_sfo) = s
+    match j < nout {
+        left(_) => {
+            (s0, ow) = gl_get(st, out0 + j)
+            (s1, rs) = wm0_get(s0, ow)
+            (s2, w) = wm1_get(s1, ow)
+            t_per_blk = 32 / w
+            (s3, f_am) = ptx_alloc_f(s2)
+            (s4, f_invs) = ptx_alloc_f(s3)
+            (s5, r_sf) = ptx_alloc_r(s4)
+            (s6, r_lb) = ptx_alloc_r(s5)
+            (s7, p_wr) = ptx_alloc_p(s6)
+            (s8, rdp) = ptx_alloc_rd(s7)
+            (s9, p0) = ps_pos(s8)
+            (s10, p1) = emit_str(s9, p0, "    mov.f32 ")
+            s11 = ptx_f(ps_end(s10, p1), f_am)
+            (s12, p2) = ps_pos(s11)
+            (s13, p3) = emit_str(s12, p2, ", 0f00000000;\n")
+            s14 = emit_mxfp8_amax_rpool(ps_end(s13, p3), rs, w, f_am)
+            s15 = emit_mxfp8_bfly_max_range(s14, f_am, t_per_blk / 2, 1)
+            s16 = emit_mxfp8_sf_and_inv(s15, f_am, r_sf, f_invs)
+            s17 = emit_mxfp8_scale_rpool(s16, rs, w, f_invs)
+            s18 = emit_batched_param_io(s17, 1, j, rs, w, 3)
+            (s19, p4) = ps_pos(s18)
+            (s20, p5) = emit_str(s19, p4, "    and.b32 ")
+            s21 = ptx_r(ps_end(s20, p5), r_lb)
+            (s22, p6) = ps_pos(s21)
+            (s23, p7) = emit_str(s22, p6, ", %r2, ")
+            s24 = ptx_dec(ps_end(s23, p7), t_per_blk - 1)
+            (s25, p8) = ps_pos(s24)
+            (s26, p9) = emit_str(s25, p8, ";\n    setp.eq.u32 ")
+            s27 = ptx_p(ps_end(s26, p9), p_wr)
+            s28 = ptx_r(ptx_cs(s27), r_lb)
+            (s29, p10) = ps_pos(s28)
+            (s30, p11) = emit_str(s29, p10, ", 0;\n    ld.param.u64 ")
+            s31 = ptx_rd(ps_end(s30, p11), rdp)
+            (s32, p12) = ps_pos(s31)
+            (s33, p13) = emit_str(s32, p12, ", [out_")
+            s34 = ptx_dec(ps_end(s33, p13), j)
+            (s35, p14) = ps_pos(s34)
+            (s36, p15) = emit_str(s35, p14, "];\n    add.u64 ")
+            s37 = ptx_rd(ps_end(s36, p15), rdp)
+            s38 = ptx_rd(ptx_cs(s37), rdp)
+            s39 = ptx_rd(ptx_cs(s38), rd_sfo)
+            (s40, p16) = ps_pos(s39)
+            (s41, p17) = emit_str(s40, p16, ";\n    @")
+            s42 = ptx_p(ps_end(s41, p17), p_wr)
+            (s43, p18) = ps_pos(s42)
+            (s44, p19) = emit_str(s43, p18, " st.global.u8 [")
+            s45 = ptx_rd(ps_end(s44, p19), rdp)
+            (s46, p20) = ps_pos(s45)
+            (s47, p21) = emit_str(s46, p20, "], ")
+            s48 = ptx_semi(ptx_r(ps_end(s47, p21), r_sf))
+            inr((s48, j + 1, nout, out0, rd_sfo))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn emit_ff_map_mxfp8_body(st: Buf, tid: Bits, m_len: Bits, ilen: Bits) -> Buf {
+    (s0, gi0) = g_in0(st, tid)
+    (s1, gnin) = g_nin(s0, tid)
+    (s2, go0) = g_out0(s1, tid)
+    (s3, gnout) = g_nout(s2, tid)
+    (s4, iw0) = gl_get(s3, gi0)
+    (s5, ty0) = gw_ty(s4, iw0)
+    (s6, w) = ty_flat(s5, ty0)
+    data_bytes = m_len * ilen * w
+
+    (s7, r_row) = ptx_alloc_r(s6)
+    (s8, r_ci) = ptx_alloc_r(s7)
+    (s9, r_col) = ptx_alloc_r(s8)
+    (s10, r_kb) = ptx_alloc_r(s9)
+    (s11, r_kp) = ptx_alloc_r(s10)
+    (s12, r_kh) = ptx_alloc_r(s11)
+    (s13, r_sfo) = ptx_alloc_r(s12)
+    (s14, rd_sfo) = ptx_alloc_rd(s13)
+    (s15, p0) = ps_pos(s14)
+    (s16, p1) = emit_str(s15, p0, "    div.u32 ")
+    s17 = ptx_r(ps_end(s16, p1), r_row)
+    (s18, p2) = ps_pos(s17)
+    (s19, p3) = emit_str(s18, p2, ", %r3, ")
+    s20 = ptx_dec(ps_end(s19, p3), ilen)
+    (s21, p4) = ps_pos(s20)
+    (s22, p5) = emit_str(s21, p4, ";\n    rem.u32 ")
+    s23 = ptx_r(ps_end(s22, p5), r_ci)
+    (s24, p6) = ps_pos(s23)
+    (s25, p7) = emit_str(s24, p6, ", %r3, ")
+    s26 = ptx_dec(ps_end(s25, p7), ilen)
+    (s27, p8) = ps_pos(s26)
+    (s28, p9) = emit_str(s27, p8, ";\n    mul.lo.u32 ")
+    s29 = ptx_r(ps_end(s28, p9), r_col)
+    s30 = ptx_r(ptx_cs(s29), r_ci)
+    s31 = ptx_dec(ptx_cs(s30), w)
+    (s32, p10) = ps_pos(s31)
+    (s33, p11) = emit_str(s32, p10, ";\n    shr.u32 ")
+    s34 = ptx_r(ps_end(s33, p11), r_kb)
+    s35 = ptx_r(ptx_cs(s34), r_col)
+    (s36, p12) = ps_pos(s35)
+    (s37, p13) = emit_str(s36, p12, ", 5;\n    shr.u32 ")
+    s38 = ptx_r(ps_end(s37, p13), r_kp)
+    s39 = ptx_r(ptx_cs(s38), r_kb)
+    (s40, p14) = ps_pos(s39)
+    (s41, p15) = emit_str(s40, p14, ", 1;\n    and.b32 ")
+    s42 = ptx_r(ps_end(s41, p15), r_kh)
+    s43 = ptx_r(ptx_cs(s42), r_kb)
+    (s44, p16) = ps_pos(s43)
+    (s45, p17) = emit_str(s44, p16, ", 1;\n    mad.lo.u32 ")
+    s46 = ptx_r(ps_end(s45, p17), r_sfo)
+    s47 = ptx_r(ptx_cs(s46), r_kp)
+    s48 = ptx_dec(ptx_cs(s47), m_len)
+    s49 = ptx_r(ptx_cs(s48), r_row)
+    (s50, p18) = ps_pos(s49)
+    (s51, p19) = emit_str(s50, p18, ";\n    shl.b32 ")
+    s52 = ptx_r(ps_end(s51, p19), r_sfo)
+    s53 = ptx_r(ptx_cs(s52), r_sfo)
+    (s54, p20) = ps_pos(s53)
+    (s55, p21) = emit_str(s54, p20, ", 1;\n    add.u32 ")
+    s56 = ptx_r(ps_end(s55, p21), r_sfo)
+    s57 = ptx_r(ptx_cs(s56), r_sfo)
+    s58 = ptx_r(ptx_cs(s57), r_kh)
+    (s59, p22) = ps_pos(s58)
+    (s60, p23) = emit_str(s59, p22, ";\n    cvt.u64.u32 ")
+    s61 = ptx_rd(ps_end(s60, p23), rd_sfo)
+    s62 = ptx_r(ptx_cs(s61), r_sfo)
+    (s63, p24) = ps_pos(s62)
+    (s64, p25) = emit_str(s63, p24, ";\n    add.u64 ")
+    s65 = ptx_rd(ps_end(s64, p25), rd_sfo)
+    s66 = ptx_rd(ptx_cs(s65), rd_sfo)
+    s67 = ptx_semi(ptx_dec(ptx_cs(s66), data_bytes))
+    s68 = loop(ff_mxfp8_load_ins_step, (s67, 0, gnin, gi0, rd_sfo))
+    s69 = emit_pure_body(s68, tid)
+    loop(ff_mxfp8_store_outs_step, (s69, 0, gnout, go0, rd_sfo))
 }
 
 fn dag_emit_entries_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bits) | (Buf, Buf, Bits, Bits, Bits, Bits) {
@@ -568,13 +750,18 @@ fn dag_emit_entries_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bi
                         // Flattened feed-forward elementwise map (`qglu`, `muon_poly_elem`, etc.)
                         (t0, p0) = ps_pos(s13)
                         (t1, p1) = emit_str(t0, p0, "    mov.u32 %r0, %ctaid.x;\n    mov.u32 %r1, %ntid.x;\n    mov.u32 %r2, %tid.x;\n    mad.lo.u32 %r3, %r0, %r1, %r2;\n    ld.param.u32 %r4, [N];\n    setp.ge.u32 %p0, %r3, %r4;\n    @%p0 bra EXIT;\n")
-                        (t2, gi0) = g_in0(ps_end(t1, p1), tid)
-                        (t3, gnin) = g_nin(t2, tid)
-                        (t4, go0) = g_out0(t3, tid)
-                        (t5, gnout) = g_nout(t4, tid)
-                        t6 = loop(ff_load_ins_step, (t5, 0, gnin, gi0, prec))
-                        t7 = emit_pure_body(t6, tid)
-                        loop(ff_store_outs_step, (t7, 0, gnout, go0, prec))
+                        match prec == 3 {
+                            left(_) => emit_ff_map_mxfp8_body(ps_end(t1, p1), tid, is_sy, has_r),
+                            right(_) => {
+                                (t2, gi0) = g_in0(ps_end(t1, p1), tid)
+                                (t3, gnin) = g_nin(t2, tid)
+                                (t4, go0) = g_out0(t3, tid)
+                                (t5, gnout) = g_nout(t4, tid)
+                                t6 = loop(ff_load_ins_step, (t5, 0, gnin, gi0, prec))
+                                t7 = emit_pure_body(t6, tid)
+                                loop(ff_store_outs_step, (t7, 0, gnout, go0, prec))
+                            }
+                        }
                     }
                 }
             }
@@ -621,7 +808,7 @@ fn dag_emit_entries_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bi
             (o7, q7) = emit_str(o6, q6, "    .reg .pred %p<")
             (o8, q8) = ob_dec(o7, q7, max2(2, np))
             (o9, q9) = emit_str(o8, q8, ">;\n")
-            need_rs = match prec == 2 { left(_) => 1, right(_) => is_sy * prec }
+            need_rs = match 1 < prec { left(_) => 1, right(_) => match kind == 0 { left(_) => is_sy * prec, right(_) => 0 } }
             (o10, q10) = match need_rs == 1 {
                 left(_) => {
                     (u0, qp) = emit_str(o9, q9, "    .reg .b16 %rs<4>;\n")
@@ -645,7 +832,7 @@ fn dag_emit_entries_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bi
 }
 
 fn emit_gpu_dag_to_file(st: Buf, gid: Bits, arch_sm86: Bits, prec: Bits, out_path: Buf) -> (Buf, Bits) {
-    bad_fp8 = match prec == 2 { left(_) => arch_sm86, right(_) => 0 }
+    bad_fp8 = match 1 < prec { left(_) => arch_sm86, right(_) => 0 }
     match bad_fp8 == 1 {
         left(_) => {
             _ = free_buf(out_path)
