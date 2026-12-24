@@ -1,0 +1,1863 @@
+// =============================================================================
+// Sapphire Self-Hosted Compiler — Reverse Derivative (R), Forward Tangent /
+// RTRL (T), and Fixed-Point Equational Rewriter (`stage1/diff.sph`)
+// =============================================================================
+// Exact 1-to-1 categorical implementation of:
+//   - `diff_graph`: R: D -> Lens(D) (tape-free reverse AD, bidirectional Scan BPTT,
+//                   map/sum/max/broadcast/index/scatter_add/matmul/tril/tri_solve/reshape)
+//   - `jvp_graph`:  T: D -> D (exact O(1)-memory forward tangent / RTRL on Scan)
+//   - `opt_graph`:  Fixed-point equational rewriter (β/η, FP64 constant folding,
+//                   ring identities, double-negation, commutative CSE, transpose fusion, DCE)
+
+import "core.sph"
+import "x86_elf.sph"
+import "graph.sph"
+
+// -----------------------------------------------------------------------------
+// Per-Wire Metadata Accessors (`W_META` at 2780000, 3w per wire)
+// -----------------------------------------------------------------------------
+
+fn wm0_get(st: Buf, w: Bits) -> (Buf, Bits) { rd(st, 2780000 + w * 3) }
+fn wm1_get(st: Buf, w: Bits) -> (Buf, Bits) { rd(st, 2780000 + w * 3 + 1) }
+fn wm2_get(st: Buf, w: Bits) -> (Buf, Bits) { rd(st, 2780000 + w * 3 + 2) }
+fn wm0_set(st: Buf, w: Bits, v: Bits) -> Buf { store_buf(st, 2780000 + w * 3, v) }
+fn wm1_set(st: Buf, w: Bits, v: Bits) -> Buf { store_buf(st, 2780000 + w * 3 + 1, v) }
+fn wm2_set(st: Buf, w: Bits, v: Bits) -> Buf { store_buf(st, 2780000 + w * 3 + 2, v) }
+
+// -----------------------------------------------------------------------------
+// Type-Directed Additive Structure (`emit_zero`, `emit_neg`, `emit_add`)
+// -----------------------------------------------------------------------------
+
+fn emit_zero_arr_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, gid, ety, i, n, dst0) = s
+    match i < n {
+        left(_) => {
+            (st1, zw) = emit_zero(st, gid, ety)
+            st2 = gl_set(st1, dst0 + i, zw)
+            inr((st2, gid, ety, i + 1, n, dst0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn emit_zero(st: Buf, gid: Bits, ty: Bits) -> (Buf, Bits) {
+    (st1, tk) = ty_kind(st, ty)
+    match tk == 0 {
+        left(_) => g_emit0(st1, gid, 1, 0, 0),
+        right(_) => match tk == 7 {
+            left(_) => g_const_r(st1, gid, 0),
+            right(_) => match tk == 5 {
+                left(_) => {
+                    (s0, ta) = ty_a(st1, ty)
+                    (s1, tb) = ty_b(s0, ty)
+                    (s2, za) = emit_zero(s1, gid, ta)
+                    (s3, zb) = emit_zero(s2, gid, tb)
+                    g_emit2(s3, gid, 10, 0, 0, 0, za, zb, ty)
+                },
+                right(_) => {
+                    // Array
+                    (s0, ety) = ty_a(st1, ty)
+                    (s1, len) = ty_b(s0, ty)
+                    match 8 < len {
+                        left(_) => {
+                            (s2, ze) = emit_zero(s1, gid, ety)
+                            g_emit1(s2, gid, 23, len, 0, 0, ze, ty)
+                        },
+                        right(_) => {
+                            (s2, din0) = gl_alloc(s1, len)
+                            s3 = loop(emit_zero_arr_step, (s2, gid, ety, 0, len, din0))
+                            (s4, ow) = g_new_wire(s3, ty)
+                            (s5, dout0) = gl_alloc(s4, 1)
+                            s6 = gl_set(s5, dout0, ow)
+                            (s7, _) = g_append_node(s6, gid, 14, len, 0, 0, din0, len, dout0, 1)
+                            (s7, ow)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn emit_neg(st: Buf, gid: Bits, ty: Bits, a: Bits) -> (Buf, Bits) {
+    (st1, tk) = ty_kind(st, ty)
+    match tk == 0 {
+        left(_) => (st1, a),
+        right(_) => match tk == 7 {
+            left(_) => {
+                (s0, m1) = g_const_r(st1, gid, 13830554455654793216)
+                g_emit2(s0, gid, 5, 0, 0, 0, m1, a, 5)
+            },
+            right(_) => match tk == 5 {
+                left(_) => {
+                    (s0, ta) = ty_a(st1, ty)
+                    (s1, tb) = ty_b(s0, ty)
+                    (s2, wa) = g_new_wire(s1, ta)
+                    (s3, wb) = g_new_wire(s2, tb)
+                    (s4, i0) = gl_alloc(s3, 1)
+                    s5 = gl_set(s4, i0, a)
+                    (s6, o0) = gl_alloc(s5, 2)
+                    s7 = gl_set(s6, o0, wa)
+                    s8 = gl_set(s7, o0 + 1, wb)
+                    (s9, _) = g_append_node(s8, gid, 11, 0, 0, 0, i0, 1, o0, 2)
+                    (s10, na) = emit_neg(s9, gid, ta, wa)
+                    (s11, nb) = emit_neg(s10, gid, tb, wb)
+                    g_emit2(s11, gid, 10, 0, 0, 0, na, nb, ty)
+                },
+                right(_) => {
+                    (s0, ety) = ty_a(st1, ty)
+                    (s1, len) = ty_b(s0, ty)
+                    (s2, ng) = g_new(s1)
+                    (s3, xw) = g_new_wire(s2, ety)
+                    (s4, ni0) = gl_alloc(s3, 1)
+                    s5 = gl_set(s4, ni0, xw)
+                    s6 = g_set_inputs(s5, ng, ni0, 1)
+                    (s7, nxw) = emit_neg(s6, ng, ety, xw)
+                    (s8, no0) = gl_alloc(s7, 1)
+                    s9 = gl_set(s8, no0, nxw)
+                    s10 = g_set_outputs(s9, ng, no0, 1)
+                    g_emit1(s10, gid, 20, ng, len, 0, a, ty)
+                }
+            }
+        }
+    }
+}
+
+fn emit_add_arr_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, gid, ety, i, n, ua0, ub0, dst0) = s
+    match i < n {
+        left(_) => {
+            (st1, wa) = gl_get(st, ua0 + i)
+            (st2, wb) = gl_get(st1, ub0 + i)
+            (st3, sw) = emit_add(st2, gid, ety, wa, wb)
+            st4 = gl_set(st3, dst0 + i, sw)
+            inr((st4, gid, ety, i + 1, n, ua0, ub0, dst0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn emit_add(st: Buf, gid: Bits, ty: Bits, a: Bits, b: Bits) -> (Buf, Bits) {
+    (st1, tk) = ty_kind(st, ty)
+    match tk == 0 {
+        left(_) => (st1, a),
+        right(_) => match tk == 7 {
+            left(_) => g_emit2(st1, gid, 4, 0, 0, 0, a, b, 5),
+            right(_) => match tk == 5 {
+                left(_) => {
+                    (s0, ta) = ty_a(st1, ty)
+                    (s1, tb) = ty_b(s0, ty)
+                    (s2, a0) = g_new_wire(s1, ta)
+                    (s3, a1) = g_new_wire(s2, tb)
+                    (s4, ia) = gl_alloc(s3, 1)
+                    s5 = gl_set(s4, ia, a)
+                    (s6, oa) = gl_alloc(s5, 2)
+                    s7 = gl_set(s6, oa, a0)
+                    s8 = gl_set(s7, oa + 1, a1)
+                    (s9, _) = g_append_node(s8, gid, 11, 0, 0, 0, ia, 1, oa, 2)
+                    (s10, b0) = g_new_wire(s9, ta)
+                    (s11, b1) = g_new_wire(s10, tb)
+                    (s12, ib) = gl_alloc(s11, 1)
+                    s13 = gl_set(s12, ib, b)
+                    (s14, ob) = gl_alloc(s13, 2)
+                    s15 = gl_set(s14, ob, b0)
+                    s16 = gl_set(s15, ob + 1, b1)
+                    (s17, _) = g_append_node(s16, gid, 11, 0, 0, 0, ib, 1, ob, 2)
+                    (s18, r0) = emit_add(s17, gid, ta, a0, b0)
+                    (s19, r1) = emit_add(s18, gid, tb, a1, b1)
+                    g_emit2(s19, gid, 10, 0, 0, 0, r0, r1, ty)
+                },
+                right(_) => {
+                    (s0, ety) = ty_a(st1, ty)
+                    (s1, len) = ty_b(s0, ty)
+                    match 8 < len {
+                        left(_) => {
+                            (s2, ag) = g_new(s1)
+                            (s3, x0) = g_new_wire(s2, ety)
+                            (s4, x1) = g_new_wire(s3, ety)
+                            (s5, ai0) = gl_alloc(s4, 2)
+                            s6 = gl_set(s5, ai0, x0)
+                            s7 = gl_set(s6, ai0 + 1, x1)
+                            s8 = g_set_inputs(s7, ag, ai0, 2)
+                            (s9, sw) = emit_add(s8, ag, ety, x0, x1)
+                            (s10, ao0) = gl_alloc(s9, 1)
+                            s11 = gl_set(s10, ao0, sw)
+                            s12 = g_set_outputs(s11, ag, ao0, 1)
+                            g_emit2(s12, gid, 20, ag, len, 0, a, b, ty)
+                        },
+                        right(_) => {
+                            (s2, ia) = gl_alloc(s1, 1)
+                            s3 = gl_set(s2, ia, a)
+                            (s4, ua0) = gl_alloc(s3, len)
+                            s5 = loop(d_unpack_arr_alloc_step, (s4, 0, len, ety, ua0))
+                            (s6, _) = g_append_node(s5, gid, 15, len, 0, 0, ia, 1, ua0, len)
+                            (s7, ib) = gl_alloc(s6, 1)
+                            s8 = gl_set(s7, ib, b)
+                            (s9, ub0) = gl_alloc(s8, len)
+                            s10 = loop(d_unpack_arr_alloc_step, (s9, 0, len, ety, ub0))
+                            (s11, _) = g_append_node(s10, gid, 15, len, 0, 0, ib, 1, ub0, len)
+                            (s12, dst0) = gl_alloc(s11, len)
+                            s13 = loop(emit_add_arr_step, (s12, gid, ety, 0, len, ua0, ub0, dst0))
+                            (s14, ow) = g_new_wire(s13, ty)
+                            (s15, dout0) = gl_alloc(s14, 1)
+                            s16 = gl_set(s15, dout0, ow)
+                            (s17, _) = g_append_node(s16, gid, 14, len, 0, 0, dst0, len, dout0, 1)
+                            (s17, ow)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_grad(st: Buf, out_gid: Bits, fwd_w: Bits, dv: Bits) -> Buf {
+    (st1, cur) = wm1_get(st, fwd_w)
+    match cur == 999999 {
+        left(_) => wm1_set(st1, fwd_w, dv),
+        right(_) => {
+            (st2, ty) = gw_ty(st1, fwd_w)
+            (st3, sm) = emit_add(st2, out_gid, ty, cur, dv)
+            wm1_set(st3, fwd_w, sm)
+        }
+    }
+}
+
+fn get_grad_or_zero(st: Buf, out_gid: Bits, fwd_w: Bits) -> (Buf, Bits) {
+    (st1, cur) = wm1_get(st, fwd_w)
+    match cur == 999999 {
+        left(_) => {
+            (st2, ty) = gw_ty(st1, fwd_w)
+            emit_zero(st2, out_gid, ty)
+        },
+        right(_) => (st1, cur)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Reverse Derivative Functor `diff_graph`: R: D -> Lens(D)
+// -----------------------------------------------------------------------------
+
+fn diff_add_prim_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, fin0, oin0) = s
+    match i < nin {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, nw) = g_new_wire(st2, ty)
+            st4 = wm0_set(st3, fw, nw)
+            st5 = wm1_set(st4, fw, 999999)
+            st6 = gl_set(st5, oin0 + i, nw)
+            inr((st6, i + 1, nin, fin0, oin0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_add_cotan_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, fout0, oin_dy) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, dyw) = g_new_wire(st2, ty)
+            st4 = gl_set(st3, oin_dy + i, dyw)
+            inr((st4, i + 1, nout, fout0, oin_dy))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_map_pmap_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, fin0, din0) = s
+    match i < nin {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, pw) = wm0_get(st1, fw)
+            st3 = gl_set(st2, din0 + i, pw)
+            inr((st3, i + 1, nin, fin0, din0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_alloc_pmap_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, fout0, dout0) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, pw) = g_new_wire(st2, ty)
+            st4 = wm0_set(st3, fw, pw)
+            st5 = wm1_set(st4, fw, 999999)
+            st6 = gl_set(st5, dout0 + i, pw)
+            inr((st6, i + 1, nout, fout0, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_aug_scan_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, nin, sgin0, ain0, arg0) = s
+    match i < nin {
+        left(_) => {
+            (st1, sw) = gl_get(st, sgin0 + i)
+            (st2, ty) = gw_ty(st1, sw)
+            (st3, aw) = g_new_wire(st2, ty)
+            st4 = gl_set(st3, ain0 + i, aw)
+            st5 = store_buf(st4, 3045000 + arg0 + i, aw)
+            inr((st5, i + 1, nin, sgin0, ain0, arg0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_fwd_sweep_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, out_gid, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, op) = gn_op(st, nid)
+            (st2, p0) = gn_p0(st1, nid)
+            (st3, p1) = gn_p1(st2, nid)
+            (st4, p2) = gn_p2(st3, nid)
+            (st5, fin0) = gn_in0(st4, nid)
+            (st6, nin) = gn_nin(st5, nid)
+            (st7, fout0) = gn_out0(st6, nid)
+            (st8, nout) = gn_nout(st7, nid)
+            (st9, nxt) = gn_next(st8, nid)
+            st10 = match op == 19 {
+                left(_) => {
+                    // Augmented scan saving entering state h_t as extra output array!
+                    (s0, h0_fw) = gl_get(st9, fin0)
+                    (s1, s_ty) = gw_ty(s0, h0_fw)
+                    (s2, hs_ty) = intern_array(s1, s_ty, p1)
+                    (s3, sg_in0) = g_in0(s2, p0)
+                    (s4, sg_nin) = g_nin(s3, p0)
+                    (s5, sg_nout) = g_nout(s4, p0)
+                    (s6, aug_g) = g_new(s5)
+                    (s7, ain0) = gl_alloc(s6, sg_nin)
+                    s8 = g_set_inputs(s7, aug_g, ain0, sg_nin)
+                    (s9, arg0) = load_buf(s8, 27)
+                    s10 = store_buf(s9, 27, arg0 + sg_nin)
+                    s11 = loop(diff_aug_scan_ins_step, (s10, 0, sg_nin, sg_in0, ain0, arg0))
+                    s12 = g_inline_to_retbuf(s11, aug_g, p0, arg0)
+                    s13 = store_buf(s12, 27, arg0)
+                    (s14, aout0) = gl_alloc(s13, sg_nout + 1)
+                    s15 = g_set_outputs(s14, aug_g, aout0, sg_nout + 1)
+                    s16 = loop(d_copy_retbuf_outs_step, (s15, 0, sg_nout, aout0))
+                    (s17, ah0) = gl_get(s16, ain0)
+                    s18 = gl_set(s17, aout0 + sg_nout, ah0)
+
+                    (s19, din0) = gl_alloc(s18, nin)
+                    s20 = loop(diff_map_pmap_ins_step, (s19, 0, nin, fin0, din0))
+                    (s21, dout0) = gl_alloc(s20, nout + 1)
+                    s22 = loop(diff_alloc_pmap_outs_step, (s21, 0, nout, fout0, dout0))
+                    (s23, hsw) = g_new_wire(s22, hs_ty)
+                    s24 = gl_set(s23, dout0 + nout, hsw)
+                    s25 = store_buf(s24, 3000000 + nid, hsw)
+                    (s26, _) = g_append_node(s25, out_gid, 19, aug_g, p1, p2, din0, nin, dout0, nout + 1)
+                    s26
+                },
+                right(_) => {
+                    (s0, din0) = gl_alloc(st9, nin)
+                    s1 = loop(diff_map_pmap_ins_step, (s0, 0, nin, fin0, din0))
+                    (s2, dout0) = gl_alloc(s1, nout)
+                    s3 = loop(diff_alloc_pmap_outs_step, (s2, 0, nout, fout0, dout0))
+                    (s4, _) = g_append_node(s3, out_gid, op, p0, p1, p2, din0, nin, dout0, nout)
+                    s4
+                }
+            }
+            inr((st10, out_gid, nxt))
+        }
+    }
+}
+
+fn diff_seed_grads_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, out_gid, i, nout, fout0, oin_dy) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, dyw) = gl_get(st1, oin_dy + i)
+            st3 = add_grad(st2, out_gid, fw, dyw)
+            inr((st3, out_gid, i + 1, nout, fout0, oin_dy))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_any_grad_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (st, i, nout, fout0) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, gw) = wm1_get(st1, fw)
+            match gw == 999999 {
+                left(_) => inr((st2, i + 1, nout, fout0)),
+                right(_) => inl((st2, 1))
+            }
+        },
+        right(_) => inl((st, 0))
+    }
+}
+
+fn diff_add_arr_grads_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, out_gid, i, n, fin0, dout0) = s
+    match i < n {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, dw) = gl_get(st1, dout0 + i)
+            st3 = add_grad(st2, out_gid, fw, dw)
+            inr((st3, out_gid, i + 1, n, fin0, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_collect_arr_grads_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, out_gid, i, n, fout0, din0) = s
+    match i < n {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, gw) = get_grad_or_zero(st1, out_gid, fw)
+            st3 = gl_set(st2, din0 + i, gw)
+            inr((st3, out_gid, i + 1, n, fout0, din0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_bcast_sum_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, out_gid, i, n, fw_in, dout0) = s
+    match i < n {
+        left(_) => {
+            (st1, dw) = gl_get(st, dout0 + i)
+            st2 = add_grad(st1, out_gid, fw_in, dw)
+            inr((st2, out_gid, i + 1, n, fw_in, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_scan_bwd_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, n, src_list, dst_list, dstk_base) = s
+    match i < n {
+        left(_) => {
+            (st1, sw) = gl_get(st, src_list + i)
+            (st2, ty) = gw_ty(st1, sw)
+            (st3, nw) = g_new_wire(st2, ty)
+            st4 = gl_set(st3, dst_list + i, nw)
+            st5 = store_buf(st4, 3045000 + dstk_base + i, nw)
+            inr((st5, i + 1, n, src_list, dst_list, dstk_base))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_scan_copy_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, ret_off, dst_list) = s
+    match i < n {
+        left(_) => {
+            (st1, w) = load_buf(st, 860000 + (ret_off + i) * 2)
+            st2 = gl_set(st1, dst_list + i, w)
+            inr((st2, i + 1, n, ret_off, dst_list))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_scan_bwd_call_in_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, out_gid, i, n, src_list, dst_list) = s
+    match i < n {
+        left(_) => {
+            (st1, fw) = gl_get(st, src_list + i)
+            (st2, gw) = get_grad_or_zero(st1, out_gid, fw)
+            st3 = gl_set(st2, dst_list + i, gw)
+            inr((st3, out_gid, i + 1, n, src_list, dst_list))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_alloc_same_tys_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, src_list, dst_list) = s
+    match i < n {
+        left(_) => {
+            (st1, sw) = gl_get(st, src_list + i)
+            (st2, ty) = gw_ty(st1, sw)
+            (st3, nw) = g_new_wire(st2, ty)
+            st4 = gl_set(st3, dst_list + i, nw)
+            inr((st4, i + 1, n, src_list, dst_list))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_rev_node(st: Buf, out_gid: Bits, nid: Bits) -> Buf {
+    (st1, op) = gn_op(st, nid)
+    (st2, p0) = gn_p0(st1, nid)
+    (st3, p1) = gn_p1(st2, nid)
+    (st4, p2) = gn_p2(st3, nid)
+    (st5, fin0) = gn_in0(st4, nid)
+    (st6, nin) = gn_nin(st5, nid)
+    (st7, fout0) = gn_out0(st6, nid)
+    (st8, nout) = gn_nout(st7, nid)
+    (st9, any_g) = loop(diff_any_grad_step, (st8, 0, nout, fout0))
+    match any_g == 0 {
+        left(_) => st9,
+        right(_) => match op < 4 {
+            left(_) => st9,
+            right(_) => match op == 4 {
+                left(_) => {
+                    // add
+                    (s0, ow) = gl_get(st9, fout0)
+                    (s1, dz) = wm1_get(s0, ow)
+                    (s2, ia) = gl_get(s1, fin0)
+                    (s3, ib) = gl_get(s2, fin0 + 1)
+                    s4 = add_grad(s3, out_gid, ia, dz)
+                    add_grad(s4, out_gid, ib, dz)
+                },
+                right(_) => match op == 5 {
+                    left(_) => {
+                        // mul
+                        (s0, ow) = gl_get(st9, fout0)
+                        (s1, dz) = wm1_get(s0, ow)
+                        (s2, ia) = gl_get(s1, fin0)
+                        (s3, ib) = gl_get(s2, fin0 + 1)
+                        (s4, pa) = wm0_get(s3, ia)
+                        (s5, pb) = wm0_get(s4, ib)
+                        (s6, da) = g_emit2(s5, out_gid, 5, 0, 0, 0, dz, pb, 5)
+                        (s7, db) = g_emit2(s6, out_gid, 5, 0, 0, 0, dz, pa, 5)
+                        s8 = add_grad(s7, out_gid, ia, da)
+                        add_grad(s8, out_gid, ib, db)
+                    },
+                    right(_) => match op == 6 {
+                        left(_) => {
+                            // rcp: da = dz * (-1 * z^2)
+                            (s0, ow) = gl_get(st9, fout0)
+                            (s1, dz) = wm1_get(s0, ow)
+                            (s2, z) = wm0_get(s1, ow)
+                            (s3, ia) = gl_get(s2, fin0)
+                            (s4, z2) = g_emit2(s3, out_gid, 5, 0, 0, 0, z, z, 5)
+                            (s5, m1) = g_const_r(s4, out_gid, 13830554455654793216)
+                            (s6, nz2) = g_emit2(s5, out_gid, 5, 0, 0, 0, m1, z2, 5)
+                            (s7, da) = g_emit2(s6, out_gid, 5, 0, 0, 0, dz, nz2, 5)
+                            add_grad(s7, out_gid, ia, da)
+                        },
+                        right(_) => match op == 7 {
+                            left(_) => {
+                                // rsqrt: da = dz * (-0.5 * z^3)
+                                (s0, ow) = gl_get(st9, fout0)
+                                (s1, dz) = wm1_get(s0, ow)
+                                (s2, z) = wm0_get(s1, ow)
+                                (s3, ia) = gl_get(s2, fin0)
+                                (s4, z2) = g_emit2(s3, out_gid, 5, 0, 0, 0, z, z, 5)
+                                (s5, z3) = g_emit2(s4, out_gid, 5, 0, 0, 0, z, z2, 5)
+                                (s6, mh) = g_const_r(s5, out_gid, 13826050856027422720)
+                                (s7, cf) = g_emit2(s6, out_gid, 5, 0, 0, 0, mh, z3, 5)
+                                (s8, da) = g_emit2(s7, out_gid, 5, 0, 0, 0, dz, cf, 5)
+                                add_grad(s8, out_gid, ia, da)
+                            },
+                            right(_) => match op == 8 {
+                                left(_) => {
+                                    // exp2: da = dz * (ln(2) * z)
+                                    (s0, ow) = gl_get(st9, fout0)
+                                    (s1, dz) = wm1_get(s0, ow)
+                                    (s2, z) = wm0_get(s1, ow)
+                                    (s3, ia) = gl_get(s2, fin0)
+                                    (s4, ln2) = g_const_r(s3, out_gid, f64_to_u64(0.6931471805599453))
+                                    (s5, c) = g_emit2(s4, out_gid, 5, 0, 0, 0, ln2, z, 5)
+                                    (s6, da) = g_emit2(s5, out_gid, 5, 0, 0, 0, dz, c, 5)
+                                    add_grad(s6, out_gid, ia, da)
+                                },
+                                right(_) => match op == 9 {
+                                    left(_) => {
+                                        // log2: da = dz * (log2(e) / a)
+                                        (s0, ow) = gl_get(st9, fout0)
+                                        (s1, dz) = wm1_get(s0, ow)
+                                        (s2, ia) = gl_get(s1, fin0)
+                                        (s3, pa) = wm0_get(s2, ia)
+                                        (s4, inv) = g_emit1(s3, out_gid, 6, 0, 0, 0, pa, 5)
+                                        (s5, l2e) = g_const_r(s4, out_gid, f64_to_u64(1.4426950408889634))
+                                        (s6, c) = g_emit2(s5, out_gid, 5, 0, 0, 0, l2e, inv, 5)
+                                        (s7, da) = g_emit2(s6, out_gid, 5, 0, 0, 0, dz, c, 5)
+                                        add_grad(s7, out_gid, ia, da)
+                                    },
+                                    right(_) => diff_rev_struct_node(st9, out_gid, nid, op, p0, p1, p2, fin0, nin, fout0, nout)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn diff_rev_struct_node(st: Buf, out_gid: Bits, nid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, fin0: Bits, nin: Bits, fout0: Bits, nout: Bits) -> Buf {
+    match op == 10 {
+        left(_) => {
+            // pair
+            (s0, ow) = gl_get(st, fout0)
+            (s1, dz) = wm1_get(s0, ow)
+            (s2, ia) = gl_get(s1, fin0)
+            (s3, ib) = gl_get(s2, fin0 + 1)
+            (s4, ta) = gw_ty(s3, ia)
+            (s5, tb) = gw_ty(s4, ib)
+            (s6, da) = g_new_wire(s5, ta)
+            (s7, db) = g_new_wire(s6, tb)
+            (s8, i0) = gl_alloc(s7, 1)
+            s9 = gl_set(s8, i0, dz)
+            (s10, o0) = gl_alloc(s9, 2)
+            s11 = gl_set(s10, o0, da)
+            s12 = gl_set(s11, o0 + 1, db)
+            (s13, _) = g_append_node(s12, out_gid, 11, 0, 0, 0, i0, 1, o0, 2)
+            s14 = add_grad(s13, out_gid, ia, da)
+            add_grad(s14, out_gid, ib, db)
+        },
+        right(_) => match op == 11 {
+            left(_) => {
+                // unpack
+                (s0, o0) = gl_get(st, fout0)
+                (s1, o1) = gl_get(s0, fout0 + 1)
+                (s2, ia) = gl_get(s1, fin0)
+                (s3, pty) = gw_ty(s2, ia)
+                (s4, da) = get_grad_or_zero(s3, out_gid, o0)
+                (s5, db) = get_grad_or_zero(s4, out_gid, o1)
+                (s6, dp) = g_emit2(s5, out_gid, 10, 0, 0, 0, da, db, pty)
+                add_grad(s6, out_gid, ia, dp)
+            },
+            right(_) => match op == 14 {
+                left(_) => {
+                    // pack_array(len=p0) -> unpack_array
+                    (s0, ow) = gl_get(st, fout0)
+                    (s1, dz) = wm1_get(s0, ow)
+                    (s2, aty) = gw_ty(s1, ow)
+                    (s3, ety) = ty_a(s2, aty)
+                    (s4, i0) = gl_alloc(s3, 1)
+                    s5 = gl_set(s4, i0, dz)
+                    (s6, o0) = gl_alloc(s5, p0)
+                    s7 = loop(d_unpack_arr_alloc_step, (s6, 0, p0, ety, o0))
+                    (s8, _) = g_append_node(s7, out_gid, 15, p0, 0, 0, i0, 1, o0, p0)
+                    loop(diff_add_arr_grads_step, (s8, out_gid, 0, p0, fin0, o0))
+                },
+                right(_) => match op == 15 {
+                    left(_) => {
+                        // unpack_array(len=p0) -> pack_array
+                        (s0, ia) = gl_get(st, fin0)
+                        (s1, aty) = gw_ty(s0, ia)
+                        (s2, din0) = gl_alloc(s1, p0)
+                        s3 = loop(diff_collect_arr_grads_step, (s2, out_gid, 0, p0, fout0, din0))
+                        (s4, dw) = g_new_wire(s3, aty)
+                        (s5, dout0) = gl_alloc(s4, 1)
+                        s6 = gl_set(s5, dout0, dw)
+                        (s7, _) = g_append_node(s6, out_gid, 14, p0, 0, 0, din0, p0, dout0, 1)
+                        add_grad(s7, out_gid, ia, dw)
+                    },
+                    right(_) => match op == 16 {
+                        left(_) => {
+                            // reshape
+                            (s0, ow) = gl_get(st, fout0)
+                            (s1, dz) = wm1_get(s0, ow)
+                            (s2, ia) = gl_get(s1, fin0)
+                            (s3, ity) = gw_ty(s2, ia)
+                            (s4, tk) = ty_kind(s3, ity)
+                            (s5, ro, ri) = match tk == 8 {
+                                left(_) => {
+                                    (t0, ol) = ty_b(s4, ity)
+                                    (t1, ea) = ty_a(t0, ity)
+                                    (t2, ek) = ty_kind(t1, ea)
+                                    match ek == 8 {
+                                        left(_) => {
+                                            (t3, il) = ty_b(t2, ea)
+                                            (t3, ol, il)
+                                        },
+                                        right(_) => (t2, ol, 1)
+                                    }
+                                },
+                                right(_) => (s4, 1, 1)
+                            }
+                            (s6, dx) = g_emit1(s5, out_gid, 16, ro, ri, 0, dz, ity)
+                            add_grad(s6, out_gid, ia, dx)
+                        },
+                        right(_) => match op == 17 {
+                            left(_) => {
+                                // index -> scatter_add
+                                (s0, ow) = gl_get(st, fout0)
+                                (s1, dy) = wm1_get(s0, ow)
+                                (s2, ia) = gl_get(s1, fin0)
+                                (s3, i_idx) = gl_get(s2, fin0 + 1)
+                                (s4, p_idx) = wm0_get(s3, i_idx)
+                                (s5, aty) = gw_ty(s4, ia)
+                                (s6, base) = get_grad_or_zero(s5, out_gid, ia)
+                                (s7, sc) = g_emit3(s6, out_gid, 18, 0, base, p_idx, dy, aty)
+                                wm1_set(s7, ia, sc)
+                            },
+                            right(_) => match op == 21 {
+                                left(_) => {
+                                    // reduce: 0=add -> broadcast, 1=max -> max_grad
+                                    (s0, ow) = gl_get(st, fout0)
+                                    (s1, dz) = wm1_get(s0, ow)
+                                    (s2, ia) = gl_get(s1, fin0)
+                                    (s3, aty) = gw_ty(s2, ia)
+                                    (s4, dx) = match p0 == 0 {
+                                        left(_) => g_emit1(s3, out_gid, 23, p1, 0, 0, dz, aty),
+                                        right(_) => {
+                                            (t0, px) = wm0_get(s3, ia)
+                                            (t1, pm) = wm0_get(t0, ow)
+                                            g_emit3(t1, out_gid, 22, p1, px, pm, dz, aty)
+                                        }
+                                    }
+                                    add_grad(s4, out_gid, ia, dx)
+                                },
+                                right(_) => match op == 23 {
+                                    left(_) => {
+                                        // broadcast(len=p0) -> reduce(.add) or unpack+sum
+                                        (s0, ow) = gl_get(st, fout0)
+                                        (s1, dz) = wm1_get(s0, ow)
+                                        (s2, ia) = gl_get(s1, fin0)
+                                        (s3, ity) = gw_ty(s2, ia)
+                                        match ity == 5 {
+                                            left(_) => {
+                                                (s4, dx) = g_emit1(s3, out_gid, 21, 0, p0, 0, dz, 5)
+                                                add_grad(s4, out_gid, ia, dx)
+                                            },
+                                            right(_) => {
+                                                (s4, i0) = gl_alloc(s3, 1)
+                                                s5 = gl_set(s4, i0, dz)
+                                                (s6, o0) = gl_alloc(s5, p0)
+                                                s7 = loop(d_unpack_arr_alloc_step, (s6, 0, p0, ity, o0))
+                                                (s8, _) = g_append_node(s7, out_gid, 15, p0, 0, 0, i0, 1, o0, p0)
+                                                loop(diff_bcast_sum_step, (s8, out_gid, 0, p0, ia, o0))
+                                            }
+                                        }
+                                    },
+                                    right(_) => diff_rev_higher_node(st, out_gid, nid, op, p0, p1, p2, fin0, nin, fout0, nout)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn diff_rev_higher_node(st: Buf, out_gid: Bits, nid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, fin0: Bits, nin: Bits, fout0: Bits, nout: Bits) -> Buf {
+    match op == 24 {
+        left(_) => {
+            // transpose
+            (s0, ow) = gl_get(st, fout0)
+            (s1, dz) = wm1_get(s0, ow)
+            (s2, ia) = gl_get(s1, fin0)
+            (s3, ity) = gw_ty(s2, ia)
+            (s4, dx) = g_emit1(s3, out_gid, 24, p1, p0, 0, dz, ity)
+            add_grad(s4, out_gid, ia, dx)
+        },
+        right(_) => match op == 25 {
+            left(_) => {
+                // matmul: p0=m, p1=n, p2=k + ta*65536 + tb*131072
+                k = band(p2, 65535)
+                ta = band(shr(p2, 16), 1)
+                tb = band(shr(p2, 17), 1)
+                (s0, ow) = gl_get(st, fout0)
+                (s1, dc) = wm1_get(s0, ow)
+                (s2, ia) = gl_get(s1, fin0)
+                (s3, ib) = gl_get(s2, fin0 + 1)
+                (s4, aw) = wm0_get(s3, ia)
+                (s5, bw) = wm0_get(s4, ib)
+                (s6, aty) = gw_ty(s5, ia)
+                (s7, bty) = gw_ty(s6, ib)
+                (s8, da) = match ta == 0 {
+                    left(_) => g_emit2(s7, out_gid, 25, p0, k, p1 + (1 - tb) * 131072, dc, bw, aty),
+                    right(_) => g_emit2(s7, out_gid, 25, k, p0, p1 + tb * 65536 + 131072, bw, dc, aty)
+                }
+                (s9, db) = match tb == 0 {
+                    left(_) => g_emit2(s8, out_gid, 25, k, p1, p0 + (1 - ta) * 65536, aw, dc, bty),
+                    right(_) => g_emit2(s8, out_gid, 25, p1, k, p0 + 65536 + ta * 131072, dc, aw, bty)
+                }
+                s10 = add_grad(s9, out_gid, ia, da)
+                add_grad(s10, out_gid, ib, db)
+            },
+            right(_) => match op == 26 {
+                left(_) => {
+                    // tril
+                    (s0, ow) = gl_get(st, fout0)
+                    (s1, dz) = wm1_get(s0, ow)
+                    (s2, ia) = gl_get(s1, fin0)
+                    (s3, ity) = gw_ty(s2, ia)
+                    (s4, dx) = g_emit1(s3, out_gid, 26, p0, p1, 0, dz, ity)
+                    add_grad(s4, out_gid, ia, dx)
+                },
+                right(_) => match op == 27 {
+                    left(_) => {
+                        // tri_solve: dR = tri_solve(!upper, L, dW); dL = tril_strict(-matmul(dR, W^T))
+                        (s0, ow) = gl_get(st, fout0)
+                        (s1, dw) = wm1_get(s0, ow)
+                        (s2, ia) = gl_get(s1, fin0)
+                        (s3, ib) = gl_get(s2, fin0 + 1)
+                        (s4, lw) = wm0_get(s3, ia)
+                        (s5, ww) = wm0_get(s4, ow)
+                        (s6, lty) = gw_ty(s5, ia)
+                        (s7, rty) = gw_ty(s6, ib)
+                        (s8, dr) = g_emit2(s7, out_gid, 27, p0, p1, 1 - p2, lw, dw, rty)
+                        (s9, rdl) = match p2 == 0 {
+                            left(_) => g_emit2(s8, out_gid, 25, p0, p0, p1 + 131072, dr, ww, lty),
+                            right(_) => g_emit2(s8, out_gid, 25, p0, p0, p1 + 131072, ww, dr, lty)
+                        }
+                        (s10, ndl) = emit_neg(s9, out_gid, lty, rdl)
+                        (s11, dl) = g_emit1(s10, out_gid, 26, p0, 0, 0, ndl, lty)
+                        s12 = add_grad(s11, out_gid, ia, dl)
+                        add_grad(s12, out_gid, ib, dr)
+                    },
+                    right(_) => match op == 20 {
+                        left(_) => {
+                            // map(body=p0, len=p1)
+                            (s0, body_lens) = diff_graph(st, p0)
+                            (s1, bl_in0) = g_in0(s0, body_lens)
+                            (s2, bl_nin) = g_nin(s1, body_lens)
+                            (s3, b_nout) = g_nout(s2, p0)
+                            (s4, b_nin) = g_nin(s3, p0)
+                            (s5, bbwd) = g_new(s4)
+                            (s6, bbin0) = gl_alloc(s5, bl_nin)
+                            s7 = g_set_inputs(s6, bbwd, bbin0, bl_nin)
+                            (s8, arg0) = load_buf(s7, 27)
+                            s9 = store_buf(s8, 27, arg0 + bl_nin)
+                            s10 = loop(diff_scan_bwd_ins_step, (s9, 0, bl_nin, bl_in0, bbin0, arg0))
+                            s11 = g_inline_to_retbuf(s10, bbwd, body_lens, arg0)
+                            s12 = store_buf(s11, 27, arg0)
+                            (s13, bbout0) = gl_alloc(s12, b_nin)
+                            s14 = g_set_outputs(s13, bbwd, bbout0, b_nin)
+                            s15 = loop(diff_scan_copy_outs_step, (s14, 0, b_nin, b_nout, bbout0))
+
+                            (s16, min0) = gl_alloc(s15, nin + nout)
+                            s17 = loop(diff_map_pmap_ins_step, (s16, 0, nin, fin0, min0))
+                            s18 = loop(diff_scan_bwd_call_in_step, (s17, out_gid, 0, nout, fout0, min0 + nin))
+                            (s19, mout0) = gl_alloc(s18, nin)
+                            s20 = loop(diff_alloc_same_tys_step, (s19, 0, nin, fin0, mout0))
+                            (s21, _) = g_append_node(s20, out_gid, 20, bbwd, p1, 0, min0, nin + nout, mout0, nin)
+                            loop(diff_add_arr_grads_step, (s21, out_gid, 0, nin, fin0, mout0))
+                        },
+                        right(_) => {
+                            // scan(step=p0, steps=p1, rev=p2): single reverse-direction multi-array BPTT scan!
+                            (s0, step_lens) = diff_graph(st, p0)
+                            (s1, sg_in0) = g_in0(s0, p0)
+                            (s2, sg_nin) = g_nin(s1, p0)
+                            (s3, sg_out0) = g_out0(s2, p0)
+                            (s4, sg_nout) = g_nout(s3, p0)
+                            nx = nin - 1
+                            ny = nout - 1
+                            (s5, s_w) = gl_get(s4, sg_in0)
+                            (s6, s_ty) = gw_ty(s5, s_w)
+
+                            (s7, sbwd) = g_new(s6)
+                            tot_in = 2 + nx + ny
+                            (s8, sbin0) = gl_alloc(s7, tot_in)
+                            s9 = g_set_inputs(s8, sbwd, sbin0, tot_in)
+                            (s10, b_dh) = g_new_wire(s9, s_ty)
+                            (s11, b_h) = g_new_wire(s10, s_ty)
+                            s12 = gl_set(s11, sbin0, b_dh)
+                            s13 = gl_set(s12, sbin0 + 1, b_h)
+                            (s14, arg0) = load_buf(s13, 27)
+                            s15 = store_buf(s14, 27, arg0 + sg_nin + sg_nout)
+                            s16 = store_buf(s15, 3045000 + arg0, b_h)
+                            s17 = loop(diff_scan_bwd_ins_step, (s16, 0, nx, sg_in0 + 1, sbin0 + 2, arg0 + 1))
+                            s18 = store_buf(s17, 3045000 + arg0 + sg_nin, b_dh)
+                            s19 = loop(diff_scan_bwd_ins_step, (s18, 0, ny, sg_out0 + 1, sbin0 + 2 + nx, arg0 + sg_nin + 1))
+                            s20 = g_inline_to_retbuf(s19, sbwd, step_lens, arg0)
+                            s21 = store_buf(s20, 27, arg0)
+                            (s22, sbout0) = gl_alloc(s21, sg_nin)
+                            s23 = g_set_outputs(s22, sbwd, sbout0, sg_nin)
+                            s24 = loop(diff_scan_copy_outs_step, (s23, 0, sg_nin, sg_nout, sbout0))
+
+                            (s25, fw_o0) = gl_get(s24, fout0)
+                            (s26, dh_fin) = get_grad_or_zero(s25, out_gid, fw_o0)
+                            (s27, hsw) = load_buf(s26, 3000000 + nid)
+                            (s28, call_in) = gl_alloc(s27, tot_in)
+                            s29 = gl_set(s28, call_in, dh_fin)
+                            s30 = gl_set(s29, call_in + 1, hsw)
+                            s31 = loop(diff_map_pmap_ins_step, (s30, 0, nx, fin0 + 1, call_in + 2))
+                            s32 = loop(diff_scan_bwd_call_in_step, (s31, out_gid, 0, ny, fout0 + 1, call_in + 2 + nx))
+                            (s33, call_out) = gl_alloc(s32, nin)
+                            s34 = loop(diff_alloc_same_tys_step, (s33, 0, nin, fin0, call_out))
+                            (s35, _) = g_append_node(s34, out_gid, 19, sbwd, p1, 1 - p2, call_in, tot_in, call_out, nin)
+                            loop(diff_add_arr_grads_step, (s35, out_gid, 0, nin, fin0, call_out))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn diff_rev_sweep_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, out_gid, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, prev) = gn_prev(st, nid)
+            st2 = diff_rev_node(st1, out_gid, nid)
+            inr((st2, out_gid, prev))
+        }
+    }
+}
+
+fn diff_count_add_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, fin0, acc) = s
+    match i < nin {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, ia) = ty_add(st2, ty)
+            inr((st3, i + 1, nin, fin0, acc + ia))
+        },
+        right(_) => inl((st, acc))
+    }
+}
+
+fn diff_emit_primal_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, fout0, dst0) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, pw) = wm0_get(st1, fw)
+            st3 = gl_set(st2, dst0 + i, pw)
+            inr((st3, i + 1, nout, fout0, dst0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_emit_dx_outs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, out_gid, i, nin, fin0, dst_pos) = s
+    match i < nin {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, ia) = ty_add(st2, ty)
+            match ia == 1 {
+                left(_) => {
+                    (s0, dx) = get_grad_or_zero(st3, out_gid, fw)
+                    s1 = gl_set(s0, dst_pos, dx)
+                    inr((s1, out_gid, i + 1, nin, fin0, dst_pos + 1))
+                },
+                right(_) => inr((st3, out_gid, i + 1, nin, fin0, dst_pos))
+            }
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn diff_graph(st: Buf, fwd_gid: Bits) -> (Buf, Bits) {
+    (st1, fin0) = g_in0(st, fwd_gid)
+    (st2, nin) = g_nin(st1, fwd_gid)
+    (st3, fout0) = g_out0(st2, fwd_gid)
+    (st4, nout) = g_nout(st3, fwd_gid)
+    (st5, head) = g_head(st4, fwd_gid)
+    (st6, tail) = g_tail(st5, fwd_gid)
+
+    (st7, out_gid) = g_new(st6)
+    (st8, oin0) = gl_alloc(st7, nin + nout)
+    st9 = g_set_inputs(st8, out_gid, oin0, nin + nout)
+    st10 = loop(diff_add_prim_ins_step, (st9, 0, nin, fin0, oin0))
+    st11 = loop(diff_add_cotan_ins_step, (st10, 0, nout, fout0, oin0 + nin))
+
+    st12 = loop(diff_fwd_sweep_step, (st11, out_gid, head))
+    st13 = loop(diff_seed_grads_step, (st12, out_gid, 0, nout, fout0, oin0 + nin))
+    st14 = loop(diff_rev_sweep_step, (st13, out_gid, tail))
+
+    (st15, n_add) = loop(diff_count_add_ins_step, (st14, 0, nin, fin0, 0))
+    (st16, oout0) = gl_alloc(st15, nout + n_add)
+    st17 = g_set_outputs(st16, out_gid, oout0, nout + n_add)
+    st18 = loop(diff_emit_primal_outs_step, (st17, 0, nout, fout0, oout0))
+    st19 = loop(diff_emit_dx_outs_step, (st18, out_gid, 0, nin, fin0, oout0 + nout))
+    (st19, out_gid)
+}
+
+// -----------------------------------------------------------------------------
+// Forward Tangent / RTRL Functor `jvp_graph`: T: D -> D
+// -----------------------------------------------------------------------------
+
+fn jvp_add_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, nin, fin0, oin0, is_tan) = s
+    match i < nin {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, nw) = g_new_wire(st2, ty)
+            st4 = match is_tan == 1 { left(_) => wm2_set(st3, fw, nw), right(_) => wm0_set(st3, fw, nw) }
+            st5 = gl_set(st4, oin0 + i, nw)
+            inr((st5, i + 1, nin, fin0, oin0, is_tan))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn jvp_map_tmap_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, fin0, din0) = s
+    match i < nin {
+        left(_) => {
+            (st1, fw) = gl_get(st, fin0 + i)
+            (st2, tw) = wm2_get(st1, fw)
+            st3 = gl_set(st2, din0 + i, tw)
+            inr((st3, i + 1, nin, fin0, din0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn jvp_alloc_tmap_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, fout0, dout0) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, ty) = gw_ty(st1, fw)
+            (st3, tw) = g_new_wire(st2, ty)
+            st4 = wm2_set(st3, fw, tw)
+            st5 = gl_set(st4, dout0 + i, tw)
+            inr((st5, i + 1, nout, fout0, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn jvp_node(st: Buf, out_gid: Bits, nid: Bits) -> Buf {
+    (st1, op) = gn_op(st, nid)
+    (st2, p0) = gn_p0(st1, nid)
+    (st3, p1) = gn_p1(st2, nid)
+    (st4, p2) = gn_p2(st3, nid)
+    (st5, fin0) = gn_in0(st4, nid)
+    (st6, nin) = gn_nin(st5, nid)
+    (st7, fout0) = gn_out0(st6, nid)
+    (st8, nout) = gn_nout(st7, nid)
+    match op == 2 {
+        left(_) => {
+            (s0, ow) = gl_get(st8, fout0)
+            (s1, pw) = g_const_r(s0, out_gid, p0)
+            (s2, tw) = g_const_r(s1, out_gid, 0)
+            s3 = wm0_set(s2, ow, pw)
+            wm2_set(s3, ow, tw)
+        },
+        right(_) => match op == 4 {
+            left(_) => {
+                (s0, ow) = gl_get(st8, fout0)
+                (s1, ia) = gl_get(s0, fin0)
+                (s2, ib) = gl_get(s1, fin0 + 1)
+                (s3, pa) = wm0_get(s2, ia)
+                (s4, pb) = wm0_get(s3, ib)
+                (s5, ta) = wm2_get(s4, ia)
+                (s6, tb) = wm2_get(s5, ib)
+                (s7, pw) = g_emit2(s6, out_gid, 4, 0, 0, 0, pa, pb, 5)
+                (s8, tw) = g_emit2(s7, out_gid, 4, 0, 0, 0, ta, tb, 5)
+                s9 = wm0_set(s8, ow, pw)
+                wm2_set(s9, ow, tw)
+            },
+            right(_) => match op == 5 {
+                left(_) => {
+                    (s0, ow) = gl_get(st8, fout0)
+                    (s1, ia) = gl_get(s0, fin0)
+                    (s2, ib) = gl_get(s1, fin0 + 1)
+                    (s3, pa) = wm0_get(s2, ia)
+                    (s4, pb) = wm0_get(s3, ib)
+                    (s5, ta) = wm2_get(s4, ia)
+                    (s6, tb) = wm2_get(s5, ib)
+                    (s7, pw) = g_emit2(s6, out_gid, 5, 0, 0, 0, pa, pb, 5)
+                    (s8, t0) = g_emit2(s7, out_gid, 5, 0, 0, 0, ta, pb, 5)
+                    (s9, t1) = g_emit2(s8, out_gid, 5, 0, 0, 0, pa, tb, 5)
+                    (s10, tw) = g_emit2(s9, out_gid, 4, 0, 0, 0, t0, t1, 5)
+                    s11 = wm0_set(s10, ow, pw)
+                    wm2_set(s11, ow, tw)
+                },
+                right(_) => match op == 6 {
+                    left(_) => {
+                        (s0, ow) = gl_get(st8, fout0)
+                        (s1, ia) = gl_get(s0, fin0)
+                        (s2, pa) = wm0_get(s1, ia)
+                        (s3, ta) = wm2_get(s2, ia)
+                        (s4, z) = g_emit1(s3, out_gid, 6, 0, 0, 0, pa, 5)
+                        (s5, z2) = g_emit2(s4, out_gid, 5, 0, 0, 0, z, z, 5)
+                        (s6, m1) = g_const_r(s5, out_gid, 13830554455654793216)
+                        (s7, nz2) = g_emit2(s6, out_gid, 5, 0, 0, 0, m1, z2, 5)
+                        (s8, tw) = g_emit2(s7, out_gid, 5, 0, 0, 0, nz2, ta, 5)
+                        s9 = wm0_set(s8, ow, z)
+                        wm2_set(s9, ow, tw)
+                    },
+                    right(_) => match op == 7 {
+                        left(_) => {
+                            (s0, ow) = gl_get(st8, fout0)
+                            (s1, ia) = gl_get(s0, fin0)
+                            (s2, pa) = wm0_get(s1, ia)
+                            (s3, ta) = wm2_get(s2, ia)
+                            (s4, z) = g_emit1(s3, out_gid, 7, 0, 0, 0, pa, 5)
+                            (s5, z2) = g_emit2(s4, out_gid, 5, 0, 0, 0, z, z, 5)
+                            (s6, z3) = g_emit2(s5, out_gid, 5, 0, 0, 0, z, z2, 5)
+                            (s7, mh) = g_const_r(s6, out_gid, 13826050856027422720)
+                            (s8, c) = g_emit2(s7, out_gid, 5, 0, 0, 0, mh, z3, 5)
+                            (s9, tw) = g_emit2(s8, out_gid, 5, 0, 0, 0, c, ta, 5)
+                            s10 = wm0_set(s9, ow, z)
+                            wm2_set(s10, ow, tw)
+                        },
+                        right(_) => match op == 19 {
+                            left(_) => {
+                                // T(Scan(step)) -> single O(1)-memory RTRL Scan over (pair(h, th), x..., tx...)!
+                                (s0, step_jvp) = jvp_graph(st8, p0)
+                                (s1, sg_in0) = g_in0(s0, p0)
+                                (s2, sg_nin) = g_nin(s1, p0)
+                                (s3, sg_nout) = g_nout(s2, p0)
+                                nx = nin - 1
+                                ny = nout - 1
+                                (s4, h_w) = gl_get(s3, fin0)
+                                (s5, s_ty) = gw_ty(s4, h_w)
+                                (s6, ss_ty) = intern_pair(s5, s_ty, s_ty)
+
+                                (s7, sp_g) = g_new(s6)
+                                (s8, spin0) = gl_alloc(s7, 1 + 2 * nx)
+                                s9 = g_set_inputs(s8, sp_g, spin0, 1 + 2 * nx)
+                                (s10, st_in) = g_new_wire(s9, ss_ty)
+                                s11 = gl_set(s10, spin0, st_in)
+                                (s12, ph) = g_new_wire(s11, s_ty)
+                                (s13, th) = g_new_wire(s12, s_ty)
+                                (s14, ui0) = gl_alloc(s13, 1)
+                                s15 = gl_set(s14, ui0, st_in)
+                                (s16, uo0) = gl_alloc(s15, 2)
+                                s17 = gl_set(s16, uo0, ph)
+                                s18 = gl_set(s17, uo0 + 1, th)
+                                (s19, _) = g_append_node(s18, sp_g, 11, 0, 0, 0, ui0, 1, uo0, 2)
+
+                                (s20, arg0) = load_buf(s19, 27)
+                                s21 = store_buf(s20, 27, arg0 + 2 * sg_nin)
+                                s22 = store_buf(s21, 3045000 + arg0, ph)
+                                s23 = loop(diff_scan_bwd_ins_step, (s22, 0, nx, sg_in0 + 1, spin0 + 1, arg0 + 1))
+                                s24 = store_buf(s23, 3045000 + arg0 + sg_nin, th)
+                                s25 = loop(diff_scan_bwd_ins_step, (s24, 0, nx, sg_in0 + 1, spin0 + 1 + nx, arg0 + sg_nin + 1))
+                                s26 = g_inline_to_retbuf(s25, sp_g, step_jvp, arg0)
+                                s27 = store_buf(s26, 27, arg0)
+
+                                (s28, j_hp) = load_buf(s27, 860000)
+                                (s29, j_ht) = load_buf(s28, 860000 + sg_nout * 2)
+                                (s30, st_nxt) = g_emit2(s29, sp_g, 10, 0, 0, 0, j_hp, j_ht, ss_ty)
+                                (s31, spout0) = gl_alloc(s30, 1 + 2 * ny)
+                                s32 = g_set_outputs(s31, sp_g, spout0, 1 + 2 * ny)
+                                s33 = gl_set(s32, spout0, st_nxt)
+                                s34 = loop(diff_scan_copy_outs_step, (s33, 0, ny, 1, spout0 + 1))
+                                s35 = loop(diff_scan_copy_outs_step, (s34, 0, ny, sg_nout + 1, spout0 + 1 + ny))
+
+                                (s36, p_h0) = wm0_get(s35, h_w)
+                                (s37, t_h0) = wm2_get(s36, h_w)
+                                (s38, st0_w) = g_emit2(s37, out_gid, 10, 0, 0, 0, p_h0, t_h0, ss_ty)
+                                (s39, sc_in) = gl_alloc(s38, 1 + 2 * nx)
+                                s40 = gl_set(s39, sc_in, st0_w)
+                                s41 = loop(diff_map_pmap_ins_step, (s40, 0, nx, fin0 + 1, sc_in + 1))
+                                s42 = loop(jvp_map_tmap_ins_step, (s41, 0, nx, fin0 + 1, sc_in + 1 + nx))
+                                (s43, sc_out) = gl_alloc(s42, 1 + 2 * ny)
+                                (s44, fin_st) = g_new_wire(s43, ss_ty)
+                                s45 = gl_set(s44, sc_out, fin_st)
+                                s46 = loop(diff_alloc_pmap_outs_step, (s45, 0, ny, fout0 + 1, sc_out + 1))
+                                s47 = loop(jvp_alloc_tmap_outs_step, (s46, 0, ny, fout0 + 1, sc_out + 1 + ny))
+                                (s48, _) = g_append_node(s47, out_gid, 19, sp_g, p1, p2, sc_in, 1 + 2 * nx, sc_out, 1 + 2 * ny)
+
+                                (s49, fo0) = gl_get(s48, fout0)
+                                (s50, pf) = g_new_wire(s49, s_ty)
+                                (s51, tf) = g_new_wire(s50, s_ty)
+                                (s52, fi0) = gl_alloc(s51, 1)
+                                s53 = gl_set(s52, fi0, fin_st)
+                                (s54, fo_l) = gl_alloc(s53, 2)
+                                s55 = gl_set(s54, fo_l, pf)
+                                s56 = gl_set(s55, fo_l + 1, tf)
+                                (s57, _) = g_append_node(s56, out_gid, 11, 0, 0, 0, fi0, 1, fo_l, 2)
+                                s58 = wm0_set(s57, fo0, pf)
+                                wm2_set(s58, fo0, tf)
+                            },
+                            right(_) => {
+                                // Linear/structural ops (pair, unpack, pack_array, unpack_array, reshape, broadcast, transpose, tril)
+                                (s0, pin0) = gl_alloc(st8, nin)
+                                s1 = loop(diff_map_pmap_ins_step, (s0, 0, nin, fin0, pin0))
+                                (s2, pout0) = gl_alloc(s1, nout)
+                                s3 = loop(diff_alloc_pmap_outs_step, (s2, 0, nout, fout0, pout0))
+                                (s4, _) = g_append_node(s3, out_gid, op, p0, p1, p2, pin0, nin, pout0, nout)
+                                (s5, tin0) = gl_alloc(s4, nin)
+                                s6 = loop(jvp_map_tmap_ins_step, (s5, 0, nin, fin0, tin0))
+                                (s7, tout0) = gl_alloc(s6, nout)
+                                s8 = loop(jvp_alloc_tmap_outs_step, (s7, 0, nout, fout0, tout0))
+                                (s9, _) = g_append_node(s8, out_gid, op, p0, p1, p2, tin0, nin, tout0, nout)
+                                s9
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn jvp_sweep_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, out_gid, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, nxt) = gn_next(st, nid)
+            st2 = jvp_node(st1, out_gid, nid)
+            inr((st2, out_gid, nxt))
+        }
+    }
+}
+
+fn jvp_emit_touts_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, fout0, dst0) = s
+    match i < nout {
+        left(_) => {
+            (st1, fw) = gl_get(st, fout0 + i)
+            (st2, tw) = wm2_get(st1, fw)
+            st3 = gl_set(st2, dst0 + i, tw)
+            inr((st3, i + 1, nout, fout0, dst0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn jvp_graph(st: Buf, fwd_gid: Bits) -> (Buf, Bits) {
+    (st1, fin0) = g_in0(st, fwd_gid)
+    (st2, nin) = g_nin(st1, fwd_gid)
+    (st3, fout0) = g_out0(st2, fwd_gid)
+    (st4, nout) = g_nout(st3, fwd_gid)
+    (st5, head) = g_head(st4, fwd_gid)
+
+    (st6, out_gid) = g_new(st5)
+    (st7, oin0) = gl_alloc(st6, 2 * nin)
+    st8 = g_set_inputs(st7, out_gid, oin0, 2 * nin)
+    st9 = loop(jvp_add_ins_step, (st8, 0, nin, fin0, oin0, 0))
+    st10 = loop(jvp_add_ins_step, (st9, 0, nin, fin0, oin0 + nin, 1))
+    st11 = loop(jvp_sweep_step, (st10, out_gid, head))
+
+    (st12, oout0) = gl_alloc(st11, 2 * nout)
+    st13 = g_set_outputs(st12, out_gid, oout0, 2 * nout)
+    st14 = loop(diff_emit_primal_outs_step, (st13, 0, nout, fout0, oout0))
+    st15 = loop(jvp_emit_touts_step, (st14, 0, nout, fout0, oout0 + nout))
+    (st15, out_gid)
+}
+
+// -----------------------------------------------------------------------------
+// Fixed-Point Equational Rewriter (`opt_graph`: β/η, ConstFold, Ring, CSE, Fuse, DCE)
+// -----------------------------------------------------------------------------
+// CSE_TBL at 2980000 (4096 x 4w: tag, a, b, wire), count in word 30.
+// Out-wire metadata in W_META[w*3]: +0=tag (1=const_real, 2=neg_of, 3=pair, 4=pack_arr, 5=trans_of), +1=v0, +2=v1.
+
+fn cse_find_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, cnt, tag, a, b) = s
+    match i < cnt {
+        left(_) => {
+            base = 2980000 + i * 4
+            (st1, ct) = load_buf(st, base)
+            (st2, ca) = load_buf(st1, base + 1)
+            (st3, cb) = load_buf(st2, base + 2)
+            hit = match ct == tag { left(_) => match ca == a { left(_) => match cb == b { left(_) => 1, right(_) => 0 }, right(_) => 0 }, right(_) => 0 }
+            match hit == 1 {
+                left(_) => {
+                    (st4, cw) = load_buf(st3, base + 3)
+                    inl((st4, cw))
+                },
+                right(_) => inr((st3, i + 1, cnt, tag, a, b))
+            }
+        },
+        right(_) => inl((st, 999999))
+    }
+}
+
+fn cse_lookup(st: Buf, tag: Bits, a: Bits, b: Bits) -> (Buf, Bits) {
+    (st1, cnt) = load_buf(st, 30)
+    loop(cse_find_step, (st1, 0, cnt, tag, a, b))
+}
+
+fn cse_put(st: Buf, tag: Bits, a: Bits, b: Bits, w: Bits) -> Buf {
+    (st1, cnt) = load_buf(st, 30)
+    match cnt < 4096 {
+        left(_) => {
+            base = 2980000 + cnt * 4
+            st2 = store_buf(st1, base, tag)
+            st3 = store_buf(st2, base + 1, a)
+            st4 = store_buf(st3, base + 2, b)
+            st5 = store_buf(st4, base + 3, w)
+            store_buf(st5, 30, cnt + 1)
+        },
+        right(_) => st1
+    }
+}
+
+fn rw_emit_const(st: Buf, out_gid: Bits, raw_bits: Bits) -> (Buf, Bits) {
+    // Normalize -0.0 -> +0.0
+    nb = match shl(raw_bits, 1) == 0 { left(_) => 0, right(_) => raw_bits }
+    (st1, hit) = cse_lookup(st, 1, nb, 0)
+    match hit == 999999 {
+        left(_) => {
+            (st2, w) = g_const_r(st1, out_gid, nb)
+            st3 = wm0_set(st2, w, 1)
+            st4 = wm1_set(st3, w, nb)
+            st5 = cse_put(st4, 1, nb, 0, w)
+            (st5, w)
+        },
+        right(_) => (st1, hit)
+    }
+}
+
+fn rw_init_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, sin0, oin0) = s
+    match i < nin {
+        left(_) => {
+            (st1, sw) = gl_get(st, sin0 + i)
+            (st2, ty) = gw_ty(st1, sw)
+            (st3, nw) = g_new_wire(st2, ty)
+            st4 = wmap_set(st3, sw, nw)
+            st5 = wm0_set(st4, nw, 0)
+            st6 = gl_set(st5, oin0 + i, nw)
+            inr((st6, i + 1, nin, sin0, oin0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_map_pack_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, sout0, pin0) = s
+    match i < n {
+        left(_) => {
+            (st1, sow) = gl_get(st, sout0 + i)
+            (st2, pw) = gl_get(st1, pin0 + i)
+            st3 = wmap_set(st2, sow, pw)
+            inr((st3, i + 1, n, sout0, pin0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_emit_default_node(st: Buf, out_gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, sin0: Bits, nin: Bits, sout0: Bits, nout: Bits) -> (Buf, Bits) {
+    (st1, din0) = gl_alloc(st, nin)
+    st2 = loop(inline_map_ins_step, (st1, 0, nin, sin0, din0))
+    (st3, dout0) = gl_alloc(st2, nout)
+    st4 = loop(inline_alloc_outs_step, (st3, 0, nout, sout0, dout0))
+    (st5, new_nid) = g_append_node(st4, out_gid, op, p0, p1, p2, din0, nin, dout0, nout)
+    // Clear out-wire metadata tag for newly created outputs
+    st6 = match 0 < nout {
+        left(_) => {
+            (s0, ow0) = gl_get(st5, dout0)
+            wm0_set(s0, ow0, 0)
+        },
+        right(_) => st5
+    }
+    (st6, new_nid)
+}
+
+fn rw_node(st: Buf, out_gid: Bits, nid: Bits) -> Buf {
+    (st1, op) = gn_op(st, nid)
+    (st2, p0) = gn_p0(st1, nid)
+    (st3, p1) = gn_p1(st2, nid)
+    (st4, p2) = gn_p2(st3, nid)
+    (st5, sin0) = gn_in0(st4, nid)
+    (st6, nin) = gn_nin(st5, nid)
+    (st7, sout0) = gn_out0(st6, nid)
+    (st8, nout) = gn_nout(st7, nid)
+    match op == 2 {
+        left(_) => {
+            (s0, sow) = gl_get(st8, sout0)
+            (s1, nw) = rw_emit_const(s0, out_gid, p0)
+            wmap_set(s1, sow, nw)
+        },
+        right(_) => match op == 4 {
+            left(_) => {
+                // add: const-fold, x+0=x, commutative CSE
+                (s0, sow) = gl_get(st8, sout0)
+                (s1, ia) = gl_get(s0, sin0)
+                (s2, ib) = gl_get(s1, sin0 + 1)
+                (s3, a) = wmap_get(s2, ia)
+                (s4, b) = wmap_get(s3, ib)
+                (s5, ta) = wm0_get(s4, a)
+                (s6, tb) = wm0_get(s5, b)
+                (s7, va) = wm1_get(s6, a)
+                (s8, vb) = wm1_get(s7, b)
+                match ta * tb == 1 {
+                    left(_) => {
+                        fb = f64_to_u64(u64_to_f64(va) + u64_to_f64(vb))
+                        (s9, nw) = rw_emit_const(s8, out_gid, fb)
+                        wmap_set(s9, sow, nw)
+                    },
+                    right(_) => match ta == 1 {
+                        left(_) => match va == 0 {
+                            left(_) => wmap_set(s8, sow, b),
+                            right(_) => rw_emit_comm(s8, out_gid, 4, 2, a, b, sow)
+                        },
+                        right(_) => match tb == 1 {
+                            left(_) => match vb == 0 {
+                                left(_) => wmap_set(s8, sow, a),
+                                right(_) => rw_emit_comm(s8, out_gid, 4, 2, a, b, sow)
+                            },
+                            right(_) => rw_emit_comm(s8, out_gid, 4, 2, a, b, sow)
+                        }
+                    }
+                }
+            },
+            right(_) => match op == 5 {
+                left(_) => {
+                    // mul: const-fold, x*0=0, x*1=x, -(-x)=x, commutative CSE
+                    (s0, sow) = gl_get(st8, sout0)
+                    (s1, ia) = gl_get(s0, sin0)
+                    (s2, ib) = gl_get(s1, sin0 + 1)
+                    (s3, a) = wmap_get(s2, ia)
+                    (s4, b) = wmap_get(s3, ib)
+                    (s5, ta) = wm0_get(s4, a)
+                    (s6, tb) = wm0_get(s5, b)
+                    (s7, va) = wm1_get(s6, a)
+                    (s8, vb) = wm1_get(s7, b)
+                    m1_bits = 13830554455654793216
+                    one_bits = 4607182418800017408
+                    match ta * tb == 1 {
+                        left(_) => {
+                            fb = f64_to_u64(u64_to_f64(va) * u64_to_f64(vb))
+                            (s9, nw) = rw_emit_const(s8, out_gid, fb)
+                            wmap_set(s9, sow, nw)
+                        },
+                        right(_) => {
+                            is_zero = match ta == 1 { left(_) => match va == 0 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+                                    + match tb == 1 { left(_) => match vb == 0 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+                            match 0 < is_zero {
+                                left(_) => {
+                                    (s9, zw) = rw_emit_const(s8, out_gid, 0)
+                                    wmap_set(s9, sow, zw)
+                                },
+                                right(_) => match ta == 1 {
+                                    left(_) => match va == one_bits {
+                                        left(_) => wmap_set(s8, sow, b),
+                                        right(_) => match va == m1_bits {
+                                            left(_) => match tb == 2 {
+                                                left(_) => wmap_set(s8, sow, vb),
+                                                right(_) => rw_emit_mul_neg(s8, out_gid, a, b, b, sow)
+                                            },
+                                            right(_) => rw_emit_comm(s8, out_gid, 5, 3, a, b, sow)
+                                        }
+                                    },
+                                    right(_) => match tb == 1 {
+                                        left(_) => match vb == one_bits {
+                                            left(_) => wmap_set(s8, sow, a),
+                                            right(_) => match vb == m1_bits {
+                                                left(_) => match ta == 2 {
+                                                    left(_) => wmap_set(s8, sow, va),
+                                                    right(_) => rw_emit_mul_neg(s8, out_gid, a, b, a, sow)
+                                                },
+                                                right(_) => rw_emit_comm(s8, out_gid, 5, 3, a, b, sow)
+                                            }
+                                        },
+                                        right(_) => rw_emit_comm(s8, out_gid, 5, 3, a, b, sow)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                right(_) => match op < 10 {
+                    left(_) => {
+                        // 6=rcp, 7=rsqrt, 8=exp2, 9=log2: const-fold + CSE
+                        (s0, sow) = gl_get(st8, sout0)
+                        (s1, ia) = gl_get(s0, sin0)
+                        (s2, a) = wmap_get(s1, ia)
+                        (s3, ta) = wm0_get(s2, a)
+                        (s4, va) = wm1_get(s3, a)
+                        match ta == 1 {
+                            left(_) => {
+                                xv = u64_to_f64(va)
+                                rv = match op == 6 { left(_) => rcp(xv), right(_) =>
+                                     match op == 7 { left(_) => rsqrt(xv), right(_) =>
+                                     match op == 8 { left(_) => exp2(xv), right(_) => log2(xv) }}}
+                                (s5, nw) = rw_emit_const(s4, out_gid, f64_to_u64(rv))
+                                wmap_set(s5, sow, nw)
+                            },
+                            right(_) => {
+                                (s5, hit) = cse_lookup(s4, op, a, 0)
+                                match hit == 999999 {
+                                    left(_) => {
+                                        (s6, nw) = g_emit1(s5, out_gid, op, 0, 0, 0, a, 5)
+                                        s7 = wm0_set(s6, nw, 0)
+                                        s8 = cse_put(s7, op, a, 0, nw)
+                                        wmap_set(s8, sow, nw)
+                                    },
+                                    right(_) => wmap_set(s5, sow, hit)
+                                }
+                            }
+                        }
+                    },
+                    right(_) => rw_struct_node(st8, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                }
+            }
+        }
+    }
+}
+
+fn rw_emit_comm(st: Buf, out_gid: Bits, op: Bits, ctag: Bits, a: Bits, b: Bits, sow: Bits) -> Buf {
+    lo = match a < b { left(_) => a, right(_) => b }
+    hi = match a < b { left(_) => b, right(_) => a }
+    (st1, hit) = cse_lookup(st, ctag, lo, hi)
+    match hit == 999999 {
+        left(_) => {
+            (st2, nw) = g_emit2(st1, out_gid, op, 0, 0, 0, lo, hi, 5)
+            st3 = wm0_set(st2, nw, 0)
+            st4 = cse_put(st3, ctag, lo, hi, nw)
+            wmap_set(st4, sow, nw)
+        },
+        right(_) => wmap_set(st1, sow, hit)
+    }
+}
+
+fn rw_emit_mul_neg(st: Buf, out_gid: Bits, a: Bits, b: Bits, orig_x: Bits, sow: Bits) -> Buf {
+    lo = match a < b { left(_) => a, right(_) => b }
+    hi = match a < b { left(_) => b, right(_) => a }
+    (st1, hit) = cse_lookup(st, 3, lo, hi)
+    match hit == 999999 {
+        left(_) => {
+            (st2, nw) = g_emit2(st1, out_gid, 5, 0, 0, 0, lo, hi, 5)
+            st3 = wm0_set(st2, nw, 2)
+            st4 = wm1_set(st3, nw, orig_x)
+            st5 = cse_put(st4, 3, lo, hi, nw)
+            wmap_set(st5, sow, nw)
+        },
+        right(_) => wmap_set(st1, sow, hit)
+    }
+}
+
+fn rw_struct_node(st: Buf, out_gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, sin0: Bits, nin: Bits, sout0: Bits, nout: Bits) -> Buf {
+    match op == 10 {
+        left(_) => {
+            // pair
+            (s0, sow) = gl_get(st, sout0)
+            (s1, ia) = gl_get(s0, sin0)
+            (s2, ib) = gl_get(s1, sin0 + 1)
+            (s3, a) = wmap_get(s2, ia)
+            (s4, b) = wmap_get(s3, ib)
+            (s5, oty) = gw_ty(s4, sow)
+            (s6, nw) = g_emit2(s5, out_gid, 10, 0, 0, 0, a, b, oty)
+            s7 = wm0_set(s6, nw, 3)
+            s8 = wm1_set(s7, nw, a)
+            s9 = wm2_set(s8, nw, b)
+            wmap_set(s9, sow, nw)
+        },
+        right(_) => match op == 11 {
+            left(_) => {
+                // unpack(pair(a,b)) => (a, b)
+                (s0, ia) = gl_get(st, sin0)
+                (s1, a) = wmap_get(s0, ia)
+                (s2, ta) = wm0_get(s1, a)
+                match ta == 3 {
+                    left(_) => {
+                        (s3, pa) = wm1_get(s2, a)
+                        (s4, pb) = wm2_get(s3, a)
+                        (s5, o0) = gl_get(s4, sout0)
+                        (s6, o1) = gl_get(s5, sout0 + 1)
+                        s7 = wmap_set(s6, o0, pa)
+                        wmap_set(s7, o1, pb)
+                    },
+                    right(_) => {
+                        (s3, _) = rw_emit_default_node(s2, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                        s3
+                    }
+                }
+            },
+            right(_) => match op == 14 {
+                left(_) => {
+                    // pack_array
+                    (s0, sow) = gl_get(st, sout0)
+                    (s1, new_nid) = rw_emit_default_node(s0, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                    (s2, nw) = wmap_get(s1, sow)
+                    s3 = wm0_set(s2, nw, 4)
+                    wm1_set(s3, nw, new_nid)
+                },
+                right(_) => match op == 15 {
+                    left(_) => {
+                        // unpack_array(pack_array(e...)) => e...
+                        (s0, ia) = gl_get(st, sin0)
+                        (s1, a) = wmap_get(s0, ia)
+                        (s2, ta) = wm0_get(s1, a)
+                        match ta == 4 {
+                            left(_) => {
+                                (s3, pnid) = wm1_get(s2, a)
+                                (s4, pin0) = gn_in0(s3, pnid)
+                                loop(rw_map_pack_outs_step, (s4, 0, p0, sout0, pin0))
+                            },
+                            right(_) => {
+                                (s3, _) = rw_emit_default_node(s2, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                                s3
+                            }
+                        }
+                    },
+                    right(_) => match op == 24 {
+                        left(_) => {
+                            // transpose(transpose(x)) => x; record trans_of
+                            (s0, sow) = gl_get(st, sout0)
+                            (s1, ia) = gl_get(s0, sin0)
+                            (s2, a) = wmap_get(s1, ia)
+                            (s3, ta) = wm0_get(s2, a)
+                            match ta == 5 {
+                                left(_) => {
+                                    (s4, orig) = wm1_get(s3, a)
+                                    wmap_set(s4, sow, orig)
+                                },
+                                right(_) => {
+                                    (s4, oty) = gw_ty(s3, sow)
+                                    (s5, nw) = g_emit1(s4, out_gid, 24, p0, p1, 0, a, oty)
+                                    s6 = wm0_set(s5, nw, 5)
+                                    s7 = wm1_set(s6, nw, a)
+                                    wmap_set(s7, sow, nw)
+                                }
+                            }
+                        },
+                        right(_) => match op == 25 {
+                            left(_) => {
+                                // matmul transpose fusion!
+                                (s0, sow) = gl_get(st, sout0)
+                                (s1, ia) = gl_get(s0, sin0)
+                                (s2, ib) = gl_get(s1, sin0 + 1)
+                                (s3, a0) = wmap_get(s2, ia)
+                                (s4, b0) = wmap_get(s3, ib)
+                                (s5, ma) = wm0_get(s4, a0)
+                                (s6, mb) = wm0_get(s5, b0)
+                                k = band(p2, 65535)
+                                ta0 = band(shr(p2, 16), 1)
+                                tb0 = band(shr(p2, 17), 1)
+                                (s7, aw, ta1) = match ma == 5 {
+                                    left(_) => {
+                                        (t0, oa) = wm1_get(s6, a0)
+                                        (t0, oa, 1 - ta0)
+                                    },
+                                    right(_) => (s6, a0, ta0)
+                                }
+                                (s8, bw, tb1) = match mb == 5 {
+                                    left(_) => {
+                                        (t0, ob) = wm1_get(s7, b0)
+                                        (t0, ob, 1 - tb0)
+                                    },
+                                    right(_) => (s7, b0, tb0)
+                                }
+                                (s9, oty) = gw_ty(s8, sow)
+                                (s10, nw) = g_emit2(s9, out_gid, 25, p0, p1, k + ta1 * 65536 + tb1 * 131072, aw, bw, oty)
+                                s11 = wm0_set(s10, nw, 0)
+                                wmap_set(s11, sow, nw)
+                            },
+                            right(_) => {
+                                (s0, _) = rw_emit_default_node(st, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                                s0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn rw_pass_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, out_gid, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, nxt) = gn_next(st, nid)
+            st2 = rw_node(st1, out_gid, nid)
+            inr((st2, out_gid, nxt))
+        }
+    }
+}
+
+fn rw_emit_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, sout0, oout0) = s
+    match i < nout {
+        left(_) => {
+            (st1, sw) = gl_get(st, sout0 + i)
+            (st2, dw) = wmap_get(st1, sw)
+            st3 = gl_set(st2, oout0 + i, dw)
+            inr((st3, i + 1, nout, sout0, oout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rewrite_pass(st: Buf, src_gid: Bits) -> (Buf, Bits) {
+    st0 = store_buf(st, 30, 0)
+    (st1, sin0) = g_in0(st0, src_gid)
+    (st2, nin) = g_nin(st1, src_gid)
+    (st3, sout0) = g_out0(st2, src_gid)
+    (st4, nout) = g_nout(st3, src_gid)
+    (st5, head) = g_head(st4, src_gid)
+    (st6, out_gid) = g_new(st5)
+    (st7, oin0) = gl_alloc(st6, nin)
+    st8 = g_set_inputs(st7, out_gid, oin0, nin)
+    st9 = loop(rw_init_ins_step, (st8, 0, nin, sin0, oin0))
+    st10 = loop(rw_pass_step, (st9, out_gid, head))
+    (st11, oout0) = gl_alloc(st10, nout)
+    st12 = g_set_outputs(st11, out_gid, oout0, nout)
+    st13 = loop(rw_emit_outs_step, (st12, 0, nout, sout0, oout0))
+    (st13, out_gid)
+}
+
+// Dead-Wire Elimination (walks `tail -> prev` backward!)
+
+fn dce_clear_list_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, l0) = s
+    match i < n {
+        left(_) => {
+            (st1, w) = gl_get(st, l0 + i)
+            st2 = wm0_set(st1, w, 0)
+            inr((st2, i + 1, n, l0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn dce_clear_nodes_step(s: (Buf, Bits)) -> Buf | (Buf, Bits) {
+    (st, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, o0) = gn_out0(st, nid)
+            (st2, nout) = gn_nout(st1, nid)
+            (st3, nxt) = gn_next(st2, nid)
+            st4 = store_buf(st3, 3000000 + nid, 0)
+            st5 = loop(dce_clear_list_step, (st4, 0, nout, o0))
+            inr((st5, nxt))
+        }
+    }
+}
+
+fn dce_mark_list_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, l0) = s
+    match i < n {
+        left(_) => {
+            (st1, w) = gl_get(st, l0 + i)
+            st2 = wm0_set(st1, w, 1)
+            inr((st2, i + 1, n, l0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn dce_any_live_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (st, i, n, l0) = s
+    match i < n {
+        left(_) => {
+            (st1, w) = gl_get(st, l0 + i)
+            (st2, lv) = wm0_get(st1, w)
+            match lv == 1 { left(_) => inl((st2, 1)), right(_) => inr((st2, i + 1, n, l0)) }
+        },
+        right(_) => inl((st, 0))
+    }
+}
+
+fn dce_back_step(s: (Buf, Bits)) -> Buf | (Buf, Bits) {
+    (st, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, i0) = gn_in0(st, nid)
+            (st2, nin) = gn_nin(st1, nid)
+            (st3, o0) = gn_out0(st2, nid)
+            (st4, nout) = gn_nout(st3, nid)
+            (st5, prev) = gn_prev(st4, nid)
+            (st6, live) = loop(dce_any_live_step, (st5, 0, nout, o0))
+            st7 = match live == 1 {
+                left(_) => {
+                    s0 = store_buf(st6, 3000000 + nid, 1)
+                    loop(dce_mark_list_step, (s0, 0, nin, i0))
+                },
+                right(_) => st6
+            }
+            inr((st7, prev))
+        }
+    }
+}
+
+fn dce_copy_live_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, out_gid, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, nxt) = gn_next(st, nid)
+            (st2, lv) = load_buf(st1, 3000000 + nid)
+            st3 = match lv == 1 {
+                left(_) => {
+                    (s0, op) = gn_op(st2, nid)
+                    (s1, p0) = gn_p0(s0, nid)
+                    (s2, p1) = gn_p1(s1, nid)
+                    (s3, p2) = gn_p2(s2, nid)
+                    (s4, sin0) = gn_in0(s3, nid)
+                    (s5, nin) = gn_nin(s4, nid)
+                    (s6, sout0) = gn_out0(s5, nid)
+                    (s7, nout) = gn_nout(s6, nid)
+                    (s8, _) = rw_emit_default_node(s7, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                    s8
+                },
+                right(_) => st2
+            }
+            inr((st3, out_gid, nxt))
+        }
+    }
+}
+
+fn dead_wire_elim(st: Buf, src_gid: Bits) -> (Buf, Bits) {
+    (st1, sin0) = g_in0(st, src_gid)
+    (st2, nin) = g_nin(st1, src_gid)
+    (st3, sout0) = g_out0(st2, src_gid)
+    (st4, nout) = g_nout(st3, src_gid)
+    (st5, head) = g_head(st4, src_gid)
+    (st6, tail) = g_tail(st5, src_gid)
+
+    st7 = loop(dce_clear_list_step, (st6, 0, nin, sin0))
+    st8 = loop(dce_clear_nodes_step, (st7, head))
+    st9 = loop(dce_mark_list_step, (st8, 0, nout, sout0))
+    st10 = loop(dce_back_step, (st9, tail))
+
+    (st11, out_gid) = g_new(st10)
+    (st12, oin0) = gl_alloc(st11, nin)
+    st13 = g_set_inputs(st12, out_gid, oin0, nin)
+    st14 = loop(rw_init_ins_step, (st13, 0, nin, sin0, oin0))
+    st15 = loop(dce_copy_live_step, (st14, out_gid, head))
+    (st16, oout0) = gl_alloc(st15, nout)
+    st17 = g_set_outputs(st16, out_gid, oout0, nout)
+    st18 = loop(rw_emit_outs_step, (st17, 0, nout, sout0, oout0))
+    (st18, out_gid)
+}
+
+fn opt_subgraphs_step(s: (Buf, Bits)) -> Buf | (Buf, Bits) {
+    (st, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, op) = gn_op(st, nid)
+            (st2, p0) = gn_p0(st1, nid)
+            (st3, nxt) = gn_next(st2, nid)
+            is_sg = match op == 19 { left(_) => 1, right(_) => match op == 20 { left(_) => 1, right(_) => 0 } }
+            st4 = match is_sg == 1 {
+                left(_) => {
+                    (s0, opt_sg) = opt_graph(st3, p0)
+                    store_buf(s0, 2180000 + nid * 10 + 1, opt_sg)
+                },
+                right(_) => st3
+            }
+            inr((st4, nxt))
+        }
+    }
+}
+
+fn opt_fixpoint_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
+    (st, cur_gid, iter) = s
+    match iter < 8 {
+        left(_) => {
+            (st1, old_nc) = g_ncnt(st, cur_gid)
+            (st2, rw_gid) = rewrite_pass(st1, cur_gid)
+            (st3, pr_gid) = dead_wire_elim(st2, rw_gid)
+            (st4, new_nc) = g_ncnt(st3, pr_gid)
+            match new_nc < old_nc {
+                left(_) => inr((st4, pr_gid, iter + 1)),
+                right(_) => inl((st4, pr_gid))
+            }
+        },
+        right(_) => inl((st, cur_gid))
+    }
+}
+
+fn opt_graph(st: Buf, src_gid: Bits) -> (Buf, Bits) {
+    (st1, head) = g_head(st, src_gid)
+    st2 = loop(opt_subgraphs_step, (st1, head))
+    loop(opt_fixpoint_step, (st2, src_gid, 0))
+}

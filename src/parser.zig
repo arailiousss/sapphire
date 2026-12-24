@@ -887,6 +887,36 @@ const Parser = struct {
                 const bty = try self.tp.cap(self.gpa, .buf);
                 const outs = try g.emitMulti(self.gpa, .write_stdout, &.{ bw, nw }, &.{ bty, TypePool.BITS });
                 return self.gpa.dupe(Wire, outs);
+            } else if (std.mem.eql(u8, nm, "emit_str")) {
+                // Pure syntax sugar: `emit_str(buf, off, "text")` -> chain of `store_u8`s returning `(Buf, off + len)` (0 new IR ops!).
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                var bw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const off_w = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const stok = try self.expect(.str_lit);
+                _ = try self.expect(.rparen);
+                const bty = try self.tp.cap(self.gpa, .buf);
+                var k: usize = 0;
+                var pos_b: u64 = 0;
+                while (k < stok.text.len) {
+                    var byte_v: u8 = stok.text[k];
+                    if (byte_v == '\\' and k + 1 < stok.text.len) {
+                        byte_v = unescapeChar(stok.text[k .. k + 2]) orelse return error.UnexpectedChar;
+                        k += 2;
+                    } else {
+                        k += 1;
+                    }
+                    const c_off = try g.emit(self.gpa, .{ .const_bits = pos_b }, &.{}, TypePool.BITS);
+                    const idx_w = try g.emit(self.gpa, .iadd, &.{ off_w, c_off }, TypePool.BITS);
+                    const val_w = try g.emit(self.gpa, .{ .const_bits = byte_v }, &.{}, TypePool.BITS);
+                    bw = try g.emit(self.gpa, .{ .store_buf = true }, &.{ bw, idx_w, val_w }, bty);
+                    pos_b += 1;
+                }
+                const c_end = try g.emit(self.gpa, .{ .const_bits = pos_b }, &.{}, TypePool.BITS);
+                const end_w = try g.emit(self.gpa, .iadd, &.{ off_w, c_end }, TypePool.BITS);
+                return self.gpa.dupe(Wire, &.{ bw, end_w });
             }
             if (self.mod.getFnIndex(self.peek().text)) |callee_idx| {
                 if (self.mod.fns.items[callee_idx].out_tys.len > 1) {
@@ -1424,7 +1454,8 @@ const Parser = struct {
                     .lbrace => depth += 1,
                     .rbrace => depth -= 1,
                     .ident => {
-                        const is_arm_pat = (k >= 2 and self.toks[k - 1].kind == .lparen and
+                        const is_arm_pat = (k >= 2 and k + 2 < self.toks.len and
+                            self.toks[k - 1].kind == .lparen and self.toks[k + 1].kind == .rparen and self.toks[k + 2].kind == .fat_arrow and
                             (self.toks[k - 2].kind == .kw_left or self.toks[k - 2].kind == .kw_right or
                                 (k >= 3 and self.toks[k - 2].kind == .ident and (self.toks[k - 3].kind == .lbrace or self.toks[k - 3].kind == .comma))));
                         const is_call = k + 1 < self.toks.len and

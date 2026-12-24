@@ -1,0 +1,1101 @@
+// =============================================================================
+// Sapphire Self-Hosted Compiler — Core Arena, IEEE-754 FP64, Type Pool & Lexer
+// (`stage1/core.sph`)
+// =============================================================================
+// Single Linear Arena Layout (`st: Buf` = 3,145,728 u64 words = 24 MiB mmap):
+//   word 0..31            : compiler state header
+//     0: src_len      1: tok_cnt      2: tok_pos      3: code_len
+//     4: fn_cnt       5: patch_cnt    6: next_slot    7: var_cnt
+//     8: type_cnt     9: cur_fn      10: err_flag    11: entry_fn
+//    12: fn_ty_cnt   13: fn_pn_cnt   14: lin_sp      15: ret_cnt
+//    16: arg_sp      17: ty_sp       18: name_sp     19: imp_cnt
+//    20: imp_str_len 21: dir_len     22..31: Graph IR / Diff / PTX header
+//   word 1024..33791      : Type Table (4096 x 8w: kind, slots, is_lin, a, b, flat, add)
+//   word 34000..66767     : Fn Table (2048 x 16w: noff, nlen, btok, coff, nin, in0, nout, out0, isz, osz, pn0, g_id)
+//   word 67000..99767     : Fn Type Pool (32768 x 1w)
+//   word 100000..116383   : Fn Param Name Pool (8192 x 2w: off, len)
+//   word 117000..133383   : Local Var Table (2048 x 8w: off, len, ty, slot, uses)
+//   word 134000..199535   : Call Patch Table (32768 x 2w: patch_off, callee_fid)
+//   word 200000..724287   : Token Table (131072 x 4w: kind, off, len, line)
+//   word 725000..856071   : Linearity Snapshot Stack (131072 x 1w)
+//   word 860000..863999   : Multi-Return Temp Buffer (2000 x 2w: slot, ty)
+//   word 864000..879999   : Call/Tuple Arg Stack (8000 x 2w: slot, ty)
+//   word 880000..887999   : Type Parser Stack (8000 x 1w)
+//   word 888000..895999   : Tuple Destructure Name Stack (4000 x 2w: off, len)
+//   word 896000..896511   : Imported Path Table (256 x 2w: off, len in IMP_STR)
+//   byte 7176192..7184383 : IMP_STR_BYTES (8 KiB)
+//   byte 7184384..7188479 : DIR_BYTES (4 KiB base directory prefix)
+//   byte 8388608..10485759: SRC_BYTES (2 MiB concatenated .sph source text)
+//   byte 10485760..16777215: CODE_BYTES (6 MiB x86_64 machine code OR .ptx output)
+//   word 2097152..3145727 : Graph IR / Diff / Rewrite / PTX Arena (8 MiB, demand-paged)
+// =============================================================================
+
+fn rd(st: Buf, idx: Bits) -> (Buf, Bits) {
+    (st1, v) = load_buf(st, idx)
+    (st1, v)
+}
+
+fn rd_src(st: Buf, off: Bits) -> (Buf, Bits) {
+    (st1, v) = load_u8(st, 8388608 + off)
+    (st1, v)
+}
+
+fn set_err(st: Buf, code: Bits) -> Buf {
+    (st1, cur) = load_buf(st, 10)
+    match cur == 0 {
+        left(_) => store_buf(st1, 10, code),
+        right(_) => st1
+    }
+}
+
+fn max2(a: Bits, b: Bits) -> Bits {
+    match a < b { left(_) => b, right(_) => a }
+}
+
+fn band(a: Bits, b: Bits) -> Bits {
+    x = nand(a, b)
+    nand(x, x)
+}
+
+fn is_digit(c: Bits) -> Bits {
+    match c < '0' {
+        left(_) => 0,
+        right(_) => match '9' < c { left(_) => 0, right(_) => 1 }
+    }
+}
+
+fn is_alpha(c: Bits) -> Bits {
+    match c == '_' {
+        left(_) => 1,
+        right(_) => match c < 'A' {
+            left(_) => 0,
+            right(_) => match 'Z' < c {
+                left(_) => match c < 'a' {
+                    left(_) => 0,
+                    right(_) => match 'z' < c { left(_) => 0, right(_) => 1 }
+                },
+                right(_) => 1
+            }
+        }
+    }
+}
+
+fn is_ident_cont(c: Bits) -> Bits {
+    match 0 < is_alpha(c) + is_digit(c) { left(_) => 1, right(_) => 0 }
+}
+
+// -----------------------------------------------------------------------------
+// Exact Bit-Level IEEE-754 FP64 <-> Bits & FP64 -> FP32 (0 new IR ops!)
+// -----------------------------------------------------------------------------
+
+fn f64_norm_up_step(s: (R, Bits)) -> (R, Bits) | (R, Bits) {
+    (ax, exp) = s
+    match ax < 1.0 {
+        left(_) => match exp == 0 {
+            left(_) => inl((ax, 0)),
+            right(_) => inr((ax * 2.0, exp - 1))
+        },
+        right(_) => inl((ax, exp))
+    }
+}
+
+fn f64_norm_dn_step(s: (R, Bits)) -> (R, Bits) | (R, Bits) {
+    (ax, exp) = s
+    match ax < 2.0 {
+        left(_) => inl((ax, exp)),
+        right(_) => inr((ax * 0.5, exp + 1))
+    }
+}
+
+fn f64_to_u64(x: R) -> Bits {
+    is_zero = match x < 0.0 {
+        left(_) => 0,
+        right(_) => match 0.0 < x { left(_) => 0, right(_) => 1 }
+    }
+    match is_zero == 1 {
+        left(_) => 0,
+        right(_) => {
+            (sign, ax0) = match x < 0.0 {
+                left(_) => (1, 0.0 - x),
+                right(_) => (0, x)
+            }
+            (ax1, e1) = loop(f64_norm_up_step, (ax0, 1023))
+            (ax2, e2) = loop(f64_norm_dn_step, (ax1, e1))
+            mant = cast_bits((ax2 - 1.0) * 4503599627370496.0)
+            shl(sign, 63) + shl(e2, 52) + mant
+        }
+    }
+}
+
+fn u64_to_f64(bits: Bits) -> R {
+    match shl(bits, 1) == 0 {
+        left(_) => 0.0,
+        right(_) => {
+            sign = shr(bits, 63)
+            exp = band(shr(bits, 52), 2047)
+            mant = band(bits, 4503599627370495)
+            base = 1.0 + cast_real(mant) / 4503599627370496.0
+            scale = match exp < 1023 {
+                left(_) => exp2(0.0 - cast_real(1023 - exp)),
+                right(_) => exp2(cast_real(exp - 1023))
+            }
+            mag = base * scale
+            match sign == 1 { left(_) => 0.0 - mag, right(_) => mag }
+        }
+    }
+}
+
+fn u64_neg_f64(bits: Bits) -> Bits {
+    match shl(bits, 1) == 0 {
+        left(_) => 0,
+        right(_) => {
+            sign = shr(bits, 63)
+            mag = band(bits, 9223372036854775807)
+            shl(1 - sign, 63) + mag
+        }
+    }
+}
+
+fn u64_to_f32_bits(bits: Bits) -> Bits {
+    match shl(bits, 1) == 0 {
+        left(_) => shl(shr(bits, 63), 31),
+        right(_) => {
+            sign = shr(bits, 63)
+            exp64 = band(shr(bits, 52), 2047)
+            mant52 = band(bits, 4503599627370495)
+            match exp64 < 897 {
+                left(_) => shl(sign, 31),
+                right(_) => {
+                    exp32 = exp64 - 896
+                    m0 = shr(mant52, 29)
+                    rem = band(mant52, 536870911)
+                    inc = match 268435456 < rem {
+                        left(_) => 1,
+                        right(_) => match rem == 268435456 {
+                            left(_) => band(m0, 1),
+                            right(_) => 0
+                        }
+                    }
+                    m1 = m0 + inc
+                    match m1 == 8388608 {
+                        left(_) => shl(sign, 31) + shl(exp32 + 1, 23),
+                        right(_) => shl(sign, 31) + shl(exp32, 23) + m1
+                    }
+                }
+            }
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// String Comparison & Arena Byte Helpers
+// -----------------------------------------------------------------------------
+
+fn eq_at2(st: Buf, off: Bits, c0: Bits, c1: Bits) -> (Buf, Bits) {
+    (st1, b0) = rd_src(st, off)
+    (st2, b1) = rd_src(st1, off + 1)
+    match b0 == c0 {
+        left(_) => match b1 == c1 { left(_) => (st2, 1), right(_) => (st2, 0) },
+        right(_) => (st2, 0)
+    }
+}
+
+fn eq_at3(st: Buf, off: Bits, c0: Bits, c1: Bits, c2: Bits) -> (Buf, Bits) {
+    (st1, ok) = eq_at2(st, off, c0, c1)
+    (st2, b2) = rd_src(st1, off + 2)
+    match ok == 1 {
+        left(_) => match b2 == c2 { left(_) => (st2, 1), right(_) => (st2, 0) },
+        right(_) => (st2, 0)
+    }
+}
+
+fn eq_at4(st: Buf, off: Bits, c0: Bits, c1: Bits, c2: Bits, c3: Bits) -> (Buf, Bits) {
+    (st1, ok0) = eq_at2(st, off, c0, c1)
+    (st2, ok1) = eq_at2(st1, off + 2, c2, c3)
+    (st2, ok0 * ok1)
+}
+
+fn eq_at5(st: Buf, off: Bits, c0: Bits, c1: Bits, c2: Bits, c3: Bits, c4: Bits) -> (Buf, Bits) {
+    (st1, ok0) = eq_at3(st, off, c0, c1, c2)
+    (st2, ok1) = eq_at2(st1, off + 3, c3, c4)
+    (st2, ok0 * ok1)
+}
+
+fn str_eq_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, o1, o2, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, a) = rd_src(st, o1 + i)
+            (st2, b) = rd_src(st1, o2 + i)
+            match a == b {
+                left(_) => inr((st2, o1, o2, i + 1, n)),
+                right(_) => inl((st2, 0))
+            }
+        },
+        right(_) => inl((st, 1))
+    }
+}
+
+fn str_eq(st: Buf, o1: Bits, l1: Bits, o2: Bits, l2: Bits) -> (Buf, Bits) {
+    match l1 == l2 {
+        left(_) => loop(str_eq_step, (st, o1, o2, 0, l1)),
+        right(_) => (st, 0)
+    }
+}
+
+fn bytes_eq_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, b1, b2, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, a) = load_u8(st, b1 + i)
+            (st2, b) = load_u8(st1, b2 + i)
+            match a == b {
+                left(_) => inr((st2, b1, b2, i + 1, n)),
+                right(_) => inl((st2, 0))
+            }
+        },
+        right(_) => inl((st, 1))
+    }
+}
+
+fn copy_buf_bytes_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf) | (Buf, Buf, Bits, Bits, Bits, Bits) {
+    (src, dst, s_off, d_off, i, n) = s
+    match i < n {
+        left(_) => {
+            (src1, b) = load_u8(src, s_off + i)
+            dst1 = store_u8(dst, d_off + i, b)
+            inr((src1, dst1, s_off, d_off, i + 1, n))
+        },
+        right(_) => inl((src, dst))
+    }
+}
+
+fn emit_u8(st: Buf, b: Bits) -> Buf {
+    (st1, clen) = load_buf(st, 3)
+    st2 = store_u8(st1, 10485760 + clen, b)
+    store_buf(st2, 3, clen + 1)
+}
+
+fn emit2(st: Buf, b0: Bits, b1: Bits) -> Buf {
+    st1 = emit_u8(st, b0)
+    emit_u8(st1, b1)
+}
+
+fn emit3(st: Buf, b0: Bits, b1: Bits, b2: Bits) -> Buf {
+    st1 = emit2(st, b0, b1)
+    emit_u8(st1, b2)
+}
+
+fn emit4(st: Buf, b0: Bits, b1: Bits, b2: Bits, b3: Bits) -> Buf {
+    st1 = emit2(st, b0, b1)
+    emit2(st1, b2, b3)
+}
+
+fn emit_u32(st: Buf, v: Bits) -> Buf {
+    st1 = emit_u8(st, v)
+    st2 = emit_u8(st1, shr(v, 8))
+    st3 = emit_u8(st2, shr(v, 16))
+    emit_u8(st3, shr(v, 24))
+}
+
+fn emit_u64(st: Buf, v: Bits) -> Buf {
+    st1 = emit_u32(st, v)
+    emit_u32(st1, shr(v, 32))
+}
+
+fn patch_u32(st: Buf, off: Bits, v: Bits) -> Buf {
+    st1 = store_u8(st, 10485760 + off, v)
+    st2 = store_u8(st1, 10485760 + off + 1, shr(v, 8))
+    st3 = store_u8(st2, 10485760 + off + 2, shr(v, 16))
+    store_u8(st3, 10485760 + off + 3, shr(v, 24))
+}
+
+fn patch_rel32(st: Buf, patch_off: Bits, target_off: Bits) -> Buf {
+    rel = target_off - (patch_off + 4)
+    patch_u32(st, patch_off, rel)
+}
+
+fn alloc_slots(st: Buf, n: Bits) -> (Buf, Bits) {
+    (st1, base) = load_buf(st, 6)
+    st2 = store_buf(st1, 6, base + n)
+    (st2, base)
+}
+
+// -----------------------------------------------------------------------------
+// Unified Type Pool (0=Unit, 1=Bits, 2=Bool, 3=Buf, 4=File, 5=R, 6=Zero)
+//   kinds: 0=Unit, 1=Bits, 2=Zero, 3=Buf, 4=File, 5=Pair, 6=Sum, 7=Real, 8=Array
+// -----------------------------------------------------------------------------
+
+fn set_type_rec(st: Buf, tid: Bits, kind: Bits, slots: Bits, is_lin: Bits, a: Bits, b: Bits, flat: Bits, is_add: Bits) -> Buf {
+    base = 1024 + tid * 8
+    st1 = store_buf(st, base, kind)
+    st2 = store_buf(st1, base + 1, slots)
+    st3 = store_buf(st2, base + 2, is_lin)
+    st4 = store_buf(st3, base + 3, a)
+    st5 = store_buf(st4, base + 4, b)
+    st6 = store_buf(st5, base + 5, flat)
+    store_buf(st6, base + 6, is_add)
+}
+
+fn init_types(st: Buf) -> Buf {
+    st1 = set_type_rec(st, 0, 0, 0, 0, 0, 0, 0, 1)
+    st2 = set_type_rec(st1, 1, 1, 1, 0, 0, 0, 1, 0)
+    st3 = set_type_rec(st2, 2, 6, 1, 0, 0, 0, 1, 0)
+    st4 = set_type_rec(st3, 3, 3, 1, 1, 0, 0, 1, 0)
+    st5 = set_type_rec(st4, 4, 4, 1, 1, 0, 0, 1, 0)
+    st6 = set_type_rec(st5, 5, 7, 1, 0, 0, 0, 1, 1)
+    st7 = set_type_rec(st6, 6, 2, 0, 0, 0, 0, 0, 0)
+    store_buf(st7, 8, 7)
+}
+
+fn ty_kind(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8) }
+fn ty_slots(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8 + 1) }
+fn ty_lin(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8 + 2) }
+fn ty_a(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8 + 3) }
+fn ty_b(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8 + 4) }
+fn ty_flat(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8 + 5) }
+fn ty_add(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8 + 6) }
+
+fn find_ty_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, i, cnt, kind, a, b) = s
+    match i < cnt {
+        left(_) => {
+            (st1, k) = ty_kind(st, i)
+            (st2, ta) = ty_a(st1, i)
+            (st3, tb) = ty_b(st2, i)
+            match k == kind {
+                left(_) => match ta == a {
+                    left(_) => match tb == b {
+                        left(_) => inl((st3, i)),
+                        right(_) => inr((st3, i + 1, cnt, kind, a, b))
+                    },
+                    right(_) => inr((st3, i + 1, cnt, kind, a, b))
+                },
+                right(_) => inr((st3, i + 1, cnt, kind, a, b))
+            }
+        },
+        right(_) => inl((st, cnt))
+    }
+}
+
+fn intern_pair(st: Buf, a: Bits, b: Bits) -> (Buf, Bits) {
+    (st1, cnt) = load_buf(st, 8)
+    (st2, hit) = loop(find_ty_step, (st1, 0, cnt, 5, a, b))
+    match hit < cnt {
+        left(_) => (st2, hit),
+        right(_) => {
+            (st3, sa) = ty_slots(st2, a)
+            (st4, sb) = ty_slots(st3, b)
+            (st5, la) = ty_lin(st4, a)
+            (st6, lb) = ty_lin(st5, b)
+            (st7, fa) = ty_flat(st6, a)
+            (st8, fb) = ty_flat(st7, b)
+            (st9, aa) = ty_add(st8, a)
+            (st10, ab) = ty_add(st9, b)
+            is_l = match 0 < la + lb { left(_) => 1, right(_) => 0 }
+            st11 = set_type_rec(st10, cnt, 5, sa + sb, is_l, a, b, fa + fb, aa * ab)
+            st12 = store_buf(st11, 8, cnt + 1)
+            (st12, cnt)
+        }
+    }
+}
+
+fn intern_sum(st: Buf, a: Bits, b: Bits) -> (Buf, Bits) {
+    (st1, cnt) = load_buf(st, 8)
+    (st2, hit) = loop(find_ty_step, (st1, 0, cnt, 6, a, b))
+    match hit < cnt {
+        left(_) => (st2, hit),
+        right(_) => {
+            (st3, sa) = ty_slots(st2, a)
+            (st4, sb) = ty_slots(st3, b)
+            (st5, la) = ty_lin(st4, a)
+            (st6, lb) = ty_lin(st5, b)
+            is_l = match 0 < la + lb { left(_) => 1, right(_) => 0 }
+            sz = 1 + max2(sa, sb)
+            st7 = set_type_rec(st6, cnt, 6, sz, is_l, a, b, sz, 0)
+            st8 = store_buf(st7, 8, cnt + 1)
+            (st8, cnt)
+        }
+    }
+}
+
+fn intern_array(st: Buf, elem: Bits, len: Bits) -> (Buf, Bits) {
+    (st1, cnt) = load_buf(st, 8)
+    (st2, hit) = loop(find_ty_step, (st1, 0, cnt, 8, elem, len))
+    match hit < cnt {
+        left(_) => (st2, hit),
+        right(_) => {
+            (st3, es) = ty_slots(st2, elem)
+            (st4, el) = ty_lin(st3, elem)
+            (st5, ef) = ty_flat(st4, elem)
+            (st6, ea) = ty_add(st5, elem)
+            st7 = set_type_rec(st6, cnt, 8, es * len, el, elem, len, ef * len, ea)
+            st8 = store_buf(st7, 8, cnt + 1)
+            (st8, cnt)
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Complete Lexer + Recursive Relative Multi-File `import "file.sph"` Loader
+// -----------------------------------------------------------------------------
+
+fn add_tok(st: Buf, kind: Bits, off: Bits, len: Bits, line: Bits) -> Buf {
+    (st1, tc) = load_buf(st, 1)
+    base = 200000 + tc * 4
+    st2 = store_buf(st1, base, kind)
+    st3 = store_buf(st2, base + 1, off)
+    st4 = store_buf(st3, base + 2, len)
+    st5 = store_buf(st4, base + 3, line)
+    store_buf(st5, 1, tc + 1)
+}
+
+fn skip_comment_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
+    (st, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match c == '\n' { left(_) => inl((st1, i)), right(_) => inr((st1, i + 1, n)) }
+        },
+        right(_) => inl((st, i))
+    }
+}
+
+fn scan_digits_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
+    (st, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match is_digit(c) == 1 { left(_) => inr((st1, i + 1, n)), right(_) => inl((st1, i)) }
+        },
+        right(_) => inl((st, i))
+    }
+}
+
+fn scan_ident_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
+    (st, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match is_ident_cont(c) == 1 { left(_) => inr((st1, i + 1, n)), right(_) => inl((st1, i)) }
+        },
+        right(_) => inl((st, i))
+    }
+}
+
+fn scan_str_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
+    (st, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match c == '"' {
+                left(_) => inl((st1, i)),
+                right(_) => match c == '\\' {
+                    left(_) => inr((st1, i + 2, n)),
+                    right(_) => inr((st1, i + 1, n))
+                }
+            }
+        },
+        right(_) => inl((st, i))
+    }
+}
+
+fn classify_kw(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
+    match len == 2 {
+        left(_) => {
+            (st1, k) = eq_at2(st, off, 'f', 'n')
+            match k == 1 { left(_) => (st1, 10), right(_) => (st1, 1) }
+        },
+        right(_) => match len == 3 {
+            left(_) => {
+                (st1, k1) = eq_at3(st, off, 'i', 'n', 'l')
+                match k1 == 1 {
+                    left(_) => (st1, 15),
+                    right(_) => {
+                        (st2, k2) = eq_at3(st1, off, 'i', 'n', 'r')
+                        match k2 == 1 {
+                            left(_) => (st2, 16),
+                            right(_) => {
+                                (st3, k3) = eq_at3(st2, off, 'm', 'a', 'p')
+                                match k3 == 1 {
+                                    left(_) => (st3, 19),
+                                    right(_) => {
+                                        (st4, k4) = eq_at3(st3, off, 's', 'u', 'm')
+                                        match k4 == 1 {
+                                            left(_) => (st4, 40),
+                                            right(_) => {
+                                                (st5, k5) = eq_at3(st4, off, 'b', 'o', 'x')
+                                                match k5 == 1 { left(_) => (st5, 44), right(_) => (st5, 1) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            right(_) => match len == 4 {
+                left(_) => {
+                    (st1, k1) = eq_at4(st, off, 'l', 'e', 'f', 't')
+                    match k1 == 1 {
+                        left(_) => (st1, 12),
+                        right(_) => {
+                            (st2, k2) = eq_at4(st1, off, 'l', 'o', 'o', 'p')
+                            match k2 == 1 {
+                                left(_) => (st2, 14),
+                                right(_) => {
+                                    (st3, k3) = eq_at4(st2, off, 's', 'c', 'a', 'n')
+                                    match k3 == 1 {
+                                        left(_) => (st3, 18),
+                                        right(_) => {
+                                            (st4, k4) = eq_at4(st3, off, 'e', 'n', 'u', 'm')
+                                            match k4 == 1 { left(_) => (st4, 43), right(_) => (st4, 1) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                right(_) => match len == 5 {
+                    left(_) => {
+                        (st1, k1) = eq_at5(st, off, 'm', 'a', 't', 'c', 'h')
+                        match k1 == 1 {
+                            left(_) => (st1, 11),
+                            right(_) => {
+                                (st2, k2) = eq_at5(st1, off, 'r', 'i', 'g', 'h', 't')
+                                match k2 == 1 {
+                                    left(_) => (st2, 13),
+                                    right(_) => {
+                                        (st3, k3) = eq_at5(st2, off, 'u', 'n', 'b', 'o', 'x')
+                                        match k3 == 1 { left(_) => (st3, 45), right(_) => (st3, 1) }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    right(_) => match len == 6 {
+                        left(_) => {
+                            (st1, a) = eq_at3(st, off, 'i', 'm', 'p')
+                            (st2, b) = eq_at3(st1, off + 3, 'o', 'r', 't')
+                            match a * b == 1 {
+                                left(_) => (st2, 17),
+                                right(_) => {
+                                    (st3, c) = eq_at3(st2, off, 's', 't', 'r')
+                                    (st4, d) = eq_at3(st3, off + 3, 'u', 'c', 't')
+                                    match c * d == 1 { left(_) => (st4, 42), right(_) => (st4, 1) }
+                                }
+                            }
+                        },
+                        right(_) => match len == 9 {
+                            left(_) => {
+                                (st1, a) = eq_at5(st, off, 'b', 'r', 'o', 'a', 'd')
+                                (st2, b) = eq_at4(st1, off + 5, 'c', 'a', 's', 't')
+                                match a * b == 1 { left(_) => (st2, 41), right(_) => (st2, 1) }
+                            },
+                            right(_) => (st, 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn single_punct_kind(c: Bits) -> Bits {
+    match c == '(' { left(_) => 20, right(_) =>
+    match c == ')' { left(_) => 21, right(_) =>
+    match c == '[' { left(_) => 22, right(_) =>
+    match c == ']' { left(_) => 23, right(_) =>
+    match c == '{' { left(_) => 24, right(_) =>
+    match c == '}' { left(_) => 25, right(_) =>
+    match c == ',' { left(_) => 26, right(_) =>
+    match c == ':' { left(_) => 27, right(_) =>
+    match c == '=' { left(_) => 28, right(_) =>
+    match c == '|' { left(_) => 29, right(_) =>
+    match c == '+' { left(_) => 30, right(_) =>
+    match c == '-' { left(_) => 31, right(_) =>
+    match c == '*' { left(_) => 32, right(_) =>
+    match c == '/' { left(_) => 33, right(_) =>
+    match c == '<' { left(_) => 34, right(_) =>
+    match c == '.' { left(_) => 38, right(_) =>
+    match c == '!' { left(_) => 46, right(_) => 0 }}}}}}}}}}}}}}}}}
+}
+
+fn lex_number(st: Buf, start: Bits, n: Bits, line: Bits) -> (Buf, Bits) {
+    (st1, i1) = loop(scan_digits_step, (st, start + 1, n))
+    (st2, i2, is_f1) = match i1 + 1 < n {
+        left(_) => {
+            (s0, c0) = rd_src(st1, i1)
+            (s1, c1) = rd_src(s0, i1 + 1)
+            match c0 == '.' {
+                left(_) => match is_digit(c1) == 1 {
+                    left(_) => {
+                        (s2, end_d) = loop(scan_digits_step, (s1, i1 + 2, n))
+                        (s2, end_d, 1)
+                    },
+                    right(_) => (s1, i1, 0)
+                },
+                right(_) => (s1, i1, 0)
+            }
+        },
+        right(_) => (st1, i1, 0)
+    }
+    (st3, i3, is_f2) = match i2 < n {
+        left(_) => {
+            (s0, ce) = rd_src(st2, i2)
+            is_e = match ce == 'e' { left(_) => 1, right(_) => match ce == 'E' { left(_) => 1, right(_) => 0 } }
+            match is_e == 1 {
+                left(_) => {
+                    (s1, j0) = match i2 + 1 < n {
+                        left(_) => {
+                            (t0, cs) = rd_src(s0, i2 + 1)
+                            is_s = match cs == '+' { left(_) => 1, right(_) => match cs == '-' { left(_) => 1, right(_) => 0 } }
+                            (t0, i2 + 1 + is_s)
+                        },
+                        right(_) => (s0, i2 + 1)
+                    }
+                    (s2, end_e) = loop(scan_digits_step, (s1, j0, n))
+                    (s2, end_e, 1)
+                },
+                right(_) => (s0, i2, is_f1)
+            }
+        },
+        right(_) => (st2, i2, is_f1)
+    }
+    tk = match is_f2 == 1 { left(_) => 4, right(_) => 2 }
+    st4 = add_tok(st3, tk, start, i3 - start, line)
+    (st4, i3)
+}
+
+fn lex_range_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, line) = s
+    match i < n {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match c == '\n' {
+                left(_) => inr((st1, i + 1, n, line + 1)),
+                right(_) => {
+                    is_ws = match c == ' ' { left(_) => 1, right(_) =>
+                            match c == '\t' { left(_) => 1, right(_) =>
+                            match c == '\r' { left(_) => 1, right(_) =>
+                            match c == ';' { left(_) => 1, right(_) => 0 }}}}
+                    match is_ws == 1 {
+                        left(_) => inr((st1, i + 1, n, line)),
+                        right(_) => {
+                            (st2, nxt) = match i + 1 < n {
+                                left(_) => rd_src(st1, i + 1),
+                                right(_) => (st1, 0)
+                            }
+                            is_cmt = match c == '/' {
+                                left(_) => match nxt == '/' { left(_) => 1, right(_) => 0 },
+                                right(_) => 0
+                            }
+                            match is_cmt == 1 {
+                                left(_) => {
+                                    (st3, ni) = loop(skip_comment_step, (st2, i + 2, n))
+                                    inr((st3, ni, n, line))
+                                },
+                                right(_) => {
+                                    // Two-char tokens: `->`, `=>`, `==`, `::`, `-o`
+                                    (st2b, two_k) = match c == '-' {
+                                        left(_) => match nxt == '>' {
+                                            left(_) => (st2, 36),
+                                            right(_) => match nxt == 'o' {
+                                                left(_) => match i + 2 < n {
+                                                    left(_) => {
+                                                        (s0, c2) = rd_src(st2, i + 2)
+                                                        match is_ident_cont(c2) == 1 { left(_) => (s0, 0), right(_) => (s0, 47) }
+                                                    },
+                                                    right(_) => (st2, 47)
+                                                },
+                                                right(_) => (st2, 0)
+                                            }
+                                        },
+                                        right(_) => match c == '=' {
+                                            left(_) => match nxt == '>' { left(_) => (st2, 37), right(_) =>
+                                                       match nxt == '=' { left(_) => (st2, 35), right(_) => (st2, 0) }},
+                                            right(_) => match c == ':' {
+                                                left(_) => match nxt == ':' { left(_) => (st2, 39), right(_) => (st2, 0) },
+                                                right(_) => (st2, 0)
+                                            }
+                                        }
+                                    }
+                                    match 0 < two_k {
+                                        left(_) => {
+                                            st3 = add_tok(st2b, two_k, i, 2, line)
+                                            inr((st3, i + 2, n, line))
+                                        },
+                                        right(_) => match c == '"' {
+                                            left(_) => {
+                                                (st3, end_s) = loop(scan_str_step, (st2b, i + 1, n))
+                                                st4 = add_tok(st3, 5, i + 1, end_s - (i + 1), line)
+                                                inr((st4, end_s + 1, n, line))
+                                            },
+                                            right(_) => match c == '\'' {
+                                                left(_) => match nxt == '\\' {
+                                                    left(_) => {
+                                                        st3 = add_tok(st2b, 3, i + 1, 2, line)
+                                                        inr((st3, i + 4, n, line))
+                                                    },
+                                                    right(_) => {
+                                                        st3 = add_tok(st2b, 3, i + 1, 1, line)
+                                                        inr((st3, i + 3, n, line))
+                                                    }
+                                                },
+                                                right(_) => match is_digit(c) == 1 {
+                                                    left(_) => {
+                                                        (st3, end_i) = lex_number(st2b, i, n, line)
+                                                        inr((st3, end_i, n, line))
+                                                    },
+                                                    right(_) => match is_alpha(c) == 1 {
+                                                        left(_) => {
+                                                            (st3, end_i) = loop(scan_ident_step, (st2b, i + 1, n))
+                                                            (st4, kw) = classify_kw(st3, i, end_i - i)
+                                                            st5 = add_tok(st4, kw, i, end_i - i, line)
+                                                            inr((st5, end_i, n, line))
+                                                        },
+                                                        right(_) => {
+                                                            pk = single_punct_kind(c)
+                                                            st3 = match pk == 0 {
+                                                                left(_) => set_err(st2b, 1),
+                                                                right(_) => add_tok(st2b, pk, i, 1, line)
+                                                            }
+                                                            inr((st3, i + 1, n, line))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        right(_) => inl(st)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Relative Multi-File `import "other.sph"` Deduplicating Loader
+// -----------------------------------------------------------------------------
+
+fn find_last_slash_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (pb, i, n, last) = s
+    match i < n {
+        left(_) => {
+            (pb1, c) = load_u8(pb, i)
+            nl = match c == '/' { left(_) => i + 1, right(_) => last }
+            inr((pb1, i + 1, n, nl))
+        },
+        right(_) => inl((pb, last))
+    }
+}
+
+fn save_dir_step(s: (Buf, Buf, Bits, Bits)) -> (Buf, Buf) | (Buf, Buf, Bits, Bits) {
+    (st, pb, i, n) = s
+    match i < n {
+        left(_) => {
+            (pb1, c) = load_u8(pb, i)
+            st1 = store_u8(st, 7184384 + i, c)
+            inr((st1, pb1, i + 1, n))
+        },
+        right(_) => inl((st, pb))
+    }
+}
+
+fn is_file_loaded_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, cnt, path_base, plen) = s
+    match i < cnt {
+        left(_) => {
+            (st1, ioff) = load_buf(st, 896000 + i * 2)
+            (st2, ilen) = load_buf(st1, 896000 + i * 2 + 1)
+            match ilen == plen {
+                left(_) => {
+                    (st3, eq) = loop(bytes_eq_step, (st2, 7176192 + ioff, path_base, 0, plen))
+                    match eq == 1 { left(_) => inl((st3, 1)), right(_) => inr((st3, i + 1, cnt, path_base, plen)) }
+                },
+                right(_) => inr((st2, i + 1, cnt, path_base, plen))
+            }
+        },
+        right(_) => inl((st, 0))
+    }
+}
+
+fn record_loaded_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, src_b, dst_b, i, n) = s
+    match i < n {
+        left(_) => {
+            (st1, c) = load_u8(st, src_b + i)
+            st2 = store_u8(st1, dst_b + i, c)
+            inr((st2, src_b, dst_b, i + 1, n))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn check_and_mark_loaded(st: Buf, path_base: Bits, plen: Bits) -> (Buf, Bits) {
+    (st1, cnt) = load_buf(st, 19)
+    (st2, seen) = loop(is_file_loaded_step, (st1, 0, cnt, path_base, plen))
+    match seen == 1 {
+        left(_) => (st2, 1),
+        right(_) => {
+            (st3, ioff) = load_buf(st2, 20)
+            st4 = loop(record_loaded_step, (st3, path_base, 7176192 + ioff, 0, plen))
+            st5 = store_buf(st4, 896000 + cnt * 2, ioff)
+            st6 = store_buf(st5, 896000 + cnt * 2 + 1, plen)
+            st7 = store_buf(st6, 19, cnt + 1)
+            st8 = store_buf(st7, 20, ioff + plen)
+            (st8, 0)
+        }
+    }
+}
+
+fn lex_file_and_imports(st: Buf, path_buf: Buf, plen: Bits) -> (Buf, Buf) {
+    // Copy path into scratch area at byte 7186432 to check/mark deduplication!
+    (pb1, st1) = loop(copy_buf_bytes_step, (path_buf, st, 0, 7186432, 0, plen))
+    (st2, seen) = check_and_mark_loaded(st1, 7186432, plen)
+    match seen == 1 {
+        left(_) => (st2, pb1),
+        right(_) => {
+            (pb2, fin) = open_file(pb1, 0)
+            sbuf0 = alloc_buf(65536)
+            (fin1, sbuf1, nread) = read_file(fin, sbuf0, 524288)
+            _ = close_file(fin1)
+            (st3, src_off) = load_buf(st2, 0)
+            (sbuf2, st4) = loop(copy_buf_bytes_step, (sbuf1, st3, 0, 8388608 + src_off, 0, nread))
+            _ = free_buf(sbuf2)
+            st5 = store_buf(st4, 0, src_off + nread)
+
+            // Scan leading `import "file.sph"` directives in this file FIRST, then lex the rest!
+            (st6, body_off) = resolve_imports_in_range(st5, src_off, src_off + nread)
+            st7 = loop(lex_range_step, (st6, body_off, src_off + nread, 1))
+            (st7, pb2)
+        }
+    }
+}
+
+fn skip_ws_cmt_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
+    (st, i, end_i) = s
+    match i < end_i {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            is_ws = match c == ' ' { left(_) => 1, right(_) =>
+                    match c == '\t' { left(_) => 1, right(_) =>
+                    match c == '\r' { left(_) => 1, right(_) =>
+                    match c == '\n' { left(_) => 1, right(_) => 0 }}}}
+            match is_ws == 1 {
+                left(_) => inr((st1, i + 1, end_i)),
+                right(_) => {
+                    (st2, nxt) = match i + 1 < end_i { left(_) => rd_src(st1, i + 1), right(_) => (st1, 0) }
+                    is_cmt = match c == '/' { left(_) => match nxt == '/' { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+                    match is_cmt == 1 {
+                        left(_) => {
+                            (st3, ni) = loop(skip_comment_step, (st2, i + 2, end_i))
+                            inr((st3, ni, end_i))
+                        },
+                        right(_) => inl((st2, i))
+                    }
+                }
+            }
+        },
+        right(_) => inl((st, i))
+    }
+}
+
+fn resolve_imports_in_range(st: Buf, pos: Bits, end_i: Bits) -> (Buf, Bits) {
+    (st1, i) = loop(skip_ws_cmt_step, (st, pos, end_i))
+    match i + 6 < end_i {
+        left(_) => {
+            (st2, a) = eq_at3(st1, i, 'i', 'm', 'p')
+            (st3, b) = eq_at3(st2, i + 3, 'o', 'r', 't')
+            (st4, c6) = rd_src(st3, i + 6)
+            is_imp = a * b * (1 - is_ident_cont(c6))
+            match is_imp == 1 {
+                left(_) => {
+                    (st5, q0) = loop(skip_ws_cmt_step, (st4, i + 6, end_i))
+                    (st6, q1) = loop(scan_str_step, (st5, q0 + 1, end_i))
+                    rel_off = q0 + 1
+                    rel_len = q1 - rel_off
+                    (st7, dlen) = load_buf(st6, 21)
+                    pbuf0 = alloc_buf(64)
+                    (st8, pbuf1) = loop(copy_buf_bytes_step, (st7, pbuf0, 7184384, 0, 0, dlen))
+                    (st9, pbuf2) = loop(copy_buf_bytes_step, (st8, pbuf1, 8388608 + rel_off, dlen, 0, rel_len))
+                    pbuf3 = store_u8(pbuf2, dlen + rel_len, 0)
+                    (st10, pbuf4) = lex_file_and_imports(st9, pbuf3, dlen + rel_len)
+                    _ = free_buf(pbuf4)
+                    resolve_imports_in_range(st10, q1 + 1, end_i)
+                },
+                right(_) => (st4, i)
+            }
+        },
+        right(_) => (st1, i)
+    }
+}
+
+fn load_and_lex_root(st: Buf, in_path: Buf, in_len: Bits) -> (Buf, Buf) {
+    (p1, dlen) = loop(find_last_slash_step, (in_path, 0, in_len, 0))
+    (st1, p2) = loop(save_dir_step, (st, p1, 0, dlen))
+    st2 = store_buf(st1, 21, dlen)
+    (st3, p3) = lex_file_and_imports(st2, p2, in_len)
+    (st4, slen) = load_buf(st3, 0)
+    st5 = add_tok(st4, 0, slen, 0, 1)
+    (st5, p3)
+}
+
+// -----------------------------------------------------------------------------
+// Token Stream Helpers & Literal Parsers (Int, Char, IEEE-754 Float, String)
+// -----------------------------------------------------------------------------
+
+fn peek_kind(st: Buf) -> (Buf, Bits) {
+    (st1, p) = load_buf(st, 2)
+    rd(st1, 200000 + p * 4)
+}
+
+fn peek_at_kind(st: Buf, delta: Bits) -> (Buf, Bits) {
+    (st1, p) = load_buf(st, 2)
+    (st2, tc) = load_buf(st1, 1)
+    idx = match p + delta < tc { left(_) => p + delta, right(_) => tc - 1 }
+    rd(st2, 200000 + idx * 4)
+}
+
+fn peek_at_line(st: Buf, delta: Bits) -> (Buf, Bits) {
+    (st1, p) = load_buf(st, 2)
+    (st2, tc) = load_buf(st1, 1)
+    idx = match p + delta < tc { left(_) => p + delta, right(_) => tc - 1 }
+    rd(st2, 200000 + idx * 4 + 3)
+}
+
+fn tok_info(st: Buf, idx: Bits) -> (Buf, Bits, Bits, Bits) {
+    base = 200000 + idx * 4
+    (st1, k) = load_buf(st, base)
+    (st2, off) = load_buf(st1, base + 1)
+    (st3, len) = load_buf(st2, base + 2)
+    (st3, k, off, len)
+}
+
+fn advance_tok(st: Buf) -> (Buf, Bits) {
+    (st1, p) = load_buf(st, 2)
+    (st2, tc) = load_buf(st1, 1)
+    st3 = match p + 1 < tc { left(_) => store_buf(st2, 2, p + 1), right(_) => st2 }
+    (st3, p)
+}
+
+fn expect_tok(st: Buf, want: Bits) -> (Buf, Bits) {
+    (st1, k) = peek_kind(st)
+    st2 = match k == want { left(_) => st1, right(_) => set_err(st1, 2) }
+    advance_tok(st2)
+}
+
+fn parse_int_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (st, i, end_i, acc) = s
+    match i < end_i {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            inr((st1, i + 1, end_i, acc * 10 + (c - '0')))
+        },
+        right(_) => inl((st, acc))
+    }
+}
+
+fn tok_int_val(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
+    loop(parse_int_step, (st, off, off + len, 0))
+}
+
+fn unescape_byte(c: Bits) -> Bits {
+    match c == 'n' { left(_) => 10, right(_) =>
+    match c == 'r' { left(_) => 13, right(_) =>
+    match c == 't' { left(_) => 9, right(_) =>
+    match c == '0' { left(_) => 0, right(_) => c }}}}
+}
+
+fn tok_char_val(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
+    match len == 1 {
+        left(_) => rd_src(st, off),
+        right(_) => {
+            (st1, c) = rd_src(st, off + 1)
+            (st1, unescape_byte(c))
+        }
+    }
+}
+
+fn parse_flt_int_step(s: (Buf, Bits, Bits, R)) -> (Buf, Bits, R) | (Buf, Bits, Bits, R) {
+    (st, i, end_i, acc) = s
+    match i < end_i {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match is_digit(c) == 1 {
+                left(_) => inr((st1, i + 1, end_i, acc * 10.0 + cast_real(c - '0'))),
+                right(_) => inl((st1, i, acc))
+            }
+        },
+        right(_) => inl((st, i, acc))
+    }
+}
+
+fn parse_flt_frac_step(s: (Buf, Bits, Bits, R, R)) -> (Buf, Bits, R) | (Buf, Bits, Bits, R, R) {
+    (st, i, end_i, acc, sc) = s
+    match i < end_i {
+        left(_) => {
+            (st1, c) = rd_src(st, i)
+            match is_digit(c) == 1 {
+                left(_) => inr((st1, i + 1, end_i, acc + cast_real(c - '0') * sc, sc * 0.1)),
+                right(_) => inl((st1, i, acc))
+            }
+        },
+        right(_) => inl((st, i, acc))
+    }
+}
+
+fn apply_pow10_step(s: (R, Bits, R)) -> R | (R, Bits, R) {
+    (acc, rem, fac) = s
+    match rem == 0 {
+        left(_) => inl(acc),
+        right(_) => inr((acc * fac, rem - 1, fac))
+    }
+}
+
+fn tok_float_bits(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
+    end_i = off + len
+    (st1, i1, v1) = loop(parse_flt_int_step, (st, off, end_i, 0.0))
+    (st2, i2, v2) = match i1 < end_i {
+        left(_) => {
+            (s0, c) = rd_src(st1, i1)
+            match c == '.' {
+                left(_) => loop(parse_flt_frac_step, (s0, i1 + 1, end_i, v1, 0.1)),
+                right(_) => (s0, i1, v1)
+            }
+        },
+        right(_) => (st1, i1, v1)
+    }
+    (st3, v3) = match i2 < end_i {
+        left(_) => {
+            (s0, ce) = rd_src(st2, i2)
+            is_e = match ce == 'e' { left(_) => 1, right(_) => match ce == 'E' { left(_) => 1, right(_) => 0 } }
+            match is_e == 1 {
+                left(_) => {
+                    (s1, j0, is_neg) = match i2 + 1 < end_i {
+                        left(_) => {
+                            (t0, cs) = rd_src(s0, i2 + 1)
+                            match cs == '-' {
+                                left(_) => (t0, i2 + 2, 1),
+                                right(_) => match cs == '+' { left(_) => (t0, i2 + 2, 0), right(_) => (t0, i2 + 1, 0) }
+                            }
+                        },
+                        right(_) => (s0, i2 + 1, 0)
+                    }
+                    (s2, ev) = loop(parse_int_step, (s1, j0, end_i, 0))
+                    fac = match is_neg == 1 { left(_) => 0.1, right(_) => 10.0 }
+                    (s2, loop(apply_pow10_step, (v2, ev, fac)))
+                },
+                right(_) => (s0, v2)
+            }
+        },
+        right(_) => (st2, v2)
+    }
+    (st3, f64_to_u64(v3))
+}

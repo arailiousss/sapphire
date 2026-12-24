@@ -87,8 +87,9 @@ fn emitCopyArgvToBuf(code: *std.ArrayList(u8), gpa: std.mem.Allocator, arg_idx: 
 
 /// Emits a complete standalone static Linux x86_64 ELF64 executable image for a multi-function module:
 ///   - `(Bits?) -> Bits` (parses optional decimal `argv[1]`),
-///   - `(Buf, Bits) -> Bits` (copies NUL-terminated `argv[1]` into linear `Buf` + `len`), OR
-///   - `(Buf, Bits, Buf, Bits) -> Bits` (copies `argv[1]` and `argv[2]` into two linear `Buf`s + lengths!).
+///   - `(Buf, Bits) -> Bits` (copies NUL-terminated `argv[1]` into linear `Buf` + `len`),
+///   - `(Buf, Bits, Buf, Bits) -> Bits` (copies `argv[1]` and `argv[2]` into linear `Buf`s), OR
+///   - `(Buf, Bits, Buf, Bits, Buf, Bits) -> Bits` (copies `argv[1..3]` into three linear `Buf`s!).
 pub fn emitModuleStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, fns: []const Graph, entry_idx: usize) ![]u8 {
     const g = &fns[entry_idx];
     if (g.outputs.items.len != 1 or g.wires.items[g.outputs.items[0]] != TypePool.BITS) return error.TypeMismatch;
@@ -100,7 +101,14 @@ pub fn emitModuleStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, fns: [
         g.wires.items[g.inputs.items[1]] == TypePool.BITS and
         isBufTy(tp, g.wires.items[g.inputs.items[2]]) and
         g.wires.items[g.inputs.items[3]] == TypePool.BITS);
-    if (!is_argv1_buf and !is_argv2_buf) {
+    const is_argv3_buf = (g.inputs.items.len == 6 and
+        isBufTy(tp, g.wires.items[g.inputs.items[0]]) and
+        g.wires.items[g.inputs.items[1]] == TypePool.BITS and
+        isBufTy(tp, g.wires.items[g.inputs.items[2]]) and
+        g.wires.items[g.inputs.items[3]] == TypePool.BITS and
+        isBufTy(tp, g.wires.items[g.inputs.items[4]]) and
+        g.wires.items[g.inputs.items[5]] == TypePool.BITS);
+    if (!is_argv1_buf and !is_argv2_buf and !is_argv3_buf) {
         if (g.inputs.items.len > 1) return error.ArityMismatch;
         if (g.inputs.items.len == 1 and g.wires.items[g.inputs.items[0]] != TypePool.BITS) return error.TypeMismatch;
     }
@@ -113,9 +121,13 @@ pub fn emitModuleStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, fns: [
     defer code.deinit(gpa);
 
     try code.appendSlice(gpa, &.{ 0x48, 0x89, 0xE5 }); // mov rbp, rsp (save argc/argv base)
-    try code.appendSlice(gpa, &.{ 0x48, 0x83, 0xEC, 0x50 }); // sub rsp, 80 (in[0..31], out[32], fmt[48..79])
+    try code.appendSlice(gpa, &.{ 0x48, 0x83, 0xEC, 0x60 }); // sub rsp, 96 (in[0..47], out[48], fmt[64..95])
 
-    if (is_argv2_buf) {
+    if (is_argv3_buf) {
+        try emitCopyArgvToBuf(&code, gpa, 1, 0);
+        try emitCopyArgvToBuf(&code, gpa, 2, 16);
+        try emitCopyArgvToBuf(&code, gpa, 3, 32);
+    } else if (is_argv2_buf) {
         try emitCopyArgvToBuf(&code, gpa, 1, 0);
         try emitCopyArgvToBuf(&code, gpa, 2, 16);
     } else if (is_argv1_buf) {
@@ -150,14 +162,14 @@ pub fn emitModuleStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, fns: [
         try code.appendSlice(gpa, &.{ 0x48, 0x89, 0x04, 0x24 }); // mov [rsp], rax
     }
     try code.appendSlice(gpa, &.{ 0x48, 0x89, 0xE7 }); // mov rdi, rsp
-    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x74, 0x24, 0x20 }); // lea rsi, [rsp + 32]
+    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x74, 0x24, 0x30 }); // lea rsi, [rsp + 48]
     try code.appendSlice(gpa, &.{0xE8}); // call fn_body
     const call_patch = code.items.len;
     try putU32(&code, gpa, 0);
 
-    // Format u64 result `[rsp + 32]` as decimal + '\n' into `[rsp + 48 .. 79]`.
-    try code.appendSlice(gpa, &.{ 0x48, 0x8B, 0x44, 0x24, 0x20 }); // mov rax, [rsp + 32]
-    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x7C, 0x24, 0x4F }); // lea rdi, [rsp + 79]
+    // Format u64 result `[rsp + 48]` as decimal + '\n' into `[rsp + 64 .. 95]`.
+    try code.appendSlice(gpa, &.{ 0x48, 0x8B, 0x44, 0x24, 0x30 }); // mov rax, [rsp + 48]
+    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x7C, 0x24, 0x5F }); // lea rdi, [rsp + 95]
     try code.appendSlice(gpa, &.{ 0xC6, 0x07, 0x0A }); // mov byte [rdi], '\n'
     try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC1, 0x0A, 0x00, 0x00, 0x00 }); // mov rcx, 10
     const fmt_lp = code.items.len;
@@ -169,8 +181,8 @@ pub fn emitModuleStaticElf64(gpa: std.mem.Allocator, tp: *const TypePool, fns: [
     try putU32(&code, gpa, 0);
     patchRel32(code.items, j_fmt, fmt_lp);
 
-    // SYS_write(1, rdi, (rsp + 80) - rdi) + SYS_exit(0)
-    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x54, 0x24, 0x50, 0x48, 0x29, 0xFA }); // lea rdx,[rsp+80]; sub rdx,rdi
+    // SYS_write(1, rdi, (rsp + 96) - rdi) + SYS_exit(0)
+    try code.appendSlice(gpa, &.{ 0x48, 0x8D, 0x54, 0x24, 0x60, 0x48, 0x29, 0xFA }); // lea rdx,[rsp+96]; sub rdx,rdi
     try code.appendSlice(gpa, &.{ 0x48, 0x89, 0xFE }); // mov rsi, rdi
     try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00 }); // mov rdi, 1
     try code.appendSlice(gpa, &.{ 0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,1; syscall

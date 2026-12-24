@@ -43,9 +43,12 @@ $$\mathcal{D} \quad \hookrightarrow \quad \mathcal{C} \quad \underset{U}{\overse
   - **8c (Multi-File `import`, Named `struct` & Tagged `enum`):** Zero-IR-op bijective desugaring into $\otimes$ and $\oplus$ (smooth structs auto-differentiate in $\mathcal{D}$; linear structs obey Theorem 1; N-variant enums lower to nested `branch`).
   - **8d (Complete Native x86_64 & Real Multi-File ELF64 Tool):** Hardware x87 `exp2`/`log2` (`0` `libm`), `matmul`/`transpose`/`tril`/`tri_solve`/`reshape` on native x86_64 (`R(CrossEntropy256)` exact to `< 1e-13`), plus multi-file [sph_wc.sph](examples/sph_wc.sph) + [sph_lib.sph](examples/sph_lib.sph) compiling straight into a `~2 KiB` standalone static zero-`libc` Linux ELF64 binary.
 - [x] **Milestone 9 (True 3-Stage Self-Hosting Fixed-Point Bootstrap):**
-  - **9a (Module-Level `Op.call`, Recursion & 2-Arg `argv` ELF64):** Two-pass `.sph` function signatures + native x86_64 `CALL rel32` linking (`src/x86.zig`), 2-arg `(Buf, Bits, Buf, Bits) -> Bits` static ELF64 entry stub (`src/elf.zig`), and `0o755` executable file creation in `open_file`.
-  - **9b (Pure `.sph` Stage-1 Self-Hosting Compiler):** [sapphire_s1.sph](stage1/sapphire_s1.sph) (`135` functions in pure Sapphire-Core, single linear `Buf` arena, zero Zig/LLVM/`ld`/`libc`) — lexes, 2-pass parses, enforces Theorem 1 linearity (`Buf`/`File` leak, clone & asymmetric `match` rejection), and emits standalone `0o755` static Linux x86_64 ELF64 executables directly.
-  - **9c (Cryptographic 3-Stage Fixed Point):** Stage 0 (Zig) compiles `sapphire_s1.sph` → `sapphire_s1`; `sapphire_s1` compiles itself → `sapphire_s2` (`13.4%` smaller, `~7 ms`); `sapphire_s2` compiles itself → `sapphire_s3`; **`sha256(sapphire_s2) == sha256(sapphire_s3)`** verified bit-for-bit identically in `zig build test` & `zig build verify`.
+  - **9a (Module-Level `Op.call`, Recursion & 2-Arg `argv` ELF64):** Two-pass `.sph` function signatures + native x86_64 `CALL rel32` linking (`src/x86.zig`), 2-arg & 3-arg `argv` static ELF64 entry stubs (`src/elf.zig`), and `0o755` executable file creation in `open_file`.
+  - **9b–9c (Cryptographic 3-Stage Fixed Point):** Pure `.sph` self-hosting compiler enforcing Theorem 1 linearity (`Buf`/`File` leak, clone & asymmetric `match` rejection) and reaching a cryptographic bit-for-bit fixed point **`sha256(S2) == sha256(S3)`** with zero Zig/LLVM/`ld`/`libc`.
+- [x] **Milestone 10 (100% Full Self-Hosting of the ENTIRE AI + Systems Compiler $\mathcal{D} \hookrightarrow \mathcal{C} \rightleftarrows \mathcal{L}$):**
+  - **Modular 7-File Pure-Sapphire Compiler (`stage1/`):** [sapphire.sph](stage1/sapphire.sph), [core.sph](stage1/core.sph) (24 MiB single linear `Buf` arena, zero-op IEEE-754 FP64/FP32 bit conversions, Type Pool, Lexer, deduplicating multi-file `import`), [x86_elf.sph](stage1/x86_elf.sph) (SSE2 FP64 `R`, x87 `exp2`/`log2`, compact `emit_str`, Theorem 1 linearity, static ELF64 emitter), [graph.sph](stage1/graph.sph) (doubly-linked Categorical Circuit Graph IR & full $\mathcal{D}$-world parser), [diff.sph](stage1/diff.sph) (tape-free Reverse Derivative $\mathbf{R}$, Forward Tangent / RTRL $\mathbf{T}$, and fixed-point Algebraic Rewriter), [ptx_core.sph](stage1/ptx_core.sph) (vectorized `v4.f32`/`BF16`, FMA/neg fusion, warp `shfl.sync.bfly.b32` collectives, `.shared`-cached bidirectional `Scan` BPTT/RTRL), and [ptx_tc.sph](stage1/ptx_tc.sph) (Tensor Core `ldmatrix.x4` + `mma.sync.aligned.m16n8k16` GEMM & zero-op upper-triangle `SYRK`, 4-warp `shfl.sync.idx.b32` `tri_solve32`, atomic `Embed256`).
+  - **Cryptographic Fixed Point & Size Shrink:** Stage 0 (Zig) → `S1` (`1,827,687 B`, `~40 ms`); `S1` → `S2` (**`823,640 B`**, `-54.9%` smaller than Stage 0, `~45 ms`); `S2` → `S3` (**`823,640 B`**, `~52 ms`); **`sha256(S2) == sha256(S3)`** bit-for-bit identical!
+  - **100% Pure-Sapphire Blackwell & Ampere PTX (`0` Zig, `0` LLVM, `0` `cuBLAS`, `0` `libc`):** `S3` compiles ALL 9 QHN GPU kernels from [qhn_core.sph](examples/qhn_core.sph) (`R(qglu)` BF16, `R(cayley_1d)` BPTT, `T(cayley_1d)` 1D RTRL, `R(rmsnorm)` BF16, `linear_nt` GEMM, `syrk1024` SYRK, `R(cross_entropy256)`, `R(embed256)`, `wy_solve32`) in `~2 ms` per kernel — **18/18** assemble under `ptxas -O3` on both `sm_120a` & `sm_86` with **`0` spills** (matching Stage 0 to the exact register count!) and **9/9 pass live numerical parity on the RTX 5090**!
 
 ## Build & Verify
 
@@ -69,8 +72,13 @@ zig build verify
 ./zig-out/bin/sapphire build-elf examples/sph_wc.sph count_lines -o /tmp/sph_wc && /tmp/sph_wc examples/qhn_core.sph
 
 # Execute the full 3-stage self-hosting fixed-point bootstrap (0 Zig, 0 LLVM, 0 ld, 0 libc!)
-./zig-out/bin/sapphire build-elf stage1/sapphire_s1.sph main -o /tmp/sapphire_s1
-/tmp/sapphire_s1 stage1/sapphire_s1.sph /tmp/sapphire_s2
-/tmp/sapphire_s2 stage1/sapphire_s1.sph /tmp/sapphire_s3
+./zig-out/bin/sapphire build-elf stage1/sapphire.sph main -o /tmp/sapphire_s1
+/tmp/sapphire_s1 stage1/sapphire.sph /tmp/sapphire_s2
+/tmp/sapphire_s2 stage1/sapphire.sph /tmp/sapphire_s3
 sha256sum /tmp/sapphire_s2 /tmp/sapphire_s3
+
+# Emit raw 0-spill Blackwell PTX directly from pure-Sapphire S3 (0 Zig!)
+/tmp/sapphire_s3 examples/qhn_core.sph /tmp/qglu_bwd.ptx db1:qglu
+/tmp/sapphire_s3 examples/qhn_core.sph /tmp/syrk1024.ptx fb1:syrk1024
+/tmp/sapphire_s3 examples/qhn_core.sph /tmp/cayley_bwd.ptx df1:cayley_1d
 ```

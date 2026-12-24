@@ -3049,15 +3049,16 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         if (verbose) std.debug.print("  [PASS] M9.1 Native CALL rel32 Recursion & 2-Arg argv ELF64 ({d}B): fib(15)=610, fib(20)=6765, two_args(\"hello\",\"sapphire\")=508\n", .{a2_sz});
     }
 
-    // M9.2. Full 3-Stage Self-Hosting Fixed-Point Bootstrap (`stage1/sapphire_s1.sph`):
-    //       Stage 0 (Zig) -> S1; S1(s1.sph) -> S2; S2(s1.sph) -> S3; prove sha256(S2) == sha256(S3)
-    //       + S3 compiles standalone `sum_to` AND rejects Theorem 1 Buf leak/clone violations!
+    // M9.2 + M10. FULL 3-STAGE SELF-HOSTING OF THE ENTIRE AI + SYSTEMS COMPILER (`stage1/sapphire.sph`, 7 files):
+    //   Stage 0 (Zig) -> S1 -> S2 -> S3 (`sha256(S2) == sha256(S3)`), S3 enforces Theorem 1 linearity,
+    //   AND S3 (100% pure Sapphire, 0 Zig/LLVM/cuBLAS/ld/libc) compiles ALL 9 QHN GPU kernels in
+    //   `examples/qhn_core.sph` -> raw 0-spill Blackwell/Ampere `.ptx` -> executed LIVE on RTX 5090!
     {
-        const s1_src_path = "stage1/sapphire_s1.sph";
+        const s1_src_path = "stage1/sapphire.sph";
         const s1_src = try std.Io.Dir.cwd().readFileAlloc(io, s1_src_path, gpa, .limited(2 * 1024 * 1024));
         defer gpa.free(s1_src);
 
-        var s1_mod = try parser.parseModule(gpa, &tp, s1_src);
+        var s1_mod = try parser.parseFileDiag(gpa, io, &tp, s1_src_path, s1_src, null);
         defer s1_mod.deinit(gpa);
         const s1_gs = try gpa.alloc(Graph, s1_mod.fns.items.len);
         defer {
@@ -3066,16 +3067,16 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         }
         for (s1_mod.fns.items, 0..) |*fe, i| s1_gs[i] = try rewrite.optimizeGraph(gpa, &tp, &fe.graph);
 
-        const s1_bin = "/tmp/sapphire_m9_s1";
-        const s2_bin = "/tmp/sapphire_m9_s2";
-        const s3_bin = "/tmp/sapphire_m9_s3";
-        const sum_sph = "/tmp/sapphire_m9_sum.sph";
-        const sum_b1 = "/tmp/sapphire_m9_sum1";
-        const sum_b3 = "/tmp/sapphire_m9_sum3";
-        const leak_sph = "/tmp/sapphire_m9_leak.sph";
-        const leak_bin = "/tmp/sapphire_m9_leak_out";
-        const clone_sph = "/tmp/sapphire_m9_clone.sph";
-        const clone_bin = "/tmp/sapphire_m9_clone_out";
+        const s1_bin = "/tmp/sapphire_m10_s1";
+        const s2_bin = "/tmp/sapphire_m10_s2";
+        const s3_bin = "/tmp/sapphire_m10_s3";
+        const sum_sph = "/tmp/sapphire_m10_sum.sph";
+        const sum_b1 = "/tmp/sapphire_m10_sum1";
+        const sum_b3 = "/tmp/sapphire_m10_sum3";
+        const leak_sph = "/tmp/sapphire_m10_leak.sph";
+        const leak_bin = "/tmp/sapphire_m10_leak_out";
+        const clone_sph = "/tmp/sapphire_m10_clone.sph";
+        const clone_bin = "/tmp/sapphire_m10_clone_out";
         defer {
             std.Io.Dir.cwd().deleteFile(io, s1_bin) catch {};
             std.Io.Dir.cwd().deleteFile(io, s2_bin) catch {};
@@ -3123,7 +3124,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer gpa.free(r_s1.stderr);
         if (!std.mem.eql(u8, r_s1.stdout, "500000500000\n")) return error.M9S1SumFailed;
 
-        // Stage 1 -> S2 (self-compilation!)
+        // Stage 1 -> S2 (self-compilation of the entire 7-file AI + Systems compiler!)
         const r_s2 = try std.process.run(gpa, io, .{ .argv = &.{ s1_bin, s1_src_path, s2_bin } });
         defer gpa.free(r_s2.stdout);
         defer gpa.free(r_s2.stderr);
@@ -3133,11 +3134,11 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer gpa.free(r_s3.stdout);
         defer gpa.free(r_s3.stderr);
 
-        const s2_bytes = try std.Io.Dir.cwd().readFileAlloc(io, s2_bin, gpa, .limited(2 * 1024 * 1024));
+        const s2_bytes = try std.Io.Dir.cwd().readFileAlloc(io, s2_bin, gpa, .limited(4 * 1024 * 1024));
         defer gpa.free(s2_bytes);
-        const s3_bytes = try std.Io.Dir.cwd().readFileAlloc(io, s3_bin, gpa, .limited(2 * 1024 * 1024));
+        const s3_bytes = try std.Io.Dir.cwd().readFileAlloc(io, s3_bin, gpa, .limited(4 * 1024 * 1024));
         defer gpa.free(s3_bytes);
-        if (s2_bytes.len < 50000 or !std.mem.eql(u8, s2_bytes, s3_bytes)) return error.M9FixedPointMismatch;
+        if (s2_bytes.len < 200000 or !std.mem.eql(u8, s2_bytes, s3_bytes)) return error.M9FixedPointMismatch;
 
         var h2: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(s2_bytes, &h2, .{});
@@ -3167,18 +3168,442 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer gpa.free(r_cl.stderr);
         if (!std.mem.eql(u8, r_cl.stdout, "990013\n")) return error.M9S3CloneCheckFailed;
 
-        if (verbose) std.debug.print("  [PASS] M9.2 3-Stage Fixed Point (0 Zig/LLVM/ld/libc): S1={d}B -> S2==S3={d}B (sha256={s}...); S3 sum_to=500000500000; Thm1 leak/clone rejected\n", .{
+        if (verbose) std.debug.print("  [PASS] M9.2 3-Stage Fixed Point (7-file AI+Systems, 0 Zig/LLVM/ld/libc): S1={d}B -> S2==S3={d}B (sha256={s}...); S3 sum_to=500000500000; Thm1 leak/clone rejected\n", .{
             s1_sz, s2_bytes.len, h2_hex[0..16],
         });
+
+        if (verbose) {
+            std.debug.print("=================================================================\n", .{});
+            std.debug.print("[SAPPHIRE M10] 100% Pure-Sapphire S3 AI Compiler (Graph IR -> R/T -> Rewrite -> Blackwell PTX)\n", .{});
+            std.debug.print("=================================================================\n", .{});
+        }
+
+        // M10.1. Pure-Sapphire S3 compiles ALL 9 QHN GPU kernels in `examples/qhn_core.sph` into 18 raw PTX files
+        //        (`sm_120a` Blackwell + `sm_86` Ampere), zero Zig code executing!
+        const Spec = struct { s120: []const u8, s86: []const u8, tag: []const u8 };
+        const specs = [_]Spec{
+            .{ .s120 = "db1:qglu", .s86 = "db8:qglu", .tag = "qglu" },
+            .{ .s120 = "df1:cayley_1d", .s86 = "df8:cayley_1d", .tag = "cay_bwd" },
+            .{ .s120 = "jf1:cayley_1d", .s86 = "jf8:cayley_1d", .tag = "cay_jvp" },
+            .{ .s120 = "db1:rmsnorm", .s86 = "db8:rmsnorm", .tag = "rms" },
+            .{ .s120 = "fb1:linear_nt", .s86 = "fb8:linear_nt", .tag = "gemm" },
+            .{ .s120 = "fb1:syrk1024", .s86 = "fb8:syrk1024", .tag = "syrk" },
+            .{ .s120 = "df1:cross_entropy256", .s86 = "df8:cross_entropy256", .tag = "ce256" },
+            .{ .s120 = "df1:embed256", .s86 = "df8:embed256", .tag = "emb256" },
+            .{ .s120 = "ff1:wy_solve32", .s86 = "ff8:wy_solve32", .tag = "wy32" },
+        };
+
+        var ptx120: [specs.len][]u8 = undefined;
+        var ptx86: [specs.len][]u8 = undefined;
+        var ptx_loaded: usize = 0;
+        defer {
+            for (0..ptx_loaded) |k| {
+                gpa.free(ptx120[k]);
+                gpa.free(ptx86[k]);
+            }
+        }
+
+        var total_ptx_bytes: usize = 0;
+        for (specs, 0..) |sp, idx| {
+            const p120 = try std.fmt.allocPrint(gpa, "/tmp/sapphire_m10_{s}_120.ptx", .{sp.tag});
+            defer gpa.free(p120);
+            const p86 = try std.fmt.allocPrint(gpa, "/tmp/sapphire_m10_{s}_86.ptx", .{sp.tag});
+            defer gpa.free(p86);
+            defer std.Io.Dir.cwd().deleteFile(io, p120) catch {};
+            defer std.Io.Dir.cwd().deleteFile(io, p86) catch {};
+
+            const r1 = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/qhn_core.sph", p120, sp.s120 } });
+            defer gpa.free(r1.stdout);
+            defer gpa.free(r1.stderr);
+            const r2 = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/qhn_core.sph", p86, sp.s86 } });
+            defer gpa.free(r2.stdout);
+            defer gpa.free(r2.stderr);
+
+            ptx120[idx] = try std.Io.Dir.cwd().readFileAlloc(io, p120, gpa, .limited(512 * 1024));
+            errdefer gpa.free(ptx120[idx]);
+            ptx86[idx] = try std.Io.Dir.cwd().readFileAlloc(io, p86, gpa, .limited(512 * 1024));
+            ptx_loaded = idx + 1;
+
+            if (!std.mem.startsWith(u8, ptx120[idx], "// Generated directly by Self-Hosted Sapphire PTX Backend")) return error.M10BadPtxHeader;
+            if (!std.mem.startsWith(u8, ptx86[idx], "// Generated directly by Self-Hosted Sapphire PTX Backend")) return error.M10BadPtxHeader;
+            if (std.mem.indexOf(u8, ptx120[idx], ".target sm_120a") == null) return error.M10WrongTarget;
+            if (std.mem.indexOf(u8, ptx86[idx], ".target sm_86") == null) return error.M10WrongTarget;
+            total_ptx_bytes += ptx120[idx].len;
+        }
+        if (verbose) std.debug.print("  [PASS] M10.1 Pure-Sapphire S3 PTX Emit (9/9 QHN kernels x sm_120a/sm_86, {d}B sm_120a PTX, 0 Zig)\n", .{total_ptx_bytes});
+
+        // M10.2. Assemble ALL 18/18 S3-emitted `.ptx` files via `ptxas -O3` (0 spills!) AND execute ALL 9 kernels
+        //        LIVE ON THE RTX 5090 checking exact numerical parity against analytical / FP64 ground truth!
+        if (build_options.enable_cuda) {
+            var c120: [specs.len]cuda_run.PtxasResult = undefined;
+            var c_loaded: usize = 0;
+            defer for (0..c_loaded) |k| gpa.free(c120[k].cubin);
+
+            var r86: [specs.len]u32 = undefined;
+            for (specs, 0..) |sp, idx| {
+                const tag1 = try std.fmt.allocPrint(gpa, "m10_{s}", .{sp.tag});
+                defer gpa.free(tag1);
+                c120[idx] = try cuda_run.assemblePtx(gpa, io, ptx120[idx], .sm_120a, tag1);
+                c_loaded = idx + 1;
+                const a86 = try cuda_run.assemblePtx(gpa, io, ptx86[idx], .sm_86, tag1);
+                defer gpa.free(a86.cubin);
+                r86[idx] = a86.regs;
+                if (!c120[idx].zero_spills or !a86.zero_spills) return error.M10PtxSpill;
+            }
+
+            // 1. Live RTX 5090 `R(qglu)` BF16 (from S3 PTX!)
+            var err_qglu: f64 = 0.0;
+            {
+                const N: u32 = 65536;
+                const hu = try gpa.alloc(u16, @as(usize, N) * 4);
+                defer gpa.free(hu);
+                const hz = try gpa.alloc(u16, @as(usize, N) * 4);
+                defer gpa.free(hz);
+                const hdh = try gpa.alloc(u16, @as(usize, N) * 4);
+                defer gpa.free(hdh);
+                const oh = try gpa.alloc(u16, @as(usize, N) * 4);
+                defer gpa.free(oh);
+                const odu = try gpa.alloc(u16, @as(usize, N) * 4);
+                defer gpa.free(odu);
+                const odz = try gpa.alloc(u16, @as(usize, N) * 4);
+                defer gpa.free(odz);
+                for (0..N) |i| {
+                    const f: f32 = @floatFromInt((i & 255) + 1);
+                    hu[i * 4 ..][0..4].* = .{ cuda_run.f32ToBf16(@sin(f * 0.13)), cuda_run.f32ToBf16(@cos(f * 0.29)), cuda_run.f32ToBf16(@sin(f * 0.41)), cuda_run.f32ToBf16(@cos(f * 0.53)) };
+                    hz[i * 4 ..][0..4].* = .{ cuda_run.f32ToBf16(@cos(f * 0.17)), cuda_run.f32ToBf16(@sin(f * 0.31)), cuda_run.f32ToBf16(-@cos(f * 0.47)), cuda_run.f32ToBf16(@sin(f * 0.61)) };
+                    hdh[i * 4 ..][0..4].* = .{ cuda_run.f32ToBf16(0.5 * @sin(f * 0.19)), cuda_run.f32ToBf16(-0.7 * @cos(f * 0.23)), cuda_run.f32ToBf16(0.4 * @sin(f * 0.37)), cuda_run.f32ToBf16(0.6 * @cos(f * 0.43)) };
+                }
+                _ = try cuda_run.runBatchedKernel(u16, gpa, c120[0].cubin, "qglu", &.{ hu, hz, hdh }, &.{ oh, odu, odz }, N, 2, 5);
+                var q_ref_raw = try diff.diffGraph(gpa, &tp, sph_qglu);
+                defer q_ref_raw.deinit(gpa);
+                var store = Store{};
+                defer store.deinit(gpa);
+                for (0..8) |i| {
+                    const uv = try store.putRealArray(gpa, &.{ cuda_run.bf16ToF32(hu[i * 4]), cuda_run.bf16ToF32(hu[i * 4 + 1]), cuda_run.bf16ToF32(hu[i * 4 + 2]), cuda_run.bf16ToF32(hu[i * 4 + 3]) });
+                    const zv = try store.putRealArray(gpa, &.{ cuda_run.bf16ToF32(hz[i * 4]), cuda_run.bf16ToF32(hz[i * 4 + 1]), cuda_run.bf16ToF32(hz[i * 4 + 2]), cuda_run.bf16ToF32(hz[i * 4 + 3]) });
+                    const dv = try store.putRealArray(gpa, &.{ cuda_run.bf16ToF32(hdh[i * 4]), cuda_run.bf16ToF32(hdh[i * 4 + 1]), cuda_run.bf16ToF32(hdh[i * 4 + 2]), cuda_run.bf16ToF32(hdh[i * 4 + 3]) });
+                    const co = try eval.evalGraph(gpa, &store, &q_ref_raw, &.{ uv, zv, dv });
+                    defer gpa.free(co);
+                    var ch: [4]f64 = undefined;
+                    var cdu: [4]f64 = undefined;
+                    var cdz: [4]f64 = undefined;
+                    try store.readRealArray(co[0], &ch);
+                    try store.readRealArray(co[1], &cdu);
+                    try store.readRealArray(co[2], &cdz);
+                    for (0..4) |k| {
+                        err_qglu = @max(err_qglu, @abs(@as(f64, cuda_run.bf16ToF32(oh[i * 4 + k])) - ch[k]));
+                        err_qglu = @max(err_qglu, @abs(@as(f64, cuda_run.bf16ToF32(odu[i * 4 + k])) - cdu[k]));
+                        err_qglu = @max(err_qglu, @abs(@as(f64, cuda_run.bf16ToF32(odz[i * 4 + k])) - cdz[k]));
+                    }
+                }
+                if (err_qglu > 1e-2) return error.M10GpuQgluParityFailed;
+            }
+
+            // 2 & 3. Live RTX 5090 `R(cayley_1d)` BPTT & `T(cayley_1d)` 1D RTRL (from S3 PTX!)
+            var err_cbwd: f64 = 0.0;
+            var err_cjvp: f64 = 0.0;
+            {
+                const N_S: u32 = 4096;
+                const T_S: usize = 32;
+                const sh0 = try gpa.alloc(f32, @as(usize, N_S) * 4);
+                defer gpa.free(sh0);
+                const sxs = try gpa.alloc(f32, @as(usize, N_S) * T_S * 8);
+                defer gpa.free(sxs);
+                const sdhT = try gpa.alloc(f32, @as(usize, N_S) * 4);
+                defer gpa.free(sdhT);
+                const sdys = try gpa.alloc(f32, @as(usize, N_S) * T_S * 4);
+                defer gpa.free(sdys);
+                const ohT = try gpa.alloc(f32, @as(usize, N_S) * 4);
+                defer gpa.free(ohT);
+                const oys = try gpa.alloc(f32, @as(usize, N_S) * T_S * 4);
+                defer gpa.free(oys);
+                const odh0 = try gpa.alloc(f32, @as(usize, N_S) * 4);
+                defer gpa.free(odh0);
+                const odxs = try gpa.alloc(f32, @as(usize, N_S) * T_S * 8);
+                defer gpa.free(odxs);
+                for (0..N_S) |i| {
+                    const f: f32 = @floatFromInt((i & 127) + 1);
+                    sh0[i * 4 ..][0..4].* = .{ 0.5, -0.3, 0.4, 0.2 };
+                    sdhT[i * 4 ..][0..4].* = .{ 0.3 * @sin(f), -0.5 * @cos(f), 0.2, 0.4 };
+                    for (0..T_S) |t| {
+                        const tf: f32 = @floatFromInt(t + 1);
+                        const ox = (i * T_S + t) * 8;
+                        sxs[ox..][0..8].* = .{
+                            @sin(tf * 0.31 + f * 0.01), @cos(tf * 0.47),       @sin(tf * 0.73),        @cos(tf * 0.19),
+                            0.3 * @sin(tf * 0.53),      0.6 * @cos(tf * 0.29), -0.5 * @sin(tf * 0.41), 0.4 * @cos(tf * 0.67),
+                        };
+                        sdys[(i * T_S + t) * 4 ..][0..4].* = .{ 0.1 * @cos(tf), -0.2 * @sin(tf), 0.15, -0.1 };
+                    }
+                }
+                _ = try cuda_run.runGridKernel(f32, gpa, c120[1].cubin, "cayley_1d", &.{ sh0, sxs, sdhT, sdys }, &.{ ohT, oys, odh0, odxs }, N_S, (N_S + 63) / 64, 64, 2, 5);
+                var cb_ref = try diff.diffGraph(gpa, &tp, sph_cay);
+                defer cb_ref.deinit(gpa);
+                var fn_cb_ref = try x86.compileX86(gpa, &tp, &cb_ref);
+                defer fn_cb_ref.deinit();
+                const xin = try gpa.alloc(u64, fn_cb_ref.in_slots);
+                defer gpa.free(xin);
+                const xout = try gpa.alloc(u64, fn_cb_ref.out_slots);
+                defer gpa.free(xout);
+                for ([_]usize{ 0, 17 }) |ch| {
+                    var p: usize = 0;
+                    for (0..4) |k| {
+                        xin[p] = @bitCast(@as(f64, sh0[ch * 4 + k]));
+                        p += 1;
+                    }
+                    for (0..T_S * 8) |k| {
+                        xin[p] = @bitCast(@as(f64, sxs[ch * T_S * 8 + k]));
+                        p += 1;
+                    }
+                    for (0..4) |k| {
+                        xin[p] = @bitCast(@as(f64, sdhT[ch * 4 + k]));
+                        p += 1;
+                    }
+                    for (0..T_S * 4) |k| {
+                        xin[p] = @bitCast(@as(f64, sdys[ch * T_S * 4 + k]));
+                        p += 1;
+                    }
+                    fn_cb_ref.call(xin, xout);
+                    for (0..4) |k| err_cbwd = @max(err_cbwd, @abs(@as(f64, ohT[ch * 4 + k]) - @as(f64, @bitCast(xout[k]))));
+                    const dh0_o = 4 + T_S * 4;
+                    for (0..4) |k| err_cbwd = @max(err_cbwd, @abs(@as(f64, odh0[ch * 4 + k]) - @as(f64, @bitCast(xout[dh0_o + k]))));
+                    for (0..T_S * 8) |k| err_cbwd = @max(err_cbwd, @abs(@as(f64, odxs[ch * T_S * 8 + k]) - @as(f64, @bitCast(xout[dh0_o + 4 + k]))));
+                }
+                if (err_cbwd > 1e-5) return error.M10GpuCayleyBwdParityFailed;
+
+                // T(cayley_1d) 1D RTRL tangent pushforward!
+                const j_th = try gpa.alloc(f32, @as(usize, N_S) * 4);
+                defer gpa.free(j_th);
+                const j_tys = try gpa.alloc(f32, @as(usize, N_S) * T_S * 4);
+                defer gpa.free(j_tys);
+                _ = try cuda_run.runGridKernel(f32, gpa, c120[2].cubin, "cayley_1d", &.{ sh0, sxs, sdhT, sxs }, &.{ ohT, oys, j_th, j_tys }, N_S, (N_S + 255) / 256, 256, 2, 5);
+                var cj_ref = try diff.jvpGraph(gpa, &tp, sph_cay);
+                defer cj_ref.deinit(gpa);
+                var store = Store{};
+                defer store.deinit(gpa);
+                const hv = try store.putRealArray(gpa, &.{ sh0[0], sh0[1], sh0[2], sh0[3] });
+                const thv = try store.putRealArray(gpa, &.{ sdhT[0], sdhT[1], sdhT[2], sdhT[3] });
+                var xids: [T_S]eval.ValId = undefined;
+                for (0..T_S) |t| xids[t] = try store.putRealArray(gpa, &.{
+                    sxs[t * 8 + 0], sxs[t * 8 + 1], sxs[t * 8 + 2], sxs[t * 8 + 3],
+                    sxs[t * 8 + 4], sxs[t * 8 + 5], sxs[t * 8 + 6], sxs[t * 8 + 7],
+                });
+                const xv = try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &xids) });
+                const jo = try eval.evalGraph(gpa, &store, &cj_ref, &.{ hv, xv, thv, xv });
+                defer gpa.free(jo);
+                var j_ref_th: [4]f64 = undefined;
+                try store.readRealArray(jo[2], &j_ref_th);
+                for (0..4) |k| err_cjvp = @max(err_cjvp, @abs(@as(f64, j_th[k]) - j_ref_th[k]));
+                if (err_cjvp > 1e-5) return error.M10GpuCayleyJvpParityFailed;
+            }
+
+            // 4. Live RTX 5090 `R(rmsnorm)` BF16 (D=2048, from S3 PTX!)
+            var err_rms: f64 = 0.0;
+            {
+                const ROWS: u32 = 256;
+                const D: usize = 2048;
+                const hx = try gpa.alloc(u16, @as(usize, ROWS) * D);
+                defer gpa.free(hx);
+                const hdy = try gpa.alloc(u16, @as(usize, ROWS) * D);
+                defer gpa.free(hdy);
+                const hy = try gpa.alloc(u16, @as(usize, ROWS) * D);
+                defer gpa.free(hy);
+                const hdx = try gpa.alloc(u16, @as(usize, ROWS) * D);
+                defer gpa.free(hdx);
+                for (0..ROWS) |r| for (0..D) |d| {
+                    const f: f32 = @floatFromInt(((r * 13 + d) & 511) + 1);
+                    hx[r * D + d] = cuda_run.f32ToBf16(@sin(f * 0.17) + 0.3 * @cos(f * 0.29));
+                    hdy[r * D + d] = cuda_run.f32ToBf16(@cos(f * 0.23) - 0.4 * @sin(f * 0.11));
+                };
+                _ = try cuda_run.runGridKernel(u16, gpa, c120[3].cubin, "rmsnorm", &.{ hx, hdy }, &.{ hy, hdx }, ROWS, ROWS, 256, 2, 5);
+                for (0..4) |r| {
+                    var ssq: f64 = 0.0;
+                    var dot: f64 = 0.0;
+                    for (0..D) |d| {
+                        const xv: f64 = cuda_run.bf16ToF32(hx[r * D + d]);
+                        const dv: f64 = cuda_run.bf16ToF32(hdy[r * D + d]);
+                        ssq += xv * xv;
+                        dot += dv * xv;
+                    }
+                    const inv = 1.0 / @sqrt(ssq / @as(f64, D) + 1.0e-6);
+                    const c_b = -(inv * inv * inv) * dot / @as(f64, D);
+                    for (0..D) |d| {
+                        const xv: f64 = cuda_run.bf16ToF32(hx[r * D + d]);
+                        const dv: f64 = cuda_run.bf16ToF32(hdy[r * D + d]);
+                        err_rms = @max(err_rms, @abs(@as(f64, cuda_run.bf16ToF32(hy[r * D + d])) - xv * inv));
+                        err_rms = @max(err_rms, @abs(@as(f64, cuda_run.bf16ToF32(hdx[r * D + d])) - (dv * inv + c_b * xv)));
+                    }
+                }
+                if (err_rms > 2e-2) return error.M10GpuRmsParityFailed;
+            }
+
+            // 5 & 6. Live RTX 5090 `linear_nt` BF16 TC GEMM + `syrk1024` BF16 TC SYRK (from S3 PTX!)
+            var err_gemm: f64 = 0.0;
+            var err_syrk: f64 = 0.0;
+            {
+                const M: usize = 1024;
+                const ha = try gpa.alloc(u16, M * M);
+                defer gpa.free(ha);
+                const hb = try gpa.alloc(u16, M * M);
+                defer gpa.free(hb);
+                const hc = try gpa.alloc(u16, M * M);
+                defer gpa.free(hc);
+                for (0..M) |i| for (0..M) |j| {
+                    const f: f32 = @floatFromInt(((i * 11 + j * 7) & 127) + 1);
+                    ha[i * M + j] = cuda_run.f32ToBf16(0.02 * @sin(f * 0.17));
+                    hb[i * M + j] = cuda_run.f32ToBf16(0.02 * @cos(f * 0.23));
+                };
+                _ = try cuda_run.runGridKernel(u16, gpa, c120[4].cubin, "linear_nt", &.{ ha, hb }, &.{hc}, 1, 256, 128, 2, 5);
+                for ([_]usize{ 0, 19, 513, 1023 }) |r| for ([_]usize{ 0, 73, 513, 1022 }) |c| {
+                    var ref: f64 = 0.0;
+                    for (0..M) |k| ref += @as(f64, cuda_run.bf16ToF32(ha[r * M + k])) * @as(f64, cuda_run.bf16ToF32(hb[c * M + k]));
+                    err_gemm = @max(err_gemm, @abs(@as(f64, cuda_run.bf16ToF32(hc[r * M + c])) - ref));
+                };
+                if (err_gemm > 5e-3) return error.M10GpuGemmParityFailed;
+
+                _ = try cuda_run.runGridKernel(u16, gpa, c120[5].cubin, "syrk1024", &.{ha}, &.{hc}, 1, 136, 128, 2, 5);
+                for ([_]usize{ 0, 19, 513, 1023 }) |r| for ([_]usize{ 0, 73, 513, 1022 }) |c| {
+                    var ref: f64 = 0.0;
+                    for (0..M) |k| ref += @as(f64, cuda_run.bf16ToF32(ha[r * M + k])) * @as(f64, cuda_run.bf16ToF32(ha[c * M + k]));
+                    const got_rc: f64 = cuda_run.bf16ToF32(hc[r * M + c]);
+                    const got_cr: f64 = cuda_run.bf16ToF32(hc[c * M + r]);
+                    err_syrk = @max(err_syrk, @abs(got_rc - ref));
+                    err_syrk = @max(err_syrk, @abs(got_rc - got_cr));
+                };
+                if (err_syrk > 5e-3) return error.M10GpuSyrkParityFailed;
+            }
+
+            // 7. Live RTX 5090 `R(cross_entropy256)` (from S3 PTX!)
+            var err_ce: f64 = 0.0;
+            {
+                const ROWS: u32 = 256;
+                const h_log = try gpa.alloc(f32, @as(usize, ROWS) * 256);
+                defer gpa.free(h_log);
+                const h_tgt = try gpa.alloc(u64, ROWS);
+                defer gpa.free(h_tgt);
+                const h_dl = try gpa.alloc(f32, ROWS);
+                defer gpa.free(h_dl);
+                const h_loss = try gpa.alloc(f32, ROWS);
+                defer gpa.free(h_loss);
+                const h_dlog = try gpa.alloc(f32, @as(usize, ROWS) * 256);
+                defer gpa.free(h_dlog);
+                var logits: [256]f64 = undefined;
+                var max_l: f64 = -1e30;
+                for (0..256) |i| {
+                    const f: f64 = @floatFromInt(i + 1);
+                    logits[i] = 2.5 * @sin(f * 0.13) + 1.2 * @cos(f * 0.37);
+                    max_l = @max(max_l, logits[i]);
+                }
+                const target: u64 = 73;
+                var sum_e: f64 = 0.0;
+                for (0..256) |i| sum_e += @exp(logits[i] - max_l);
+                const loss_ref = max_l + @log(sum_e) - logits[target];
+                for (0..ROWS) |r| {
+                    h_tgt[r] = if (r == 0) target else (r * 37 + 11) & 255;
+                    h_dl[r] = 1.0;
+                    for (0..256) |b| h_log[r * 256 + b] = @floatCast(logits[b]);
+                }
+                _ = try cuda_run.runRawGridKernel(
+                    gpa,
+                    c120[6].cubin,
+                    "cross_entropy256",
+                    &.{ std.mem.sliceAsBytes(h_log), std.mem.sliceAsBytes(h_tgt), std.mem.sliceAsBytes(h_dl) },
+                    &.{ std.mem.sliceAsBytes(h_loss), std.mem.sliceAsBytes(h_dlog) },
+                    ROWS,
+                    ROWS,
+                    256,
+                    false,
+                );
+                err_ce = @abs(@as(f64, h_loss[0]) - loss_ref);
+                for (0..256) |b| {
+                    const g_ref = @exp(logits[b] - max_l) / sum_e - (if (b == target) @as(f64, 1.0) else 0.0);
+                    err_ce = @max(err_ce, @abs(@as(f64, h_dlog[b]) - g_ref));
+                }
+                if (err_ce > 1e-5) return error.M10GpuCeParityFailed;
+            }
+
+            // 8. Live RTX 5090 `R(embed256)` atomic `red.global.add.f32` (from S3 PTX!)
+            var err_emb: f64 = 0.0;
+            {
+                const V: usize = 256;
+                const D: usize = 2048;
+                const N_TOK: u32 = 512;
+                const h_tab = try gpa.alloc(f32, V * D);
+                defer gpa.free(h_tab);
+                const h_tok = try gpa.alloc(u64, N_TOK);
+                defer gpa.free(h_tok);
+                const h_dy = try gpa.alloc(f32, @as(usize, N_TOK) * D);
+                defer gpa.free(h_dy);
+                const h_y = try gpa.alloc(f32, @as(usize, N_TOK) * D);
+                defer gpa.free(h_y);
+                const h_dt = try gpa.alloc(f32, V * D);
+                defer gpa.free(h_dt);
+                for (0..V * D) |k| h_tab[k] = @sin(@as(f32, @floatFromInt((k & 511) + 1)) * 0.07);
+                for (0..N_TOK) |r| {
+                    h_tok[r] = (r * 13) & 255; // every byte hit exactly 2 times!
+                    for (0..D) |c| h_dy[r * D + c] = 0.5;
+                }
+                _ = try cuda_run.runRawGridKernel(
+                    gpa,
+                    c120[7].cubin,
+                    "embed256",
+                    &.{ std.mem.sliceAsBytes(h_tab), std.mem.sliceAsBytes(h_tok), std.mem.sliceAsBytes(h_dy) },
+                    &.{ std.mem.sliceAsBytes(h_y), std.mem.sliceAsBytes(h_dt) },
+                    N_TOK,
+                    N_TOK,
+                    256,
+                    true,
+                );
+                for (0..D) |c| {
+                    err_emb = @max(err_emb, @abs(@as(f64, h_y[c]) - @as(f64, h_tab[h_tok[0] * D + c])));
+                    err_emb = @max(err_emb, @abs(@as(f64, h_dt[7 * D + c]) - 1.0));
+                }
+                if (err_emb > 1e-6) return error.M10GpuEmbedParityFailed;
+            }
+
+            // 9. Live RTX 5090 `wy_solve32` 4-warp `shfl.sync.idx.b32` (from S3 PTX!)
+            var err_wy: f64 = 0.0;
+            {
+                const BH: u32 = 16;
+                const hl = try gpa.alloc(f32, @as(usize, BH) * 32 * 32);
+                defer gpa.free(hl);
+                const hr = try gpa.alloc(f32, @as(usize, BH) * 32 * 512);
+                defer gpa.free(hr);
+                const hw = try gpa.alloc(f32, @as(usize, BH) * 32 * 512);
+                defer gpa.free(hw);
+                for (0..BH) |b| for (0..32) |i| {
+                    for (0..32) |j| hl[(b * 32 + i) * 32 + j] = if (j < i) 0.04 * @sin(@as(f32, @floatFromInt(i * 7 + j * 13 + b))) else 0.0;
+                    for (0..512) |c| hr[(b * 32 + i) * 512 + c] = @cos(@as(f32, @floatFromInt((i * 11 + c + b) & 127)) * 0.13);
+                };
+                _ = try cuda_run.runGridKernel(f32, gpa, c120[8].cubin, "wy_solve32", &.{ hl, hr }, &.{hw}, BH, BH * 128, 128, 2, 5);
+                for ([_]usize{ 0, 317 }) |col| for (0..32) |i| {
+                    var lhs: f64 = hw[i * 512 + col];
+                    for (0..i) |j| lhs += @as(f64, hl[i * 32 + j]) * @as(f64, hw[j * 512 + col]);
+                    err_wy = @max(err_wy, @abs(lhs - @as(f64, hr[i * 512 + col])));
+                };
+                if (err_wy > 1e-5) return error.M10GpuWyParityFailed;
+            }
+
+            if (verbose) {
+                std.debug.print("  [PASS] M10.2 Live RTX 5090 S3-Emitted PTX (18/18 ptxas -O3 0 spills, 9/9 live GPU parity!):\n", .{});
+                std.debug.print("         qglu={d}r/{d}r({e:.1}) cay_bwd={d}r/{d}r({e:.1}) cay_rtrl={d}r/{d}r({e:.1}) rms={d}r/{d}r({e:.1})\n", .{
+                    c120[0].regs, r86[0], err_qglu, c120[1].regs, r86[1], err_cbwd, c120[2].regs, r86[2], err_cjvp, c120[3].regs, r86[3], err_rms,
+                });
+                std.debug.print("         gemm={d}r/{d}r({e:.1}) syrk={d}r/{d}r({e:.1}) ce256={d}r/{d}r({e:.1}) emb256={d}r/{d}r({e:.1}) wy32={d}r/{d}r({e:.1})\n", .{
+                    c120[4].regs, r86[4], err_gemm, c120[5].regs, r86[5], err_syrk, c120[6].regs, r86[6], err_ce, c120[7].regs, r86[7], err_emb, c120[8].regs, r86[8], err_wy,
+                });
+            }
+        } else if (verbose) {
+            std.debug.print("  [SKIP] M10.2 Live RTX 5090 execution skipped (-Dcuda=false pure CPU build)\n", .{});
+        }
     }
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M9 COMPLETE] Tier-1 AI + Tier-2 Systems + 3-Stage Self-Hosting PASS!\n", .{});
+        std.debug.print("[SAPPHIRE M0-M10 COMPLETE] 100% Self-Hosted AI + Systems Compiler PASS!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-9 complete categorical proofs, Tier-1 QHN GPU DAG, Tier-2 ELF64 & 3-stage self-hosting" {
+test "milestone 0-10 complete categorical proofs, Tier-1 QHN GPU DAG, Tier-2 ELF64 & 100% self-hosting" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

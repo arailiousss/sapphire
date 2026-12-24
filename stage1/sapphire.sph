@@ -1,0 +1,101 @@
+// =============================================================================
+// Sapphire Self-Hosted Unified Compiler Entry (`stage1/sapphire.sph`)
+// =============================================================================
+// 100% pure-Sapphire self-hosting AI + Systems compiler (0 Zig, 0 LLVM, 0 ld, 0 libc):
+//   - `sapphire <in.sph> <out.elf>`
+//       Compiles multi-file `.sph` systems/FP64 program -> static Linux x86_64 ELF64
+//       (with Theorem 1 linearity verification).
+//   - `sapphire <in.sph> <out.ptx> <mode><prec><arch>:<fn>`
+//       Compiles `.sph` differentiable AI kernel -> Graph IR -> AD (R/T) -> Rewriter
+//       -> raw zero-spill NVIDIA PTX!
+//         <mode>: 'f' = forward, 'd' = reverse AD (R), 'j' = forward tangent/RTRL (T)
+//         <prec>: 'f' = FP32,    'b' = BF16 (Tensor Core / vectorized)
+//         <arch>: '1' = sm_120a (Blackwell), '8' = sm_86 (Ampere)
+
+import "core.sph"
+import "x86_elf.sph"
+import "graph.sph"
+import "diff.sph"
+import "ptx_core.sph"
+import "ptx_tc.sph"
+
+fn find_fn_from_buf_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bits) | (Buf, Buf, Bits, Bits, Bits, Bits) {
+    (st, mb, i, cnt, moff, mlen) = s
+    match i < cnt {
+        left(_) => {
+            fbase = 34000 + i * 16
+            (st1, fo) = load_buf(st, fbase)
+            (st2, fl) = load_buf(st1, fbase + 1)
+            match fl == mlen {
+                left(_) => {
+                    (mb1, st3) = loop(copy_buf_bytes_step, (mb, st2, moff, 7186432, 0, mlen))
+                    (st4, eq) = loop(bytes_eq_step, (st3, 8388608 + fo, 7186432, 0, mlen))
+                    match eq == 1 { left(_) => inl((st4, mb1, i)), right(_) => inr((st4, mb1, i + 1, cnt, moff, mlen)) }
+                },
+                right(_) => inr((st2, mb, i + 1, cnt, moff, mlen))
+            }
+        },
+        right(_) => inl((st, mb, 999999))
+    }
+}
+
+fn main(in_path: Buf, in_len: Bits, out_path: Buf, _out_len: Bits, mode_buf: Buf, mode_len: Bits) -> Bits {
+    st0 = alloc_buf(3145728)
+    st1 = init_types(st0)
+    st2 = store_buf(st1, 11, 999999)
+
+    (st3, in_p1) = load_and_lex_root(st2, in_path, in_len)
+    _ = free_buf(in_p1)
+
+    (st4, res) = match mode_len == 0 {
+        left(_) => {
+            _ = free_buf(mode_buf)
+            compile_to_elf64(st3, out_path)
+        },
+        right(_) => {
+            // Mode spec: `<mode><prec><arch>:<fn>` (e.g. `db1:qglu`, `fb1:linear_nt`, `jf1:cayley_1d`)
+            (mb0, c0) = load_u8(mode_buf, 0)
+            (mb1, c1) = load_u8(mb0, 1)
+            (mb2, c2) = load_u8(mb1, 2)
+            prec_bf16 = match c1 == 'b' { left(_) => 1, right(_) => 0 }
+            arch_sm86 = match c2 == '8' { left(_) => 1, right(_) => 0 }
+
+            st5 = loop(pass1_step, st3)
+            (st6, fcnt) = load_buf(st5, 4)
+            (st7, mb3, fid) = loop(find_fn_from_buf_step, (st6, mb2, 0, fcnt, 4, mode_len - 4))
+            _ = free_buf(mb3)
+            match fid == 999999 {
+                left(_) => {
+                    _ = free_buf(out_path)
+                    (st7, 999999)
+                },
+                right(_) => {
+                    (st8, g0) = ensure_d_fn_parsed(st7, fid)
+                    (st9, g1) = match c0 == 'd' {
+                        left(_) => diff_graph(st8, g0),
+                        right(_) => match c0 == 'j' {
+                            left(_) => jvp_graph(st8, g0),
+                            right(_) => (st8, g0)
+                        }
+                    }
+                    (st10, g2) = opt_graph(st9, g1)
+                    (st11, err) = load_buf(st10, 10)
+                    match err == 0 {
+                        left(_) => {
+                            fbase = 34000 + fid * 16
+                            (st12, fo) = load_buf(st11, fbase)
+                            (st13, fl) = load_buf(st12, fbase + 1)
+                            emit_kernel_ptx_to_file(st13, g2, fo, fl, arch_sm86, prec_bf16, out_path)
+                        },
+                        right(_) => {
+                            _ = free_buf(out_path)
+                            (st11, 990000 + err)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    _ = free_buf(st4)
+    res
+}

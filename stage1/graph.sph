@@ -1,0 +1,1184 @@
+// =============================================================================
+// Sapphire Self-Hosted Compiler — Categorical Circuit Graph IR & D-World Parser
+// (`stage1/graph.sph`)
+// =============================================================================
+// Doubly-linked Categorical Circuit Graph IR over `words 2,097,152..3,145,727`:
+//   - `G_DESC`    (2100000, 512 x 16w): in0, nin, out0, nout, head, tail, ncnt
+//   - `G_WIRE_TY` (2110000, 65536 x 1w): global WireId -> TypeId
+//   - `G_NODES`   (2180000, 32768 x 10w): op, p0, p1, p2, in0, nin, out0, nout, next, prev
+//   - `G_LIST`    (2510000, 262144 x 1w): contiguous WireId slices
+//   - `W_META`    (2780000, 65536 x 3w): per-wire scratch (adj/tan/wmap/reg)
+//   - `CSE_TBL`   (2980000, 4096 x 4w): equational rewriter CSE table
+//   - `NODE_LIVE` (3000000, 32768 x 1w): dead-wire elimination marks
+//   - `DVAR_TBL`  (3035000, 2048 x 4w): D-parser local wire bindings
+//   - `D_STK`     (3045000, 16384 x 1w): re-entrant D-parser arg/array/name stack
+//   - `W_AUX2`    (3065000, 65536 x 1w): secondary per-wire map
+//
+// OpCodes (smooth D subcategory):
+//   1=const_unit 2=const_real(p0=f64_bits) 3=const_bits(p0=val)
+//   4=add 5=mul 6=rcp 7=rsqrt 8=exp2 9=log2
+//   10=pair 11=unpack 12=fst 13=snd
+//   14=pack_array(p0=len) 15=unpack_array(p0=len) 16=reshape(p0=outer,p1=inner)
+//   17=index 18=scatter_add
+//   19=scan(p0=step_gid,p1=steps,p2=rev) 20=map(p0=body_gid,p1=len)
+//   21=reduce(p0=kind 0=add/1=max,p1=len) 22=max_grad(p0=len) 23=broadcast(p0=len)
+//   24=transpose(p0=rows,p1=cols) 25=matmul(p0=m,p1=n,p2=k+ta*65536+tb*131072)
+//   26=tril(p0=n,p1=diag) 27=tri_solve(p0=n,p1=cols,p2=upper)
+
+import "core.sph"
+import "x86_elf.sph"
+
+// -----------------------------------------------------------------------------
+// Graph IR Constructors & Accessors
+// -----------------------------------------------------------------------------
+
+fn g_new(st: Buf) -> (Buf, Bits) {
+    (st1, gid) = load_buf(st, 22)
+    base = 2100000 + gid * 16
+    st2 = store_buf(st1, base, 0)
+    st3 = store_buf(st2, base + 1, 0)
+    st4 = store_buf(st3, base + 2, 0)
+    st5 = store_buf(st4, base + 3, 0)
+    st6 = store_buf(st5, base + 4, 999999)
+    st7 = store_buf(st6, base + 5, 999999)
+    st8 = store_buf(st7, base + 6, 0)
+    st9 = store_buf(st8, 22, gid + 1)
+    (st9, gid)
+}
+
+fn g_in0(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16) }
+fn g_nin(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16 + 1) }
+fn g_out0(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16 + 2) }
+fn g_nout(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16 + 3) }
+fn g_head(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16 + 4) }
+fn g_tail(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16 + 5) }
+fn g_ncnt(st: Buf, gid: Bits) -> (Buf, Bits) { rd(st, 2100000 + gid * 16 + 6) }
+
+fn g_new_wire(st: Buf, ty: Bits) -> (Buf, Bits) {
+    (st1, wid) = load_buf(st, 23)
+    st2 = store_buf(st1, 2110000 + wid, ty)
+    st3 = store_buf(st2, 2780000 + wid * 3 + 1, 999999)
+    st4 = store_buf(st3, 23, wid + 1)
+    (st4, wid)
+}
+
+fn gw_ty(st: Buf, wid: Bits) -> (Buf, Bits) { rd(st, 2110000 + wid) }
+
+fn gl_alloc(st: Buf, n: Bits) -> (Buf, Bits) {
+    (st1, start) = load_buf(st, 25)
+    st2 = store_buf(st1, 25, start + n)
+    (st2, start)
+}
+
+fn gl_get(st: Buf, idx: Bits) -> (Buf, Bits) { rd(st, 2510000 + idx) }
+fn gl_set(st: Buf, idx: Bits, w: Bits) -> Buf { store_buf(st, 2510000 + idx, w) }
+
+fn g_set_inputs(st: Buf, gid: Bits, in0: Bits, nin: Bits) -> Buf {
+    st1 = store_buf(st, 2100000 + gid * 16, in0)
+    store_buf(st1, 2100000 + gid * 16 + 1, nin)
+}
+
+fn g_set_outputs(st: Buf, gid: Bits, out0: Bits, nout: Bits) -> Buf {
+    st1 = store_buf(st, 2100000 + gid * 16 + 2, out0)
+    store_buf(st1, 2100000 + gid * 16 + 3, nout)
+}
+
+fn gn_op(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10) }
+fn gn_p0(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 1) }
+fn gn_p1(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 2) }
+fn gn_p2(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 3) }
+fn gn_in0(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 4) }
+fn gn_nin(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 5) }
+fn gn_out0(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 6) }
+fn gn_nout(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 7) }
+fn gn_next(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 8) }
+fn gn_prev(st: Buf, nid: Bits) -> (Buf, Bits) { rd(st, 2180000 + nid * 10 + 9) }
+
+fn g_append_node(st: Buf, gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, in0: Bits, nin: Bits, out0: Bits, nout: Bits) -> (Buf, Bits) {
+    (st1, nid) = load_buf(st, 24)
+    (st2, tail) = g_tail(st1, gid)
+    (st3, ncnt) = g_ncnt(st2, gid)
+    nb = 2180000 + nid * 10
+    st4 = store_buf(st3, nb, op)
+    st5 = store_buf(st4, nb + 1, p0)
+    st6 = store_buf(st5, nb + 2, p1)
+    st7 = store_buf(st6, nb + 3, p2)
+    st8 = store_buf(st7, nb + 4, in0)
+    st9 = store_buf(st8, nb + 5, nin)
+    st10 = store_buf(st9, nb + 6, out0)
+    st11 = store_buf(st10, nb + 7, nout)
+    st12 = store_buf(st11, nb + 8, 999999)
+    st13 = store_buf(st12, nb + 9, tail)
+    st14 = match tail == 999999 {
+        left(_) => store_buf(st13, 2100000 + gid * 16 + 4, nid),
+        right(_) => store_buf(st13, 2180000 + tail * 10 + 8, nid)
+    }
+    st15 = store_buf(st14, 2100000 + gid * 16 + 5, nid)
+    st16 = store_buf(st15, 2100000 + gid * 16 + 6, ncnt + 1)
+    st17 = store_buf(st16, 24, nid + 1)
+    (st17, nid)
+}
+
+fn g_emit0(st: Buf, gid: Bits, op: Bits, p0: Bits, out_ty: Bits) -> (Buf, Bits) {
+    (st1, ow) = g_new_wire(st, out_ty)
+    (st2, o0) = gl_alloc(st1, 1)
+    st3 = gl_set(st2, o0, ow)
+    (st4, _) = g_append_node(st3, gid, op, p0, 0, 0, 0, 0, o0, 1)
+    (st4, ow)
+}
+
+fn g_emit1(st: Buf, gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, a: Bits, out_ty: Bits) -> (Buf, Bits) {
+    (st1, ow) = g_new_wire(st, out_ty)
+    (st2, i0) = gl_alloc(st1, 1)
+    st3 = gl_set(st2, i0, a)
+    (st4, o0) = gl_alloc(st3, 1)
+    st5 = gl_set(st4, o0, ow)
+    (st6, _) = g_append_node(st5, gid, op, p0, p1, p2, i0, 1, o0, 1)
+    (st6, ow)
+}
+
+fn g_emit2(st: Buf, gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, a: Bits, b: Bits, out_ty: Bits) -> (Buf, Bits) {
+    (st1, ow) = g_new_wire(st, out_ty)
+    (st2, i0) = gl_alloc(st1, 2)
+    st3 = gl_set(st2, i0, a)
+    st4 = gl_set(st3, i0 + 1, b)
+    (st5, o0) = gl_alloc(st4, 1)
+    st6 = gl_set(st5, o0, ow)
+    (st7, _) = g_append_node(st6, gid, op, p0, p1, p2, i0, 2, o0, 1)
+    (st7, ow)
+}
+
+fn g_emit3(st: Buf, gid: Bits, op: Bits, p0: Bits, a: Bits, b: Bits, c: Bits, out_ty: Bits) -> (Buf, Bits) {
+    (st1, ow) = g_new_wire(st, out_ty)
+    (st2, i0) = gl_alloc(st1, 3)
+    st3 = gl_set(st2, i0, a)
+    st4 = gl_set(st3, i0 + 1, b)
+    st5 = gl_set(st4, i0 + 2, c)
+    (st6, o0) = gl_alloc(st5, 1)
+    st7 = gl_set(st6, o0, ow)
+    (st8, _) = g_append_node(st7, gid, op, p0, 0, 0, i0, 3, o0, 1)
+    (st8, ow)
+}
+
+fn g_const_r(st: Buf, gid: Bits, fbits: Bits) -> (Buf, Bits) {
+    g_emit0(st, gid, 2, fbits, 5)
+}
+
+fn dstk_push(st: Buf, v: Bits) -> Buf {
+    (st1, sp) = load_buf(st, 27)
+    st2 = store_buf(st1, 3045000 + sp, v)
+    store_buf(st2, 27, sp + 1)
+}
+
+fn dstk_get(st: Buf, idx: Bits) -> (Buf, Bits) { rd(st, 3045000 + idx) }
+
+fn copy_dstk_to_glist_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, dst0) = s
+    match i < n {
+        left(_) => {
+            (st1, sp_base) = load_buf(st, 28)
+            (st2, w) = dstk_get(st1, sp_base + i)
+            st3 = gl_set(st2, dst0 + i, w)
+            inr((st3, i + 1, n, dst0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Graph Inlining (`g_inline`: plugs `src_gid` into `dst_gid` using `D_STK[arg0..]`)
+// -----------------------------------------------------------------------------
+
+fn wmap_set(st: Buf, old_w: Bits, new_w: Bits) -> Buf { store_buf(st, 3065000 + old_w, new_w) }
+fn wmap_get(st: Buf, old_w: Bits) -> (Buf, Bits) { rd(st, 3065000 + old_w) }
+
+fn inline_bind_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, sin0, arg0) = s
+    match i < nin {
+        left(_) => {
+            (st1, sw) = gl_get(st, sin0 + i)
+            (st2, aw) = dstk_get(st1, arg0 + i)
+            st3 = wmap_set(st2, sw, aw)
+            inr((st3, i + 1, nin, sin0, arg0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn inline_map_ins_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nin, sin0, din0) = s
+    match i < nin {
+        left(_) => {
+            (st1, sw) = gl_get(st, sin0 + i)
+            (st2, dw) = wmap_get(st1, sw)
+            st3 = gl_set(st2, din0 + i, dw)
+            inr((st3, i + 1, nin, sin0, din0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn inline_alloc_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, sout0, dout0) = s
+    match i < nout {
+        left(_) => {
+            (st1, sw) = gl_get(st, sout0 + i)
+            (st2, sty) = gw_ty(st1, sw)
+            (st3, dw) = g_new_wire(st2, sty)
+            st4 = wmap_set(st3, sw, dw)
+            st5 = gl_set(st4, dout0 + i, dw)
+            inr((st5, i + 1, nout, sout0, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn inline_nodes_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (st, dst_gid, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, op) = gn_op(st, nid)
+            (st2, p0) = gn_p0(st1, nid)
+            (st3, p1) = gn_p1(st2, nid)
+            (st4, p2) = gn_p2(st3, nid)
+            (st5, sin0) = gn_in0(st4, nid)
+            (st6, nin) = gn_nin(st5, nid)
+            (st7, sout0) = gn_out0(st6, nid)
+            (st8, nout) = gn_nout(st7, nid)
+            (st9, nxt) = gn_next(st8, nid)
+            (st10, din0) = gl_alloc(st9, nin)
+            (st11, dout0) = gl_alloc(st10, nout)
+            st12 = loop(inline_map_ins_step, (st11, 0, nin, sin0, din0))
+            st13 = loop(inline_alloc_outs_step, (st12, 0, nout, sout0, dout0))
+            (st14, _) = g_append_node(st13, dst_gid, op, p0, p1, p2, din0, nin, dout0, nout)
+            inr((st14, dst_gid, nxt))
+        }
+    }
+}
+
+fn inline_write_ret_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, nout, sout0) = s
+    match i < nout {
+        left(_) => {
+            (st1, sw) = gl_get(st, sout0 + i)
+            (st2, dw) = wmap_get(st1, sw)
+            st3 = store_buf(st2, 860000 + i * 2, dw)
+            inr((st3, i + 1, nout, sout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn g_inline_to_retbuf(st: Buf, dst_gid: Bits, src_gid: Bits, arg0: Bits) -> Buf {
+    (st1, sin0) = g_in0(st, src_gid)
+    (st2, nin) = g_nin(st1, src_gid)
+    (st3, sout0) = g_out0(st2, src_gid)
+    (st4, nout) = g_nout(st3, src_gid)
+    (st5, head) = g_head(st4, src_gid)
+    st6 = loop(inline_bind_ins_step, (st5, 0, nin, sin0, arg0))
+    st7 = loop(inline_nodes_step, (st6, dst_gid, head))
+    st8 = loop(inline_write_ret_step, (st7, 0, nout, sout0))
+    store_buf(st8, 15, nout)
+}
+
+// -----------------------------------------------------------------------------
+// D-World Local Wire Bindings (`DVAR_TBL` at 3035000, 4w per var)
+// -----------------------------------------------------------------------------
+
+fn dvar_add(st: Buf, noff: Bits, nlen: Bits, w: Bits) -> Buf {
+    (st1, is_wc) = match nlen == 1 {
+        left(_) => {
+            (s0, ch) = rd_src(st, noff)
+            match ch == '_' { left(_) => (s0, 1), right(_) => (s0, 0) }
+        },
+        right(_) => (st, 0)
+    }
+    match is_wc == 1 {
+        left(_) => st1,
+        right(_) => {
+            (st2, vc) = load_buf(st1, 26)
+            base = 3035000 + vc * 4
+            st3 = store_buf(st2, base, noff)
+            st4 = store_buf(st3, base + 1, nlen)
+            st5 = store_buf(st4, base + 2, w)
+            store_buf(st5, 26, vc + 1)
+        }
+    }
+}
+
+fn dvar_lookup_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, rem, base_v, noff, nlen) = s
+    match base_v < rem {
+        left(_) => {
+            idx = rem - 1
+            base = 3035000 + idx * 4
+            (st1, vo) = load_buf(st, base)
+            (st2, vl) = load_buf(st1, base + 1)
+            (st3, eq) = str_eq(st2, vo, vl, noff, nlen)
+            match eq == 1 { left(_) => inl((st3, idx)), right(_) => inr((st3, idx, base_v, noff, nlen)) }
+        },
+        right(_) => inl((st, 999999))
+    }
+}
+
+fn dvar_lookup(st: Buf, noff: Bits, nlen: Bits) -> (Buf, Bits) {
+    (st1, vc) = load_buf(st, 26)
+    (st2, vb) = load_buf(st1, 29)
+    (st3, idx) = loop(dvar_lookup_step, (st2, vc, vb, noff, nlen))
+    match idx == 999999 {
+        left(_) => (set_err(st3, 40), 0),
+        right(_) => rd(st3, 3035000 + idx * 4 + 2)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// D-World `.sph` Expression & Function Graph Parser
+// -----------------------------------------------------------------------------
+
+fn d_parse_arg_list_tail(st: Buf, gid: Bits) -> Buf {
+    (st1, w) = d_parse_expr_single(st, gid)
+    st2 = dstk_push(st1, w)
+    (st3, k) = peek_kind(st2)
+    match k == 26 {
+        left(_) => {
+            (st4, _) = advance_tok(st3)
+            d_parse_arg_list_tail(st4, gid)
+        },
+        right(_) => st3
+    }
+}
+
+fn classify_d_builtin(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
+    // 1=rcp 2=rsqrt 3=exp2 4=log2 5=max 6=index 7=scatter_add
+    // 8=transpose 9=matmul 10=tril 11=tril_strict 12=tri_solve 13=reshape 14=fst 15=snd
+    match len == 3 {
+        left(_) => {
+            (s1, a) = eq_at3(st, off, 'r', 'c', 'p')
+            match a == 1 {
+                left(_) => (s1, 1),
+                right(_) => {
+                    (s2, b) = eq_at3(s1, off, 'm', 'a', 'x')
+                    match b == 1 {
+                        left(_) => (s2, 5),
+                        right(_) => {
+                            (s3, c) = eq_at3(s2, off, 'f', 's', 't')
+                            match c == 1 {
+                                left(_) => (s3, 14),
+                                right(_) => {
+                                    (s4, d) = eq_at3(s3, off, 's', 'n', 'd')
+                                    match d == 1 { left(_) => (s4, 15), right(_) => (s4, 0) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        right(_) => match len == 4 {
+            left(_) => {
+                (s1, a) = eq_at4(st, off, 'e', 'x', 'p', '2')
+                match a == 1 {
+                    left(_) => (s1, 3),
+                    right(_) => {
+                        (s2, b) = eq_at4(s1, off, 'l', 'o', 'g', '2')
+                        match b == 1 {
+                            left(_) => (s2, 4),
+                            right(_) => {
+                                (s3, c) = eq_at4(s2, off, 't', 'r', 'i', 'l')
+                                match c == 1 { left(_) => (s3, 10), right(_) => (s3, 0) }
+                            }
+                        }
+                    }
+                }
+            },
+            right(_) => match len == 5 {
+                left(_) => {
+                    (s1, a) = eq_at5(st, off, 'r', 's', 'q', 'r', 't')
+                    match a == 1 {
+                        left(_) => (s1, 2),
+                        right(_) => {
+                            (s2, b) = eq_at5(s1, off, 'i', 'n', 'd', 'e', 'x')
+                            match b == 1 { left(_) => (s2, 6), right(_) => (s2, 0) }
+                        }
+                    }
+                },
+                right(_) => match len == 6 {
+                    left(_) => {
+                        (s1, a) = eq_at3(st, off, 'm', 'a', 't')
+                        (s2, b) = eq_at3(s1, off + 3, 'm', 'u', 'l')
+                        match a * b == 1 { left(_) => (s2, 9), right(_) => (s2, 0) }
+                    },
+                    right(_) => match len == 7 {
+                        left(_) => {
+                            (s1, a) = eq_at4(st, off, 'r', 'e', 's', 'h')
+                            (s2, b) = eq_at3(s1, off + 4, 'a', 'p', 'e')
+                            match a * b == 1 { left(_) => (s2, 13), right(_) => (s2, 0) }
+                        },
+                        right(_) => match len == 9 {
+                            left(_) => {
+                                (s1, a) = eq_at5(st, off, 't', 'r', 'a', 'n', 's')
+                                (s2, b) = eq_at4(s1, off + 5, 'p', 'o', 's', 'e')
+                                match a * b == 1 {
+                                    left(_) => (s2, 8),
+                                    right(_) => {
+                                        (s3, c) = eq_at4(s2, off, 't', 'r', 'i', '_')
+                                        (s4, d) = eq_at5(s3, off + 4, 's', 'o', 'l', 'v', 'e')
+                                        match c * d == 1 { left(_) => (s4, 12), right(_) => (s4, 0) }
+                                    }
+                                }
+                            },
+                            right(_) => match len == 11 {
+                                left(_) => {
+                                    (s1, a) = eq_at5(st, off, 't', 'r', 'i', 'l', '_')
+                                    (s2, b) = eq_at3(s1, off + 5, 's', 't', 'r')
+                                    (s3, c) = eq_at3(s2, off + 8, 'i', 'c', 't')
+                                    match a * b * c == 1 {
+                                        left(_) => (s3, 11),
+                                        right(_) => {
+                                            (s4, d) = eq_at4(s3, off, 's', 'c', 'a', 't')
+                                            (s5, e) = eq_at4(s4, off + 4, 't', 'e', 'r', '_')
+                                            (s6, f) = eq_at3(s5, off + 8, 'a', 'd', 'd')
+                                            match d * e * f == 1 { left(_) => (s6, 7), right(_) => (s6, 0) }
+                                        }
+                                    }
+                                },
+                                right(_) => (st, 0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn d_emit_builtin(st: Buf, gid: Bits, bid: Bits, arg0: Bits) -> (Buf, Bits) {
+    (st1, a0) = dstk_get(st, arg0)
+    (st2, a1) = dstk_get(st1, arg0 + 1)
+    (st3, a2) = dstk_get(st2, arg0 + 2)
+    match bid == 1 {
+        left(_) => g_emit1(st3, gid, 6, 0, 0, 0, a0, 5),
+        right(_) => match bid == 2 {
+            left(_) => g_emit1(st3, gid, 7, 0, 0, 0, a0, 5),
+            right(_) => match bid == 3 {
+                left(_) => g_emit1(st3, gid, 8, 0, 0, 0, a0, 5),
+                right(_) => match bid == 4 {
+                    left(_) => g_emit1(st3, gid, 9, 0, 0, 0, a0, 5),
+                    right(_) => match bid == 5 {
+                        left(_) => {
+                            (s0, aty) = gw_ty(st3, a0)
+                            (s1, len) = ty_b(s0, aty)
+                            g_emit1(s1, gid, 21, 1, len, 0, a0, 5)
+                        },
+                        right(_) => match bid == 6 {
+                            left(_) => {
+                                (s0, aty) = gw_ty(st3, a0)
+                                (s1, ety) = ty_a(s0, aty)
+                                g_emit2(s1, gid, 17, 0, 0, 0, a0, a1, ety)
+                            },
+                            right(_) => match bid == 7 {
+                                left(_) => {
+                                    (s0, aty) = gw_ty(st3, a0)
+                                    g_emit3(s0, gid, 18, 0, a0, a1, a2, aty)
+                                },
+                                right(_) => match bid == 8 {
+                                    left(_) => {
+                                        // transpose(M[rows, cols]) -> M[cols, rows]
+                                        (s0, ot) = gw_ty(st3, a0)
+                                        (s1, rows) = ty_b(s0, ot)
+                                        (s2, it) = ty_a(s1, ot)
+                                        (s3, cols) = ty_b(s2, it)
+                                        (s4, orow) = intern_array(s3, 5, rows)
+                                        (s5, oty) = intern_array(s4, orow, cols)
+                                        g_emit1(s5, gid, 24, rows, cols, 0, a0, oty)
+                                    },
+                                    right(_) => match bid == 9 {
+                                        left(_) => {
+                                            // matmul(A[m, k], B[k, n]) -> C[m, n]
+                                            (s0, at) = gw_ty(st3, a0)
+                                            (s1, bt) = gw_ty(s0, a1)
+                                            (s2, m) = ty_b(s1, at)
+                                            (s3, ain) = ty_a(s2, at)
+                                            (s4, k) = ty_b(s3, ain)
+                                            (s5, bin) = ty_a(s4, bt)
+                                            (s6, n) = ty_b(s5, bin)
+                                            (s7, orow) = intern_array(s6, 5, n)
+                                            (s8, oty) = intern_array(s7, orow, m)
+                                            g_emit2(s8, gid, 25, m, n, k, a0, a1, oty)
+                                        },
+                                        right(_) => match bid < 12 {
+                                            left(_) => {
+                                                // 10=tril, 11=tril_strict
+                                                (s0, ot) = gw_ty(st3, a0)
+                                                (s1, n) = ty_b(s0, ot)
+                                                diag = match bid == 10 { left(_) => 1, right(_) => 0 }
+                                                g_emit1(s1, gid, 26, n, diag, 0, a0, ot)
+                                            },
+                                            right(_) => match bid == 12 {
+                                                left(_) => {
+                                                    // tri_solve(L[n,n], R[n,cols]) -> W[n,cols]
+                                                    (s0, lt) = gw_ty(st3, a0)
+                                                    (s1, rt) = gw_ty(s0, a1)
+                                                    (s2, n) = ty_b(s1, lt)
+                                                    (s3, rin) = ty_a(s2, rt)
+                                                    (s4, cols) = ty_b(s3, rin)
+                                                    g_emit2(s4, gid, 27, n, cols, 0, a0, a1, rt)
+                                                },
+                                                right(_) => match bid == 14 {
+                                                    left(_) => {
+                                                        (s0, pt) = gw_ty(st3, a0)
+                                                        (s1, ta) = ty_a(s0, pt)
+                                                        g_emit1(s1, gid, 12, 0, 0, 0, a0, ta)
+                                                    },
+                                                    right(_) => {
+                                                        (s0, pt) = gw_ty(st3, a0)
+                                                        (s1, tb) = ty_b(s0, pt)
+                                                        g_emit1(s1, gid, 13, 0, 0, 0, a0, tb)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn d_parse_map_outs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, j, nout, bout0, len, dout0) = s
+    match j < nout {
+        left(_) => {
+            (st1, bw) = gl_get(st, bout0 + j)
+            (st2, ety) = gw_ty(st1, bw)
+            (st3, aty) = intern_array(st2, ety, len)
+            (st4, ow) = g_new_wire(st3, aty)
+            st5 = gl_set(st4, dout0 + j, ow)
+            st6 = store_buf(st5, 860000 + j * 2, ow)
+            inr((st6, j + 1, nout, bout0, len, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_parse_map_args_step(s: (Buf, Bits)) -> Buf | (Buf, Bits) {
+    (st, gid) = s
+    (st1, k) = peek_kind(st)
+    match k == 26 {
+        left(_) => {
+            (st2, _) = advance_tok(st1)
+            (st3, w) = d_parse_expr_single(st2, gid)
+            st4 = dstk_push(st3, w)
+            inr((st4, gid))
+        },
+        right(_) => inl(st1)
+    }
+}
+
+fn d_parse_map(st: Buf, gid: Bits) -> Buf {
+    (st1, _) = expect_tok(st, 19)
+    (st2, _) = expect_tok(st1, 20)
+    (st3, ft) = expect_tok(st2, 1)
+    (st4, _, foff, flen) = tok_info(st3, ft)
+    (st5, arg0) = load_buf(st4, 27)
+    st6 = loop(d_parse_map_args_step, (st5, gid))
+    (st7, _) = expect_tok(st6, 21)
+    (st8, arg_end) = load_buf(st7, 27)
+    nin = arg_end - arg0
+    (st9, fid) = find_fn(st8, foff, flen)
+    (st10, body_gid) = ensure_d_fn_parsed(st9, fid)
+    (st11, a0w) = dstk_get(st10, arg0)
+    (st12, a0ty) = gw_ty(st11, a0w)
+    (st13, len) = ty_b(st12, a0ty)
+    (st14, bout0) = g_out0(st13, body_gid)
+    (st15, nout) = g_nout(st14, body_gid)
+    (st16, din0) = gl_alloc(st15, nin)
+    st17 = store_buf(st16, 28, arg0)
+    st18 = loop(copy_dstk_to_glist_step, (st17, 0, nin, din0))
+    (st19, dout0) = gl_alloc(st18, nout)
+    st20 = loop(d_parse_map_outs_step, (st19, 0, nout, bout0, len, dout0))
+    (st21, _) = g_append_node(st20, gid, 20, body_gid, len, 0, din0, nin, dout0, nout)
+    st22 = store_buf(st21, 27, arg0)
+    store_buf(st22, 15, nout)
+}
+
+fn d_parse_scan(st: Buf, gid: Bits) -> Buf {
+    (st1, _) = expect_tok(st, 18)
+    (st2, _) = expect_tok(st1, 20)
+    (st3, ft) = expect_tok(st2, 1)
+    (st4, _, foff, flen) = tok_info(st3, ft)
+    (st5, _) = expect_tok(st4, 26)
+    (st6, init_w) = d_parse_expr_single(st5, gid)
+    (st7, _) = expect_tok(st6, 26)
+    (st8, xs_w) = d_parse_expr_single(st7, gid)
+    (st9, _) = expect_tok(st8, 21)
+
+    (st10, fid) = find_fn(st9, foff, flen)
+    (st11, step_gid) = ensure_d_fn_parsed(st10, fid)
+    (st12, s_ty) = gw_ty(st11, init_w)
+    (st13, xs_ty) = gw_ty(st12, xs_w)
+    (st14, steps) = ty_b(st13, xs_ty)
+    (st15, sout0) = g_out0(st14, step_gid)
+    (st16, sy_w) = gl_get(st15, sout0 + 1)
+    (st17, y_elem_ty) = gw_ty(st16, sy_w)
+    (st18, ys_ty) = intern_array(st17, y_elem_ty, steps)
+
+    (st19, o_s) = g_new_wire(st18, s_ty)
+    (st20, o_ys) = g_new_wire(st19, ys_ty)
+    (st21, din0) = gl_alloc(st20, 2)
+    st22 = gl_set(st21, din0, init_w)
+    st23 = gl_set(st22, din0 + 1, xs_w)
+    (st24, dout0) = gl_alloc(st23, 2)
+    st25 = gl_set(st24, dout0, o_s)
+    st26 = gl_set(st25, dout0 + 1, o_ys)
+    (st27, _) = g_append_node(st26, gid, 19, step_gid, steps, 0, din0, 2, dout0, 2)
+    st28 = store_buf(st27, 860000, o_s)
+    st29 = store_buf(st28, 860002, o_ys)
+    store_buf(st29, 15, 2)
+}
+
+fn d_fold_tuple_wires_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, gid, base, idx, acc) = s
+    match base < idx {
+        left(_) => {
+            ni = idx - 1
+            (st1, lw) = dstk_get(st, ni)
+            (st2, lt) = gw_ty(st1, lw)
+            (st3, rt) = gw_ty(st2, acc)
+            (st4, pt) = intern_pair(st3, lt, rt)
+            (st5, pw) = g_emit2(st4, gid, 10, 0, 0, 0, lw, acc, pt)
+            inr((st5, gid, base, ni, pw))
+        },
+        right(_) => inl((st, acc))
+    }
+}
+
+fn d_parse_primary(st: Buf, gid: Bits) -> (Buf, Bits) {
+    (st1, k) = peek_kind(st)
+    match k == 4 {
+        left(_) => {
+            (st2, ti) = advance_tok(st1)
+            (st3, _, off, len) = tok_info(st2, ti)
+            (st4, fb) = tok_float_bits(st3, off, len)
+            g_const_r(st4, gid, fb)
+        },
+        right(_) => match k == 2 {
+            left(_) => {
+                (st2, ti) = advance_tok(st1)
+                (st3, _, off, len) = tok_info(st2, ti)
+                (st4, v) = tok_int_val(st3, off, len)
+                g_emit0(st4, gid, 3, v, 1)
+            },
+            right(_) => match k == 19 {
+                left(_) => {
+                    st2 = d_parse_map(st1, gid)
+                    rd(st2, 860000)
+                },
+                right(_) => match k == 40 {
+                    left(_) => {
+                        // sum(x) -> reduce(.add)
+                        (st2, _) = advance_tok(st1)
+                        (st3, _) = expect_tok(st2, 20)
+                        (st4, xw) = d_parse_expr_single(st3, gid)
+                        (st5, _) = expect_tok(st4, 21)
+                        (st6, xt) = gw_ty(st5, xw)
+                        (st7, len) = ty_b(st6, xt)
+                        g_emit1(st7, gid, 21, 0, len, 0, xw, 5)
+                    },
+                    right(_) => match k == 41 {
+                        left(_) => {
+                            // broadcast(N, v)
+                            (st2, _) = advance_tok(st1)
+                            (st3, _) = expect_tok(st2, 20)
+                            (st4, nt) = expect_tok(st3, 2)
+                            (st5, _, noff, nlen) = tok_info(st4, nt)
+                            (st6, blen) = tok_int_val(st5, noff, nlen)
+                            (st7, _) = expect_tok(st6, 26)
+                            (st8, vw) = d_parse_expr_single(st7, gid)
+                            (st9, _) = expect_tok(st8, 21)
+                            (st10, vt) = gw_ty(st9, vw)
+                            (st11, aty) = intern_array(st10, vt, blen)
+                            g_emit1(st11, gid, 23, blen, 0, 0, vw, aty)
+                        },
+                        right(_) => match k == 22 {
+                            left(_) => {
+                                // Array literal `[e0, e1, ...]` -> pack_array
+                                (st2, _) = advance_tok(st1)
+                                (st3, base) = load_buf(st2, 27)
+                                st4 = d_parse_arg_list_tail(st3, gid)
+                                (st5, _) = expect_tok(st4, 23)
+                                (st6, end_sp) = load_buf(st5, 27)
+                                alen = end_sp - base
+                                (st7, e0) = dstk_get(st6, base)
+                                (st8, ety) = gw_ty(st7, e0)
+                                (st9, aty) = intern_array(st8, ety, alen)
+                                (st10, din0) = gl_alloc(st9, alen)
+                                st11 = store_buf(st10, 28, base)
+                                st12 = loop(copy_dstk_to_glist_step, (st11, 0, alen, din0))
+                                (st13, ow) = g_new_wire(st12, aty)
+                                (st14, dout0) = gl_alloc(st13, 1)
+                                st15 = gl_set(st14, dout0, ow)
+                                (st16, _) = g_append_node(st15, gid, 14, alen, 0, 0, din0, alen, dout0, 1)
+                                st17 = store_buf(st16, 27, base)
+                                (st17, ow)
+                            },
+                            right(_) => match k == 20 {
+                                left(_) => {
+                                    (st2, _) = advance_tok(st1)
+                                    (st3, nk) = peek_kind(st2)
+                                    match nk == 21 {
+                                        left(_) => {
+                                            (st4, _) = advance_tok(st3)
+                                            g_emit0(st4, gid, 1, 0, 0)
+                                        },
+                                        right(_) => {
+                                            (st4, w0) = d_parse_expr_single(st3, gid)
+                                            (st5, k2) = peek_kind(st4)
+                                            match k2 == 26 {
+                                                left(_) => {
+                                                    (st6, _) = advance_tok(st5)
+                                                    (st7, base) = load_buf(st6, 27)
+                                                    st8 = dstk_push(st7, w0)
+                                                    st9 = d_parse_arg_list_tail(st8, gid)
+                                                    (st10, _) = expect_tok(st9, 21)
+                                                    (st11, end_sp) = load_buf(st10, 27)
+                                                    last_i = end_sp - 1
+                                                    (st12, acc) = dstk_get(st11, last_i)
+                                                    (st13, pw) = loop(d_fold_tuple_wires_step, (st12, gid, base, last_i, acc))
+                                                    st14 = store_buf(st13, 27, base)
+                                                    (st14, pw)
+                                                },
+                                                right(_) => {
+                                                    (st6, _) = expect_tok(st5, 21)
+                                                    (st6, w0)
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                right(_) => {
+                                    // Identifier or Call `name(...)`
+                                    (st2, ti) = expect_tok(st1, 1)
+                                    (st3, _, off, len) = tok_info(st2, ti)
+                                    (st4, nk) = peek_kind(st3)
+                                    (st5, tline) = load_buf(st4, 200000 + ti * 4 + 3)
+                                    (st6, nline) = peek_at_line(st5, 0)
+                                    is_call = match nk == 20 {
+                                        left(_) => match tline == nline { left(_) => 1, right(_) => 0 },
+                                        right(_) => 0
+                                    }
+                                    match is_call == 1 {
+                                        left(_) => {
+                                            (st7, bid) = classify_d_builtin(st6, off, len)
+                                            match bid == 13 {
+                                                left(_) => {
+                                                    // reshape(TargetType, x)
+                                                    (s0, _) = expect_tok(st7, 20)
+                                                    (s1, target_ty) = parse_type(s0)
+                                                    (s2, _) = expect_tok(s1, 26)
+                                                    (s3, xw) = d_parse_expr_single(s2, gid)
+                                                    (s4, _) = expect_tok(s3, 21)
+                                                    (s5, tk) = ty_kind(s4, target_ty)
+                                                    (s6, outer, inner) = match tk == 8 {
+                                                        left(_) => {
+                                                            (t0, ol) = ty_b(s5, target_ty)
+                                                            (t1, ea) = ty_a(t0, target_ty)
+                                                            (t2, ek) = ty_kind(t1, ea)
+                                                            match ek == 8 {
+                                                                left(_) => {
+                                                                    (t3, il) = ty_b(t2, ea)
+                                                                    (t3, ol, il)
+                                                                },
+                                                                right(_) => (t2, ol, 1)
+                                                            }
+                                                        },
+                                                        right(_) => (s5, 1, 1)
+                                                    }
+                                                    g_emit1(s6, gid, 16, outer, inner, 0, xw, target_ty)
+                                                },
+                                                right(_) => {
+                                                    (s0, _) = expect_tok(st7, 20)
+                                                    (s1, arg0) = load_buf(s0, 27)
+                                                    (s2, ak) = peek_kind(s1)
+                                                    s3 = match ak == 21 {
+                                                        left(_) => s2,
+                                                        right(_) => d_parse_arg_list_tail(s2, gid)
+                                                    }
+                                                    (s4, _) = expect_tok(s3, 21)
+                                                    (s5, rw) = match 0 < bid {
+                                                        left(_) => d_emit_builtin(s4, gid, bid, arg0),
+                                                        right(_) => {
+                                                            (t0, fid) = find_fn(s4, off, len)
+                                                            (t1, callee_gid) = ensure_d_fn_parsed(t0, fid)
+                                                            t2 = g_inline_to_retbuf(t1, gid, callee_gid, arg0)
+                                                            rd(t2, 860000)
+                                                        }
+                                                    }
+                                                    s6 = store_buf(s5, 27, arg0)
+                                                    (s6, rw)
+                                                }
+                                            }
+                                        },
+                                        right(_) => dvar_lookup(st6, off, len)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn d_parse_unary(st: Buf, gid: Bits) -> (Buf, Bits) {
+    (st1, k) = peek_kind(st)
+    match k == 31 {
+        left(_) => {
+            (st2, _) = advance_tok(st1)
+            (st3, nk) = peek_kind(st2)
+            match nk == 4 {
+                left(_) => {
+                    (s0, ti) = advance_tok(st3)
+                    (s1, _, off, len) = tok_info(s0, ti)
+                    (s2, fb) = tok_float_bits(s1, off, len)
+                    g_const_r(s2, gid, u64_neg_f64(fb))
+                },
+                right(_) => {
+                    (s0, xw) = d_parse_unary(st3, gid)
+                    (s1, m1) = g_const_r(s0, gid, 13830554455654793216)
+                    g_emit2(s1, gid, 5, 0, 0, 0, m1, xw, 5)
+                }
+            }
+        },
+        right(_) => d_parse_primary(st1, gid)
+    }
+}
+
+fn d_parse_mul_tail(st: Buf, gid: Bits, lw: Bits) -> (Buf, Bits) {
+    (st1, k) = peek_kind(st)
+    match k == 32 {
+        left(_) => {
+            (st2, _) = advance_tok(st1)
+            (st3, rw) = d_parse_unary(st2, gid)
+            (st4, nw) = g_emit2(st3, gid, 5, 0, 0, 0, lw, rw, 5)
+            d_parse_mul_tail(st4, gid, nw)
+        },
+        right(_) => match k == 33 {
+            left(_) => {
+                (st2, _) = advance_tok(st1)
+                (st3, rw) = d_parse_unary(st2, gid)
+                (st4, inv) = g_emit1(st3, gid, 6, 0, 0, 0, rw, 5)
+                (st5, nw) = g_emit2(st4, gid, 5, 0, 0, 0, lw, inv, 5)
+                d_parse_mul_tail(st5, gid, nw)
+            },
+            right(_) => (st1, lw)
+        }
+    }
+}
+
+fn d_parse_add_tail(st: Buf, gid: Bits, lw: Bits) -> (Buf, Bits) {
+    (st1, k) = peek_kind(st)
+    match k == 30 {
+        left(_) => {
+            (st2, _) = advance_tok(st1)
+            (st3, rw0) = d_parse_unary(st2, gid)
+            (st4, rw) = d_parse_mul_tail(st3, gid, rw0)
+            (st5, nw) = g_emit2(st4, gid, 4, 0, 0, 0, lw, rw, 5)
+            d_parse_add_tail(st5, gid, nw)
+        },
+        right(_) => match k == 31 {
+            left(_) => {
+                (st2, _) = advance_tok(st1)
+                (st3, rw0) = d_parse_unary(st2, gid)
+                (st4, rw) = d_parse_mul_tail(st3, gid, rw0)
+                (st5, m1) = g_const_r(st4, gid, 13830554455654793216)
+                (st6, nr) = g_emit2(st5, gid, 5, 0, 0, 0, m1, rw, 5)
+                (st7, nw) = g_emit2(st6, gid, 4, 0, 0, 0, lw, nr, 5)
+                d_parse_add_tail(st7, gid, nw)
+            },
+            right(_) => (st1, lw)
+        }
+    }
+}
+
+fn d_parse_expr_single(st: Buf, gid: Bits) -> (Buf, Bits) {
+    (st1, w0) = d_parse_unary(st, gid)
+    (st2, w1) = d_parse_mul_tail(st1, gid, w0)
+    d_parse_add_tail(st2, gid, w1)
+}
+
+fn d_parse_expr_multi(st: Buf, gid: Bits) -> Buf {
+    (st1, k0) = peek_kind(st)
+    match k0 == 18 {
+        left(_) => d_parse_scan(st1, gid),
+        right(_) => match k0 == 19 {
+            left(_) => d_parse_map(st1, gid),
+            right(_) => {
+                (st2, k1) = peek_at_kind(st1, 1)
+                (st3, l0) = peek_at_line(st2, 0)
+                (st4, l1) = peek_at_line(st3, 1)
+                is_call = match k0 == 1 {
+                    left(_) => match k1 == 20 { left(_) => match l0 == l1 { left(_) => 1, right(_) => 0 }, right(_) => 0 },
+                    right(_) => 0
+                }
+                match is_call == 1 {
+                    left(_) => {
+                        (s0, p) = load_buf(st4, 2)
+                        (s1, _, off, len) = tok_info(s0, p)
+                        (s2, fid) = find_fn(s1, off, len)
+                        (s3, is_multi) = match fid == 999999 {
+                            left(_) => (s2, 0),
+                            right(_) => {
+                                (t0, nout) = load_buf(s2, 34000 + fid * 16 + 6)
+                                match 1 < nout { left(_) => (t0, 1), right(_) => (t0, 0) }
+                            }
+                        }
+                        match is_multi == 1 {
+                            left(_) => {
+                                (t0, _) = advance_tok(s3)
+                                (t1, _) = expect_tok(t0, 20)
+                                (t2, arg0) = load_buf(t1, 27)
+                                (t3, ak) = peek_kind(t2)
+                                t4 = match ak == 21 { left(_) => t3, right(_) => d_parse_arg_list_tail(t3, gid) }
+                                (t5, _) = expect_tok(t4, 21)
+                                (t6, cgid) = ensure_d_fn_parsed(t5, fid)
+                                t7 = g_inline_to_retbuf(t6, gid, cgid, arg0)
+                                store_buf(t7, 27, arg0)
+                            },
+                            right(_) => {
+                                (t0, w) = d_parse_expr_single(s3, gid)
+                                t1 = store_buf(t0, 860000, w)
+                                store_buf(t1, 15, 1)
+                            }
+                        }
+                    },
+                    right(_) => {
+                        (t0, w) = d_parse_expr_single(st4, gid)
+                        t1 = store_buf(t0, 860000, w)
+                        store_buf(t1, 15, 1)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn d_bind_multi_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, k, n, nbase) = s
+    match k < n {
+        left(_) => {
+            (st1, noff) = load_buf(st, 888000 + (nbase + k) * 2)
+            (st2, nlen) = load_buf(st1, 888000 + (nbase + k) * 2 + 1)
+            (st3, w) = load_buf(st2, 860000 + k * 2)
+            st4 = dvar_add(st3, noff, nlen, w)
+            inr((st4, k + 1, n, nbase))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_unpack_arr_alloc_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, k, n, ety, dout0) = s
+    match k < n {
+        left(_) => {
+            (st1, ow) = g_new_wire(st, ety)
+            st2 = gl_set(st1, dout0 + k, ow)
+            inr((st2, k + 1, n, ety, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_bind_arr_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, k, n, nbase, dout0) = s
+    match k < n {
+        left(_) => {
+            (st1, noff) = load_buf(st, 888000 + (nbase + k) * 2)
+            (st2, nlen) = load_buf(st1, 888000 + (nbase + k) * 2 + 1)
+            (st3, ow) = gl_get(st2, dout0 + k)
+            st4 = dvar_add(st3, noff, nlen, ow)
+            inr((st4, k + 1, n, nbase, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_bind_pair_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, gid, k, n, nbase, cur_w) = s
+    match k < n {
+        left(_) => {
+            (st1, noff) = load_buf(st, 888000 + (nbase + k) * 2)
+            (st2, nlen) = load_buf(st1, 888000 + (nbase + k) * 2 + 1)
+            match k + 1 == n {
+                left(_) => inl(dvar_add(st2, noff, nlen, cur_w)),
+                right(_) => {
+                    (st3, pt) = gw_ty(st2, cur_w)
+                    (st4, ta) = ty_a(st3, pt)
+                    (st5, tb) = ty_b(st4, pt)
+                    (st6, wa) = g_new_wire(st5, ta)
+                    (st7, wb) = g_new_wire(st6, tb)
+                    (st8, i0) = gl_alloc(st7, 1)
+                    st9 = gl_set(st8, i0, cur_w)
+                    (st10, o0) = gl_alloc(st9, 2)
+                    st11 = gl_set(st10, o0, wa)
+                    st12 = gl_set(st11, o0 + 1, wb)
+                    (st13, _) = g_append_node(st12, gid, 11, 0, 0, 0, i0, 1, o0, 2)
+                    st14 = dvar_add(st13, noff, nlen, wa)
+                    inr((st14, gid, k + 1, n, nbase, wb))
+                }
+            }
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_parse_stmts(st: Buf, gid: Bits) -> Buf {
+    (st1, is_b) = is_binding_stmt(st)
+    match is_b == 1 {
+        left(_) => {
+            (st2, k0) = peek_kind(st1)
+            st_next = match k0 == 1 {
+                left(_) => {
+                    (s0, nt) = advance_tok(st2)
+                    (s1, _, noff, nlen) = tok_info(s0, nt)
+                    (s2, _) = expect_tok(s1, 28)
+                    s3 = d_parse_expr_multi(s2, gid)
+                    (s4, w) = load_buf(s3, 860000)
+                    dvar_add(s4, noff, nlen, w)
+                },
+                right(_) => {
+                    (s0, _) = expect_tok(st2, 20)
+                    (s1, nbase) = load_buf(s0, 18)
+                    s2 = loop(parse_bind_names_step, s1)
+                    (s3, nend) = load_buf(s2, 18)
+                    (s4, _) = expect_tok(s3, 21)
+                    (s5, _) = expect_tok(s4, 28)
+                    s6 = d_parse_expr_multi(s5, gid)
+                    (s7, rcnt) = load_buf(s6, 15)
+                    ncnt = nend - nbase
+                    s8 = match rcnt == ncnt {
+                        left(_) => loop(d_bind_multi_step, (s7, 0, ncnt, nbase)),
+                        right(_) => {
+                            (t0, src_w) = load_buf(s7, 860000)
+                            (t1, sty) = gw_ty(t0, src_w)
+                            (t2, sk) = ty_kind(t1, sty)
+                            match sk == 8 {
+                                left(_) => {
+                                    (u0, ety) = ty_a(t2, sty)
+                                    (u1, i0) = gl_alloc(u0, 1)
+                                    u2 = gl_set(u1, i0, src_w)
+                                    (u3, o0) = gl_alloc(u2, ncnt)
+                                    u4 = loop(d_unpack_arr_alloc_step, (u3, 0, ncnt, ety, o0))
+                                    (u5, _) = g_append_node(u4, gid, 15, ncnt, 0, 0, i0, 1, o0, ncnt)
+                                    loop(d_bind_arr_step, (u5, 0, ncnt, nbase, o0))
+                                },
+                                right(_) => loop(d_bind_pair_step, (t2, gid, 0, ncnt, nbase, src_w))
+                            }
+                        }
+                    }
+                    store_buf(s8, 18, nbase)
+                }
+            }
+            d_parse_stmts(st_next, gid)
+        },
+        right(_) => st1
+    }
+}
+
+fn d_add_inputs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, gid, i, nin, in0, pn0, g_in0_idx) = s
+    match i < nin {
+        left(_) => {
+            (st1, ty) = load_buf(st, 67000 + in0 + i)
+            (st2, w) = g_new_wire(st1, ty)
+            st3 = gl_set(st2, g_in0_idx + i, w)
+            (st4, poff) = load_buf(st3, 100000 + (pn0 + i) * 2)
+            (st5, plen) = load_buf(st4, 100000 + (pn0 + i) * 2 + 1)
+            st6 = dvar_add(st5, poff, plen, w)
+            inr((st6, gid, i + 1, nin, in0, pn0, g_in0_idx))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_copy_retbuf_outs_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, j, rcnt, dst0) = s
+    match j < rcnt {
+        left(_) => {
+            (st1, w) = load_buf(st, 860000 + j * 2)
+            st2 = gl_set(st1, dst0 + j, w)
+            inr((st2, j + 1, rcnt, dst0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn d_parse_rets_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, gid, k, nout, gout0) = s
+    match k < nout {
+        left(_) => {
+            st1 = d_parse_expr_multi(st, gid)
+            (st2, rcnt) = load_buf(st1, 15)
+            st3 = loop(d_copy_retbuf_outs_step, (st2, 0, rcnt, gout0 + k))
+            nk = k + rcnt
+            st4 = match nk < nout {
+                left(_) => {
+                    (s0, _) = expect_tok(st3, 26)
+                    s0
+                },
+                right(_) => st3
+            }
+            inr((st4, gid, nk, nout, gout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn ensure_d_fn_parsed(st: Buf, fid: Bits) -> (Buf, Bits) {
+    fbase = 34000 + fid * 16
+    (st1, cached) = load_buf(st, fbase + 11)
+    match 0 < cached {
+        left(_) => (st1, cached - 1),
+        right(_) => {
+            // Save parser cursor & DVAR count so recursive callee parsing is 100% re-entrant!
+            (st2, saved_pos) = load_buf(st1, 2)
+            (st3, saved_dvc) = load_buf(st2, 26)
+            (st4, btok) = load_buf(st3, fbase + 2)
+            (st5, nin) = load_buf(st4, fbase + 4)
+            (st6, in0) = load_buf(st5, fbase + 5)
+            (st7, nout) = load_buf(st6, fbase + 6)
+            (st8, pn0) = load_buf(st7, fbase + 10)
+
+            (st9, gid) = g_new(st8)
+            st10 = store_buf(st9, 2, btok)
+            // Use fresh slice of DVAR_TBL starting at saved_dvc? No, save & restore DVAR_TBL?
+            // Even cleaner: push/restore DVAR_TBL entries [0..saved_dvc) or offset?
+            // Note: we pass `dvar_base` by resetting `26` to `saved_dvc` and searching ONLY `[saved_dvc .. cur)`?
+            // Wait: `dvar_lookup` scans down to 0, so temporarily moving saved_dvc vars OR simply storing
+            // `dvar_base` in `word 29`!
+            (st11, saved_dvb) = load_buf(st10, 29)
+            st12 = store_buf(st11, 29, saved_dvc)
+            (st13, gin0) = gl_alloc(st12, nin)
+            st14 = g_set_inputs(st13, gid, gin0, nin)
+            st15 = loop(d_add_inputs_step, (st14, gid, 0, nin, in0, pn0, gin0))
+            (st16, _) = expect_tok(st15, 24)
+            st17 = d_parse_stmts(st16, gid)
+            (st18, gout0) = gl_alloc(st17, nout)
+            st19 = g_set_outputs(st18, gid, gout0, nout)
+            st20 = loop(d_parse_rets_step, (st19, gid, 0, nout, gout0))
+            (st21, _) = expect_tok(st20, 25)
+
+            st22 = store_buf(st21, fbase + 11, gid + 1)
+            st23 = store_buf(st22, 2, saved_pos)
+            st24 = store_buf(st23, 26, saved_dvc)
+            st25 = store_buf(st24, 29, saved_dvb)
+            (st25, gid)
+        }
+    }
+}
