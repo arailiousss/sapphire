@@ -2677,11 +2677,127 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M7 COMPLETE] Full Tier-1 QHN Training Suite & Dual-Backend Proofs PASS!\n", .{});
+        std.debug.print("[SAPPHIRE M8a] Byte Buf, Linear File OS Syscalls & argv ELF64 I/O\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M8.1. Linear `File` + Byte-Addressable `Buf` (`write_str`, `open_file`, `write_file`, `read_file`, `load_u8`, `close_file`)
+    //       in BOTH `Eval_CPU` and native x86_64 + Theorem 1 File leak / use-after-close rejection!
+    {
+        const io_src =
+            \\fn file_roundtrip(_n: Bits) -> Bits {
+            \\    p0 = alloc_buf(8)
+            \\    p1 = write_str(p0, 0, "/tmp/sapphire_m8_io.txt\0")
+            \\    (p2, fw) = open_file(p1, 577)
+            \\    w0 = alloc_buf(4)
+            \\    w1 = write_str(w0, 0, "Sapphire\n")
+            \\    (fw2, w2, nw) = write_file(fw, w1, 9)
+            \\    _ = close_file(fw2)
+            \\    _ = free_buf(w2)
+            \\    (p3, fr) = open_file(p2, 0)
+            \\    _ = free_buf(p3)
+            \\    r0 = alloc_buf(4)
+            \\    (fr2, r1, nr) = read_file(fr, r0, 16)
+            \\    _ = close_file(fr2)
+            \\    (r2, c0) = load_u8(r1, 0)
+            \\    (r3, c8) = load_u8(r2, 8)
+            \\    _ = free_buf(r3)
+            \\    nw * 10000 + nr * 100 + c0 + c8
+            \\}
+        ;
+        var io_mod = try parser.parseModule(gpa, &tp, io_src);
+        defer io_mod.deinit(gpa);
+        const rt_fn = io_mod.getFn("file_roundtrip") orelse return error.M8MissingFn;
+        var rt_opt = try rewrite.optimizeGraph(gpa, &tp, rt_fn);
+        defer rt_opt.deinit(gpa);
+        const rt_rep = try rt_opt.validate(gpa, &tp);
+        if (rt_rep.is_pure or rt_rep.is_differentiable) return error.M8FileTierWrong;
+        defer std.Io.Dir.cwd().deleteFile(io, "/tmp/sapphire_m8_io.txt") catch {};
+
+        // Expected: nw=9, nr=9, c0='S'(83), c8='\n'(10) -> 90000 + 900 + 83 + 10 = 90993!
+        var store = Store{};
+        defer store.deinit(gpa);
+        const eo = try eval.evalGraph(gpa, &store, &rt_opt, &.{try store.put(gpa, .{ .bits = 0 })});
+        defer gpa.free(eo);
+        if (store.get(eo[0]).bits != 90993) return error.M8FileEvalMismatch;
+
+        var fn_rt = try x86.compileX86(gpa, &tp, &rt_opt);
+        defer fn_rt.deinit();
+        const in_u = [1]u64{0};
+        var out_u = [1]u64{0};
+        fn_rt.call(&in_u, &out_u);
+        if (out_u[0] != 90993) return error.M8FileX86Mismatch;
+
+        // Theorem 1 MUST reject unclosed File (leak) AND read after close_file (use-after-close)!
+        var fleak = try parser.parseModule(gpa, &tp, "fn f_leak(_n: Bits) -> Bits { p = alloc_buf(2)\n (p2, f) = open_file(p, 0)\n _ = free_buf(p2)\n 0 }");
+        defer fleak.deinit(gpa);
+        if (fleak.getFn("f_leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M8FileLeakAccepted;
+
+        var fuac = try parser.parseModule(gpa, &tp, "fn f_uac(_n: Bits) -> Bits { p = alloc_buf(2)\n (p2, f) = open_file(p, 0)\n _ = close_file(f)\n (f2, p3, n) = read_file(f, p2, 4)\n _ = close_file(f2)\n _ = free_buf(p3)\n n }");
+        defer fuac.deinit(gpa);
+        if (fuac.getFn("f_uac").?.validate(gpa, &tp) != error.LinearUseViolation) return error.M8FileUacAccepted;
+
+        if (verbose) std.debug.print("  [PASS] M8.1 Linear File + Byte Buf (Eval_CPU & x86_64 {d}B): roundtrip=90993; File leak & UAC rejected\n", .{fn_rt.code_len});
+    }
+
+    // M8.2. Standalone Static Linux x86_64 ELF64 `(Buf, Bits) -> Bits` accepting a real `argv[1]` file path!
+    {
+        const wc_src =
+            \\fn nl_step(st: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+            \\    (b, i, n, acc) = st
+            \\    match i < n {
+            \\        left(_) => {
+            \\            (b2, ch) = load_u8(b, i)
+            \\            inc = match ch == '\n' { left(_) => 1, right(_) => 0 }
+            \\            inr((b2, i + 1, n, acc + inc))
+            \\        },
+            \\        right(_) => inl((b, acc))
+            \\    }
+            \\}
+            \\fn count_lines(path: Buf, _len: Bits) -> Bits {
+            \\    (p2, f) = open_file(path, 0)
+            \\    _ = free_buf(p2)
+            \\    b0 = alloc_buf(2048)
+            \\    (f2, b1, n) = read_file(f, b0, 16384)
+            \\    _ = close_file(f2)
+            \\    (b2, lines) = loop(nl_step, (b1, 0, n, 0))
+            \\    _ = free_buf(b2)
+            \\    lines
+            \\}
+        ;
+        var wc_mod = try parser.parseModule(gpa, &tp, wc_src);
+        defer wc_mod.deinit(gpa);
+        const cl_fn = wc_mod.getFn("count_lines") orelse return error.M8MissingFn;
+        var cl_opt = try rewrite.optimizeGraph(gpa, &tp, cl_fn);
+        defer cl_opt.deinit(gpa);
+
+        const elf_path = "/tmp/sapphire_m8_wc";
+        const elf_sz = try elf.writeExecutableElf64(gpa, io, &tp, &cl_opt, elf_path);
+        defer std.Io.Dir.cwd().deleteFile(io, elf_path) catch {};
+
+        // Write a known 5-line test file and run our standalone static zero-libc ELF64 on it!
+        const data_path = "/tmp/sapphire_m8_lines.txt";
+        {
+            const df = try std.Io.Dir.cwd().createFile(io, data_path, .{});
+            defer df.close(io);
+            try df.writeStreamingAll(io, "one\ntwo\nthree\nfour\nfive\n");
+        }
+        defer std.Io.Dir.cwd().deleteFile(io, data_path) catch {};
+
+        const run_wc = try std.process.run(gpa, io, .{ .argv = &.{ elf_path, data_path } });
+        defer gpa.free(run_wc.stdout);
+        defer gpa.free(run_wc.stderr);
+        if (!std.mem.eql(u8, run_wc.stdout, "5\n")) return error.M8ElfWcFailed;
+        if (verbose) std.debug.print("  [PASS] M8.2 Standalone Static ELF64 File Tool ({d}B, 0 LLVM/ld/libc): count_lines(argv[1]) -> 5\n", .{elf_sz});
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M8a COMPLETE] All categorical, GPU QHN, x86_64, linear File/Buf & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-7 complete categorical proofs, full QHN 1D/2D/MTP/Muon GPU DAG, x86_64 & ELF64" {
+test "milestone 0-8a complete categorical proofs, QHN GPU DAG, linear File/Buf & static ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

@@ -277,6 +277,14 @@ fn emitGraphBody(
                 try a.stRaxSlot(s);
                 wslot[outs[0]] = s;
             },
+            .isub => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x29, 0xC8 }); // sub rax, rcx
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
             .imul => {
                 const s = a.allocSlots(1);
                 try a.ldRaxSlot(wslot[ins[0]]);
@@ -330,6 +338,14 @@ fn emitGraphBody(
                 try a.ldRaxSlot(wslot[ins[0]]);
                 try a.ldRcxSlot(wslot[ins[1]]);
                 try a.emit(&.{ 0x48, 0x39, 0xC8, 0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0 }); // cmp rax,rcx; setae al; movzx rax, al
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .eq_bits => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x39, 0xC8, 0x0F, 0x95, 0xC0, 0x48, 0x0F, 0xB6, 0xC0 }); // cmp rax,rcx; setne al; movzx rax, al
                 try a.stRaxSlot(s);
                 wslot[outs[0]] = s;
             },
@@ -661,28 +677,85 @@ fn emitGraphBody(
                 try a.emit(&.{ 0x48, 0x89, 0x08, 0x48, 0x83, 0xC0, 0x08 }); // mov [rax],rcx; add rax,8
                 try a.stRaxSlot(out_slot);
             },
-            .load_buf => {
+            .load_buf => |is_byte| {
                 const v_slot = a.allocSlots(1);
                 wslot[outs[0]] = wslot[ins[0]];
                 wslot[outs[1]] = v_slot;
                 try a.ldRaxSlot(wslot[ins[0]]);
                 try a.ldRcxSlot(wslot[ins[1]]);
-                try a.emit(&.{ 0x48, 0x8B, 0x04, 0xC8 }); // mov rax, [rax + rcx*8]
+                if (is_byte) {
+                    try a.emit(&.{ 0x48, 0x0F, 0xB6, 0x04, 0x08 }); // movzx rax, byte [rax + rcx]
+                } else {
+                    try a.emit(&.{ 0x48, 0x8B, 0x04, 0xC8 }); // mov rax, [rax + rcx*8]
+                }
                 try a.stRaxSlot(v_slot);
             },
-            .store_buf => {
+            .store_buf => |is_byte| {
                 wslot[outs[0]] = wslot[ins[0]];
                 try a.ldRaxSlot(wslot[ins[0]]);
                 try a.ldRcxSlot(wslot[ins[1]]);
                 try a.emit(&.{ 0x48, 0x8B, 0x94, 0x24 }); // mov rdx, [rsp + disp32]
                 try a.emitU32(Asm.disp(wslot[ins[2]]));
-                try a.emit(&.{ 0x48, 0x89, 0x14, 0xC8 }); // mov [rax + rcx*8], rdx
+                if (is_byte) {
+                    try a.emit(&.{ 0x88, 0x14, 0x08 }); // mov byte [rax + rcx], dl
+                } else {
+                    try a.emit(&.{ 0x48, 0x89, 0x14, 0xC8 }); // mov [rax + rcx*8], rdx
+                }
             },
             .free_buf => {
                 // Linux SYS_munmap(ptr - 8, [ptr - 8])
                 try a.ldRaxSlot(wslot[ins[0]]);
                 try a.emit(&.{ 0x48, 0x83, 0xE8, 0x08, 0x48, 0x89, 0xC7, 0x48, 0x8B, 0x30 }); // sub rax,8; mov rdi,rax; mov rsi,[rax]
                 try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x0B, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,11; syscall
+            },
+            .open_file => {
+                // Linux SYS_openat(AT_FDCWD=-100, path_buf, flags, 0o644) -> fd
+                const fd_slot = a.allocSlots(1);
+                wslot[outs[0]] = wslot[ins[0]];
+                wslot[outs[1]] = fd_slot;
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC6 }); // mov rsi, rax (path)
+                try a.ldRaxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC2 }); // mov rdx, rax (flags)
+                try a.emit(&.{ 0x48, 0xC7, 0xC7, 0x9C, 0xFF, 0xFF, 0xFF }); // mov rdi, -100 (AT_FDCWD)
+                try a.emit(&.{ 0x49, 0xC7, 0xC2, 0xA4, 0x01, 0x00, 0x00 }); // mov r10, 0o644
+                try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x01, 0x01, 0x00, 0x00, 0x0F, 0x05 }); // mov rax, 257; syscall
+                try a.stRaxSlot(fd_slot);
+            },
+            .read_file, .write_file => {
+                const n_slot = a.allocSlots(1);
+                wslot[outs[0]] = wslot[ins[0]];
+                wslot[outs[1]] = wslot[ins[1]];
+                wslot[outs[2]] = n_slot;
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC7 }); // mov rdi, fd
+                try a.ldRaxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC6 }); // mov rsi, buf
+                try a.ldRaxSlot(wslot[ins[2]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC2 }); // mov rdx, nbytes
+                if (n.op == .read_file) {
+                    try a.emit(&.{ 0x48, 0x31, 0xC0, 0x0F, 0x05 }); // xor rax,rax (SYS_read); syscall
+                } else {
+                    try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax,1 (SYS_write); syscall
+                }
+                try a.stRaxSlot(n_slot);
+            },
+            .write_stdout => {
+                const n_slot = a.allocSlots(1);
+                wslot[outs[0]] = wslot[ins[0]];
+                wslot[outs[1]] = n_slot;
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC6 }); // mov rsi, buf
+                try a.ldRaxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC2 }); // mov rdx, nbytes
+                try a.emit(&.{ 0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00 }); // mov rdi, 1
+                try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax, 1; syscall
+                try a.stRaxSlot(n_slot);
+            },
+            .close_file => {
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x89, 0xC7 }); // mov rdi, fd
+                try a.emit(&.{ 0x48, 0xC7, 0xC0, 0x03, 0x00, 0x00, 0x00, 0x0F, 0x05 }); // mov rax, 3 (SYS_close); syscall
             },
             else => return error.UnsupportedOpInX86,
         }

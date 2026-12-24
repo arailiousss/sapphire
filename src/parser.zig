@@ -36,6 +36,8 @@ pub const TokenKind = enum {
     ident,
     int_lit,
     float_lit,
+    str_lit,
+    char_lit,
     kw_fn,
     kw_match,
     kw_left,
@@ -58,6 +60,7 @@ pub const TokenKind = enum {
     comma,
     colon,
     eq,
+    eq_eq, // ==
     arrow, // ->
     fat_arrow, // =>
     lin_arrow, // -o
@@ -110,6 +113,31 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
         if (c == '=' and i + 1 < src.len and src[i + 1] == '>') {
             try out.append(gpa, .{ .kind = .fat_arrow, .text = src[i .. i + 2], .line = line });
             i += 2;
+            continue;
+        }
+        if (c == '=' and i + 1 < src.len and src[i + 1] == '=') {
+            try out.append(gpa, .{ .kind = .eq_eq, .text = src[i .. i + 2], .line = line });
+            i += 2;
+            continue;
+        }
+        if (c == '"') {
+            const start = i + 1;
+            i += 1;
+            while (i < src.len and src[i] != '"') {
+                if (src[i] == '\\' and i + 1 < src.len) i += 2 else i += 1;
+            }
+            if (i >= src.len) return error.UnexpectedChar;
+            try out.append(gpa, .{ .kind = .str_lit, .text = src[start..i], .line = line });
+            i += 1;
+            continue;
+        }
+        if (c == '\'') {
+            const start = i + 1;
+            i += 1;
+            if (i < src.len and src[i] == '\\') i += 2 else i += 1;
+            if (i >= src.len or src[i] != '\'') return error.UnexpectedChar;
+            try out.append(gpa, .{ .kind = .char_lit, .text = src[start..i], .line = line });
+            i += 1;
             continue;
         }
         const single: ?TokenKind = switch (c) {
@@ -532,7 +560,9 @@ const Parser = struct {
             return self.parseMap(g, env);
         }
         if (self.peek().kind == .ident and self.peekAt(1).kind == .lparen and self.peekAt(1).line == self.peek().line) {
-            if (std.mem.eql(u8, self.peek().text, "load_buf")) {
+            const nm = self.peek().text;
+            if (std.mem.eql(u8, nm, "load_buf") or std.mem.eql(u8, nm, "load_u8")) {
+                const is_byte = std.mem.eql(u8, nm, "load_u8");
                 _ = self.advance();
                 _ = try self.expect(.lparen);
                 const bw = try self.parseExprSingle(g, env, null);
@@ -540,7 +570,42 @@ const Parser = struct {
                 const iw = try self.parseExprSingle(g, env, null);
                 _ = try self.expect(.rparen);
                 const bty = try self.tp.cap(self.gpa, .buf);
-                const outs = try g.emitMulti(self.gpa, .load_buf, &.{ bw, iw }, &.{ bty, TypePool.BITS });
+                const outs = try g.emitMulti(self.gpa, .{ .load_buf = is_byte }, &.{ bw, iw }, &.{ bty, TypePool.BITS });
+                return self.gpa.dupe(Wire, outs);
+            } else if (std.mem.eql(u8, nm, "open_file")) {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const pw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const fw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                const bty = try self.tp.cap(self.gpa, .buf);
+                const fty = try self.tp.cap(self.gpa, .file);
+                const outs = try g.emitMulti(self.gpa, .open_file, &.{ pw, fw }, &.{ bty, fty });
+                return self.gpa.dupe(Wire, outs);
+            } else if (std.mem.eql(u8, nm, "read_file") or std.mem.eql(u8, nm, "write_file")) {
+                const is_wr = std.mem.eql(u8, nm, "write_file");
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const fw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const bw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const nw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                const fty = try self.tp.cap(self.gpa, .file);
+                const bty = try self.tp.cap(self.gpa, .buf);
+                const outs = try g.emitMulti(self.gpa, if (is_wr) .write_file else .read_file, &.{ fw, bw, nw }, &.{ fty, bty, TypePool.BITS });
+                return self.gpa.dupe(Wire, outs);
+            } else if (std.mem.eql(u8, nm, "write_stdout")) {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const bw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.comma);
+                const nw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                const bty = try self.tp.cap(self.gpa, .buf);
+                const outs = try g.emitMulti(self.gpa, .write_stdout, &.{ bw, nw }, &.{ bty, TypePool.BITS });
                 return self.gpa.dupe(Wire, outs);
             }
             if (self.mod.getFn(self.peek().text)) |callee| {
@@ -572,14 +637,14 @@ const Parser = struct {
 
     fn parseCmp(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
         const lhs = try self.parseAdd(g, env, expected_ty);
-        if (self.peek().kind == .lt) {
-            _ = self.advance();
+        if (self.peek().kind == .lt or self.peek().kind == .eq_eq) {
+            const is_eq = self.advance().kind == .eq_eq;
             const rhs = try self.parseAdd(g, env, null);
             const bt = try self.tp.boolType(self.gpa);
-            if (g.wires.items[lhs] == TypePool.REAL and g.wires.items[rhs] == TypePool.REAL) {
+            if (!is_eq and g.wires.items[lhs] == TypePool.REAL and g.wires.items[rhs] == TypePool.REAL) {
                 return g.emit(self.gpa, .lt_real, &.{ lhs, rhs }, bt);
             } else if (g.wires.items[lhs] == TypePool.BITS and g.wires.items[rhs] == TypePool.BITS) {
-                return g.emit(self.gpa, .lt_bits, &.{ lhs, rhs }, bt);
+                return g.emit(self.gpa, if (is_eq) .eq_bits else .lt_bits, &.{ lhs, rhs }, bt);
             }
             return error.TypeMismatch;
         }
@@ -601,8 +666,8 @@ const Parser = struct {
                 } else {
                     lhs = try g.emit(self.gpa, .add, &.{ lhs, rhs }, TypePool.REAL);
                 }
-            } else if (lt == TypePool.BITS and !is_sub) {
-                lhs = try g.emit(self.gpa, .iadd, &.{ lhs, rhs }, TypePool.BITS);
+            } else if (lt == TypePool.BITS) {
+                lhs = try g.emit(self.gpa, if (is_sub) .isub else .iadd, &.{ lhs, rhs }, TypePool.BITS);
             } else return error.TypeMismatch;
         }
         return lhs;
@@ -670,6 +735,11 @@ const Parser = struct {
                 _ = self.advance();
                 const val = std.fmt.parseInt(u64, t.text, 10) catch return error.ExpectedNumber;
                 return g.emit(self.gpa, .{ .const_bits = val }, &.{}, TypePool.BITS);
+            },
+            .char_lit => {
+                _ = self.advance();
+                const ch = unescapeChar(t.text) orelse return error.UnexpectedChar;
+                return g.emit(self.gpa, .{ .const_bits = ch }, &.{}, TypePool.BITS);
             },
             .kw_inl, .kw_inr => {
                 const is_left = self.advance().kind == .kw_inl;
@@ -807,6 +877,34 @@ const Parser = struct {
             .ident => {
                 const tok = self.advance();
                 if (self.peek().kind == .lparen and self.peek().line == tok.line) {
+                    if (std.mem.eql(u8, tok.text, "write_str")) {
+                        // Pure syntax sugar: `write_str(buf, off, "hello\n")` -> chain of `store_u8`s (0 new IR ops!).
+                        _ = self.advance();
+                        var bw = try self.parseExprSingle(g, env, null);
+                        _ = try self.expect(.comma);
+                        const off_w = try self.parseExprSingle(g, env, null);
+                        _ = try self.expect(.comma);
+                        const stok = try self.expect(.str_lit);
+                        _ = try self.expect(.rparen);
+                        const bty = try self.tp.cap(self.gpa, .buf);
+                        var k: usize = 0;
+                        var pos_b: u64 = 0;
+                        while (k < stok.text.len) {
+                            var byte_v: u8 = stok.text[k];
+                            if (byte_v == '\\' and k + 1 < stok.text.len) {
+                                byte_v = unescapeChar(stok.text[k .. k + 2]) orelse return error.UnexpectedChar;
+                                k += 2;
+                            } else {
+                                k += 1;
+                            }
+                            const c_off = try g.emit(self.gpa, .{ .const_bits = pos_b }, &.{}, TypePool.BITS);
+                            const idx_w = try g.emit(self.gpa, .iadd, &.{ off_w, c_off }, TypePool.BITS);
+                            const val_w = try g.emit(self.gpa, .{ .const_bits = byte_v }, &.{}, TypePool.BITS);
+                            bw = try g.emit(self.gpa, .{ .store_buf = true }, &.{ bw, idx_w, val_w }, bty);
+                            pos_b += 1;
+                        }
+                        return bw;
+                    }
                     if (std.mem.eql(u8, tok.text, "reshape")) {
                         _ = self.advance();
                         const target_ty = try self.parseType();
@@ -1119,12 +1217,15 @@ const Parser = struct {
         } else if (std.mem.eql(u8, name, "alloc_buf")) {
             if (a.len != 1) return error.ArityMismatch;
             return g.emit(self.gpa, .alloc_buf, a, try self.tp.cap(self.gpa, .buf));
-        } else if (std.mem.eql(u8, name, "store_buf")) {
+        } else if (std.mem.eql(u8, name, "store_buf") or std.mem.eql(u8, name, "store_u8")) {
             if (a.len != 3) return error.ArityMismatch;
-            return g.emit(self.gpa, .store_buf, a, try self.tp.cap(self.gpa, .buf));
+            return g.emit(self.gpa, .{ .store_buf = std.mem.eql(u8, name, "store_u8") }, a, try self.tp.cap(self.gpa, .buf));
         } else if (std.mem.eql(u8, name, "free_buf")) {
             if (a.len != 1) return error.ArityMismatch;
             return g.emit(self.gpa, .free_buf, a, TypePool.UNIT);
+        } else if (std.mem.eql(u8, name, "close_file")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .close_file, a, TypePool.UNIT);
         } else if (std.mem.eql(u8, name, "tril") or std.mem.eql(u8, name, "tril_strict")) {
             if (a.len != 1) return error.ArityMismatch;
             const ot = self.tp.get(g.wires.items[a[0]]);
@@ -1175,6 +1276,23 @@ const Parser = struct {
         return error.UnknownFunction;
     }
 };
+
+fn unescapeChar(s: []const u8) ?u8 {
+    if (s.len == 1) return s[0];
+    if (s.len == 2 and s[0] == '\\') {
+        return switch (s[1]) {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            '0' => 0,
+            '\\' => '\\',
+            '"' => '"',
+            '\'' => '\'',
+            else => null,
+        };
+    }
+    return null;
+}
 
 fn addBinding(env: *std.ArrayList(Binding), gpa: std.mem.Allocator, name: []const u8, w: Wire) ParseError!void {
     if (lookupBinding(env, name) != null) return error.DuplicateBinding;

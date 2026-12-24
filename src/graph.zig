@@ -37,6 +37,7 @@ pub const Op = union(enum) {
 
     // Discrete Systems Math (Bits)
     iadd,
+    isub,
     imul,
     idiv,
     nand,
@@ -46,6 +47,7 @@ pub const Op = union(enum) {
     // Bridge: Numbers -> Bool (1 ⊕ 1)
     lt_real,
     lt_bits,
+    eq_bits,
 
     // Structural Wiring & Data (⊗, ⊕, T^N)
     pair, // (A, B) -> A ⊗ B
@@ -84,11 +86,16 @@ pub const Op = union(enum) {
     box, // A -> !A (Benton promotion: requires copyable or pure-env closure)
     unbox, // !A -> A (Benton dereliction)
 
-    // Linear Dynamic Heap Buffer (self-hosting systems primitive strictly in L)
-    alloc_buf, // (len: Bits) -> Buf
-    load_buf, // (b: Buf, idx: Bits) -> (Buf, Bits)
-    store_buf, // (b: Buf, idx: Bits, val: Bits) -> Buf
+    // Linear Dynamic Heap Buffer & OS File Capabilities (strictly in L, zero GC, zero libc!)
+    alloc_buf, // (len_words: Bits) -> Buf
+    load_buf: bool, // (b: Buf, idx: Bits) -> (Buf, Bits)  [false=u64 word, true=u8 byte]
+    store_buf: bool, // (b: Buf, idx: Bits, val: Bits) -> Buf [false=u64 word, true=u8 byte]
     free_buf, // (b: Buf) -> 1
+    open_file, // (path: Buf, flags: Bits) -> (Buf, File)
+    read_file, // (f: File, b: Buf, nbytes: Bits) -> (File, Buf, Bits)
+    write_file, // (f: File, b: Buf, nbytes: Bits) -> (File, Buf, Bits)
+    write_stdout, // (b: Buf, nbytes: Bits) -> (Buf, Bits)
+    close_file, // (f: File) -> 1
 };
 
 pub const Node = struct {
@@ -315,7 +322,7 @@ pub const Graph = struct {
                 if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
                 if (wt[ins[0]] != TypePool.REAL or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
             },
-            .iadd, .imul, .idiv, .nand, .shl, .shr => {
+            .iadd, .isub, .imul, .idiv, .nand, .shl, .shr => {
                 is_diff.* = false;
                 if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
                 if (wt[ins[0]] != TypePool.BITS or wt[ins[1]] != TypePool.BITS or wt[outs[0]] != TypePool.BITS) return error.TypeMismatch;
@@ -327,7 +334,7 @@ pub const Graph = struct {
                 const ot = tp.get(wt[outs[0]]);
                 if (ot != .sum or ot.sum.a != TypePool.UNIT or ot.sum.b != TypePool.UNIT) return error.TypeMismatch;
             },
-            .lt_bits => {
+            .lt_bits, .eq_bits => {
                 is_diff.* = false;
                 if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
                 if (wt[ins[0]] != TypePool.BITS or wt[ins[1]] != TypePool.BITS) return error.TypeMismatch;
@@ -602,6 +609,43 @@ pub const Graph = struct {
                 if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
                 const b0 = tp.get(wt[ins[0]]);
                 if (b0 != .cap or b0.cap != .buf or wt[outs[0]] != TypePool.UNIT) return error.TypeMismatch;
+            },
+            .open_file => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 2 or outs.len != 2) return error.ArityMismatch;
+                const b0 = tp.get(wt[ins[0]]);
+                const b1 = tp.get(wt[outs[0]]);
+                const f1 = tp.get(wt[outs[1]]);
+                if (b0 != .cap or b0.cap != .buf or wt[ins[1]] != TypePool.BITS) return error.TypeMismatch;
+                if (b1 != .cap or b1.cap != .buf or f1 != .cap or f1.cap != .file) return error.TypeMismatch;
+            },
+            .read_file, .write_file => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 3 or outs.len != 3) return error.ArityMismatch;
+                const f0 = tp.get(wt[ins[0]]);
+                const b0 = tp.get(wt[ins[1]]);
+                const f1 = tp.get(wt[outs[0]]);
+                const b1 = tp.get(wt[outs[1]]);
+                if (f0 != .cap or f0.cap != .file or b0 != .cap or b0.cap != .buf or wt[ins[2]] != TypePool.BITS) return error.TypeMismatch;
+                if (f1 != .cap or f1.cap != .file or b1 != .cap or b1.cap != .buf or wt[outs[2]] != TypePool.BITS) return error.TypeMismatch;
+            },
+            .write_stdout => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 2 or outs.len != 2) return error.ArityMismatch;
+                const b0 = tp.get(wt[ins[0]]);
+                const b1 = tp.get(wt[outs[0]]);
+                if (b0 != .cap or b0.cap != .buf or wt[ins[1]] != TypePool.BITS) return error.TypeMismatch;
+                if (b1 != .cap or b1.cap != .buf or wt[outs[1]] != TypePool.BITS) return error.TypeMismatch;
+            },
+            .close_file => {
+                is_diff.* = false;
+                is_pure.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const f0 = tp.get(wt[ins[0]]);
+                if (f0 != .cap or f0.cap != .file or wt[outs[0]] != TypePool.UNIT) return error.TypeMismatch;
             },
         }
     }

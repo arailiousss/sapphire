@@ -5,6 +5,7 @@
 //! Every future pass (`Diff`, `Rewrite`, `Lower_PTX`) is verified against this oracle.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 const graph_mod = @import("graph.zig");
 const CapKind = types.CapKind;
@@ -23,6 +24,7 @@ pub const Value = union(enum) {
     closure: struct { graph: *const Graph, env: []ValId },
     boxed: ValId,
     buf: []u64,
+    file: i32,
 };
 
 pub const EvalError = error{
@@ -41,6 +43,9 @@ pub const Store = struct {
                 .array => |a| gpa.free(a),
                 .closure => |c| gpa.free(c.env),
                 .buf => |b| if (b.len > 0) gpa.free(b),
+                .file => |fd| if (builtin.os.tag == .linux and fd >= 0) {
+                    _ = std.os.linux.close(fd);
+                },
                 else => {},
             }
         }
@@ -104,6 +109,7 @@ pub fn evalGraph(
             .exp2 => wvals[outs[0]] = try store.put(gpa, .{ .real = @exp2(store.get(wvals[ins[0]]).real) }),
             .log2 => wvals[outs[0]] = try store.put(gpa, .{ .real = @log2(store.get(wvals[ins[0]]).real) }),
             .iadd => wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits +% store.get(wvals[ins[1]]).bits }),
+            .isub => wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits -% store.get(wvals[ins[1]]).bits }),
             .imul => wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits *% store.get(wvals[ins[1]]).bits }),
             .idiv => {
                 const d = store.get(wvals[ins[1]]).bits;
@@ -129,6 +135,11 @@ pub fn evalGraph(
                 const is_lt = store.get(wvals[ins[0]]).bits < store.get(wvals[ins[1]]).bits;
                 const u = try store.put(gpa, .unit);
                 wvals[outs[0]] = try store.put(gpa, .{ .sum = .{ .is_right = !is_lt, .payload = u } });
+            },
+            .eq_bits => {
+                const is_eq = store.get(wvals[ins[0]]).bits == store.get(wvals[ins[1]]).bits;
+                const u = try store.put(gpa, .unit);
+                wvals[outs[0]] = try store.put(gpa, .{ .sum = .{ .is_right = !is_eq, .payload = u } });
             },
             .pair => wvals[outs[0]] = try store.put(gpa, .{ .pair = .{ wvals[ins[0]], wvals[ins[1]] } }),
             .unpack => {
@@ -402,20 +413,33 @@ pub fn evalGraph(
                 @memset(mem, 0);
                 wvals[outs[0]] = try store.put(gpa, .{ .buf = mem });
             },
-            .load_buf => {
+            .load_buf => |is_byte| {
                 const bid = wvals[ins[0]];
                 const b = store.get(bid).buf;
                 const idx: usize = @intCast(store.get(wvals[ins[1]]).bits);
-                if (idx >= b.len) return error.IndexOutOfBounds;
                 wvals[outs[0]] = bid;
-                wvals[outs[1]] = try store.put(gpa, .{ .bits = b[idx] });
+                if (is_byte) {
+                    const bytes = std.mem.sliceAsBytes(b);
+                    if (idx >= bytes.len) return error.IndexOutOfBounds;
+                    wvals[outs[1]] = try store.put(gpa, .{ .bits = bytes[idx] });
+                } else {
+                    if (idx >= b.len) return error.IndexOutOfBounds;
+                    wvals[outs[1]] = try store.put(gpa, .{ .bits = b[idx] });
+                }
             },
-            .store_buf => {
+            .store_buf => |is_byte| {
                 const bid = wvals[ins[0]];
                 const b = store.get(bid).buf;
                 const idx: usize = @intCast(store.get(wvals[ins[1]]).bits);
-                if (idx >= b.len) return error.IndexOutOfBounds;
-                b[idx] = store.get(wvals[ins[2]]).bits;
+                const val = store.get(wvals[ins[2]]).bits;
+                if (is_byte) {
+                    const bytes = std.mem.sliceAsBytes(b);
+                    if (idx >= bytes.len) return error.IndexOutOfBounds;
+                    bytes[idx] = @truncate(val);
+                } else {
+                    if (idx >= b.len) return error.IndexOutOfBounds;
+                    b[idx] = val;
+                }
                 wvals[outs[0]] = bid;
             },
             .free_buf => {
@@ -423,6 +447,69 @@ pub fn evalGraph(
                 const b = store.vals.items[bid].buf;
                 if (b.len > 0) gpa.free(b);
                 store.vals.items[bid].buf = &.{};
+                wvals[outs[0]] = try store.put(gpa, .unit);
+            },
+            .open_file => {
+                const bid = wvals[ins[0]];
+                const b = store.get(bid).buf;
+                const flags: u32 = @truncate(store.get(wvals[ins[1]]).bits);
+                const fd: i32 = if (builtin.os.tag == .linux) blk: {
+                    const rc = std.os.linux.openat(std.os.linux.AT.FDCWD, @ptrCast(b.ptr), @bitCast(flags), 0o644);
+                    break :blk @bitCast(@as(u32, @truncate(rc)));
+                } else -1;
+                wvals[outs[0]] = bid;
+                wvals[outs[1]] = try store.put(gpa, .{ .file = fd });
+            },
+            .read_file => {
+                const fid = wvals[ins[0]];
+                const bid = wvals[ins[1]];
+                const fd = store.get(fid).file;
+                const b = store.get(bid).buf;
+                const nbytes: usize = @intCast(store.get(wvals[ins[2]]).bits);
+                const bytes = std.mem.sliceAsBytes(b);
+                if (nbytes > bytes.len) return error.IndexOutOfBounds;
+                const nread: u64 = if (builtin.os.tag == .linux and fd >= 0) blk: {
+                    const rc = std.os.linux.read(fd, bytes.ptr, nbytes);
+                    break :blk if (rc > std.math.maxInt(usize) - 4096) 0 else rc;
+                } else 0;
+                wvals[outs[0]] = fid;
+                wvals[outs[1]] = bid;
+                wvals[outs[2]] = try store.put(gpa, .{ .bits = nread });
+            },
+            .write_file => {
+                const fid = wvals[ins[0]];
+                const bid = wvals[ins[1]];
+                const fd = store.get(fid).file;
+                const b = store.get(bid).buf;
+                const nbytes: usize = @intCast(store.get(wvals[ins[2]]).bits);
+                const bytes = std.mem.sliceAsBytes(b);
+                if (nbytes > bytes.len) return error.IndexOutOfBounds;
+                const nw: u64 = if (builtin.os.tag == .linux and fd >= 0) blk: {
+                    const rc = std.os.linux.write(fd, bytes.ptr, nbytes);
+                    break :blk if (rc > std.math.maxInt(usize) - 4096) 0 else rc;
+                } else 0;
+                wvals[outs[0]] = fid;
+                wvals[outs[1]] = bid;
+                wvals[outs[2]] = try store.put(gpa, .{ .bits = nw });
+            },
+            .write_stdout => {
+                const bid = wvals[ins[0]];
+                const b = store.get(bid).buf;
+                const nbytes: usize = @intCast(store.get(wvals[ins[1]]).bits);
+                const bytes = std.mem.sliceAsBytes(b);
+                if (nbytes > bytes.len) return error.IndexOutOfBounds;
+                const nw: u64 = if (builtin.os.tag == .linux) blk: {
+                    const rc = std.os.linux.write(1, bytes.ptr, nbytes);
+                    break :blk if (rc > std.math.maxInt(usize) - 4096) 0 else rc;
+                } else 0;
+                wvals[outs[0]] = bid;
+                wvals[outs[1]] = try store.put(gpa, .{ .bits = nw });
+            },
+            .close_file => {
+                const fid = wvals[ins[0]];
+                const fd = store.vals.items[fid].file;
+                if (builtin.os.tag == .linux and fd >= 0) _ = std.os.linux.close(fd);
+                store.vals.items[fid].file = -1;
                 wvals[outs[0]] = try store.put(gpa, .unit);
             },
         }
