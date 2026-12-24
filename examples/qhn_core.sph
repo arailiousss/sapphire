@@ -164,3 +164,78 @@ fn hamilton4_mtp(q: Quat) -> Quat, Quat, Quat, Quat {
     (a, b, c, d) = q
     [a, b, c, d], [-b, a, -d, c], [-c, d, a, -b], [-d, -c, b, a]
 }
+
+// 11. QHN 2D Real Householder Compact WY (exact per-slot rational decay D_t + write gate β_t,
+//     auto-differentiable via R & exact zero-noise 2D RTRL via T!) + T1 C=32 GPU kernels.
+fn decay_fn(d: R) -> R {
+    rcp(1.0 + d * d)
+}
+
+fn beta_fn(g: R) -> R {
+    g2 = g * g
+    2.0 * g2 * rcp(1.0 + g2)
+}
+
+fn add_s(a: R, b: R) -> R {
+    a + b
+}
+
+fn vec_mul4(a: R[4], b: R[4]) -> R[4] {
+    map(scale, a, b)
+}
+
+fn rcp_s(x: R) -> R {
+    rcp(x)
+}
+
+fn vec_rcp4(a: R[4]) -> R[4] {
+    map(rcp_s, a)
+}
+
+fn vec_sub4(a: R[4], b: R[4]) -> R[4] {
+    map(sub_s, a, b)
+}
+
+fn vec_add4(a: R[4], b: R[4]) -> R[4] {
+    map(add_s, a, b)
+}
+
+fn row_scale4(row: R[4], s: R) -> R[4] {
+    map(scale, row, broadcast(4, s))
+}
+
+fn cumprod_step4(p: R[4], d_row: R[4]) -> R[4], R[4] {
+    pn = vec_mul4(p, map(decay_fn, d_row))
+    pn, pn
+}
+
+fn wy_2d_chunk(h0: Mat[4, 4], a_in: Mat[4, 4], d_in: Mat[4, 4], g_in: R[4], u_in: Mat[4, 4], q_in: Mat[4, 4]) -> Mat[4, 4], Mat[4, 4] {
+    (p_end, p_all) = scan(cumprod_step4, [1.0, 1.0, 1.0, 1.0], d_in)
+    p_inv = map(vec_rcp4, p_all)
+    a_tilde = map(vec_mul4, a_in, p_all)
+    a_check = map(vec_mul4, a_in, p_inv)
+    q_tilde = map(vec_mul4, q_in, p_all)
+    a_hat = map(vec_mul4, a_check, broadcast(4, p_end))
+    betas = map(beta_fn, g_in)
+    l_mat = tril_strict(map(row_scale4, matmul(a_tilde, transpose(a_check)), betas))
+    m_mat = tril(matmul(q_tilde, transpose(a_check)))
+    r_mat = map(row_scale4, map(vec_sub4, u_in, matmul(a_tilde, h0)), betas)
+    w_mat = tri_solve(l_mat, r_mat)
+    h_dec = map(row_scale4, h0, p_end)
+    h_end = map(vec_add4, h_dec, matmul(transpose(a_hat), w_mat))
+    y_out = map(vec_add4, matmul(q_tilde, h0), matmul(m_mat, w_mat))
+    h_end, y_out
+}
+
+// QHN T1 2D Compact WY (C=32, m=128, v=512) GPU kernels: warp shfl.sync.idx tri_solve + Tensor Core mma.sync!
+fn wy_solve32(l: Mat[32, 32], r: Mat[32, 512]) -> Mat[32, 512] {
+    tri_solve(l, r)
+}
+
+fn wy_read_r(a_tilde: Mat[32, 128], h0: Mat[128, 512]) -> Mat[32, 512] {
+    matmul(a_tilde, h0)
+}
+
+fn wy_state_upd(a_hat: Mat[32, 128], w: Mat[32, 512]) -> Mat[128, 512] {
+    matmul(transpose(a_hat), w)
+}

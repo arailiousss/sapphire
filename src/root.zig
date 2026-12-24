@@ -937,7 +937,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (25 fns): qglu/cayley/rmsnorm/linear/syrk/ce256/embed=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (38 fns): qglu/cayley/rmsnorm/linear/syrk/ce256/embed/wy2d=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -2223,11 +2223,321 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M7b COMPLETE] All categorical, Tensor Core, SYRK, R(Scan)/RTRL, CE256, Embed256 & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M7c] QHN 2D Householder Compact WY + Exact 2D RTRL & GPU\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M7.5. Exact Algebraic Identity: `.sph` `wy_2d_chunk` == Step-by-Step Sequential 2D Householder Recurrence,
+    //       `R(wy_2d_chunk)` == Finite Diffs, AND Cross-Tile 2D RTRL `T(Tile 1) + R(Tile 2) == R(Full 2C)` to 1e-14!
+    {
+        const wy_fn = sph_mod.getFn("wy_2d_chunk") orelse return error.M7MissingFn;
+        var wy_opt = try rewrite.optimizeGraph(gpa, &tp, wy_fn);
+        defer wy_opt.deinit(gpa);
+        var wy_bwd_raw = try diff.diffGraph(gpa, &tp, &wy_opt);
+        defer wy_bwd_raw.deinit(gpa);
+        var wy_bwd = try rewrite.optimizeGraph(gpa, &tp, &wy_bwd_raw);
+        defer wy_bwd.deinit(gpa);
+        var wy_jvp_raw = try diff.jvpGraph(gpa, &tp, &wy_opt);
+        defer wy_jvp_raw.deinit(gpa);
+        var wy_jvp = try rewrite.optimizeGraph(gpa, &tp, &wy_jvp_raw);
+        defer wy_jvp.deinit(gpa);
+
+        const putMat4 = struct {
+            fn f(al: std.mem.Allocator, st: *Store, m: *const [4][4]f64) !eval.ValId {
+                var rids: [4]eval.ValId = undefined;
+                for (0..4) |r| rids[r] = try st.putRealArray(al, &m[r]);
+                return st.put(al, .{ .array = try al.dupe(eval.ValId, &rids) });
+            }
+        }.f;
+        const readMat4 = struct {
+            fn f(st: *const Store, id: eval.ValId, out: *[4][4]f64) !void {
+                const rows = st.get(id).array;
+                for (0..4) |r| try st.readRealArray(rows[r], &out[r]);
+            }
+        }.f;
+
+        // Build 2 consecutive 4-step chunks (`8` total steps) with shared write-projection `W_u` (`u_t = x_t * W_u`)!
+        var h0_raw: [4][4]f64 = undefined;
+        var wu_raw: [4][4]f64 = undefined;
+        var x_seq: [8][4]f64 = undefined;
+        var a_seq: [8][4]f64 = undefined;
+        var d_seq: [8][4]f64 = undefined;
+        var g_seq: [8]f64 = undefined;
+        var q_seq: [8][4]f64 = undefined;
+        var u_seq: [8][4]f64 = undefined;
+        for (0..4) |i| for (0..4) |j| {
+            const f: f64 = @floatFromInt(i * 4 + j + 1);
+            h0_raw[i][j] = 0.4 * @sin(f * 0.27);
+            wu_raw[i][j] = 0.5 * @cos(f * 0.33);
+        };
+        for (0..8) |t| {
+            const tf: f64 = @floatFromInt(t + 1);
+            var anorm: f64 = 0.0;
+            for (0..4) |i| {
+                const fi: f64 = @floatFromInt(i + 1);
+                a_seq[t][i] = @sin(tf * 0.41 + fi * 0.7);
+                anorm += a_seq[t][i] * a_seq[t][i];
+                d_seq[t][i] = 0.45 * @cos(tf * 0.23 + fi * 0.5);
+                q_seq[t][i] = 0.6 * @sin(tf * 0.19 + fi * 0.9);
+                x_seq[t][i] = @cos(tf * 0.37 + fi * 0.4);
+            }
+            anorm = @sqrt(anorm);
+            for (0..4) |i| a_seq[t][i] /= anorm;
+            g_seq[t] = 0.7 + 0.3 * @sin(tf * 0.51);
+            for (0..4) |v| {
+                var uv: f64 = 0.0;
+                for (0..4) |i| uv += x_seq[t][i] * wu_raw[i][v];
+                u_seq[t][v] = uv;
+            }
+        }
+
+        // 1. Exact sequential step-by-step 2D Householder reference over Tile 1 [0..4) and Tile 2 [4..8)!
+        const seqStep = struct {
+            fn go(h: *[4][4]f64, a: [4]f64, d: [4]f64, g: f64, u: [4]f64, q: [4]f64) [4]f64 {
+                const beta = 2.0 * g * g / (1.0 + g * g);
+                var hd: [4][4]f64 = undefined;
+                for (0..4) |i| {
+                    const al = 1.0 / (1.0 + d[i] * d[i]);
+                    for (0..4) |v| hd[i][v] = al * h[i][v];
+                }
+                var ah: [4]f64 = @splat(0.0);
+                for (0..4) |v| for (0..4) |i| {
+                    ah[v] += a[i] * hd[i][v];
+                };
+                for (0..4) |i| for (0..4) |v| {
+                    h[i][v] = hd[i][v] + a[i] * beta * (u[v] - ah[v]);
+                };
+                var y: [4]f64 = @splat(0.0);
+                for (0..4) |v| for (0..4) |i| {
+                    y[v] += q[i] * h[i][v];
+                };
+                return y;
+            }
+        }.go;
+
+        var h_ref = h0_raw;
+        var y1_ref: [4][4]f64 = undefined;
+        for (0..4) |t| y1_ref[t] = seqStep(&h_ref, a_seq[t], d_seq[t], g_seq[t], u_seq[t], q_seq[t]);
+        const h1_ref = h_ref;
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const h0_v = try putMat4(gpa, &store, &h0_raw);
+        const a1_v = try putMat4(gpa, &store, a_seq[0..4]);
+        const d1_v = try putMat4(gpa, &store, d_seq[0..4]);
+        const g1_v = try store.putRealArray(gpa, g_seq[0..4]);
+        const u1_v = try putMat4(gpa, &store, u_seq[0..4]);
+        const q1_v = try putMat4(gpa, &store, q_seq[0..4]);
+        const o1 = try eval.evalGraph(gpa, &store, &wy_opt, &.{ h0_v, a1_v, d1_v, g1_v, u1_v, q1_v });
+        defer gpa.free(o1);
+        var h1_wy: [4][4]f64 = undefined;
+        var y1_wy: [4][4]f64 = undefined;
+        try readMat4(&store, o1[0], &h1_wy);
+        try readMat4(&store, o1[1], &y1_wy);
+
+        var wy_eq_err: f64 = 0.0;
+        for (0..4) |i| for (0..4) |j| {
+            wy_eq_err = @max(wy_eq_err, @abs(h1_wy[i][j] - h1_ref[i][j]));
+            wy_eq_err = @max(wy_eq_err, @abs(y1_wy[i][j] - y1_ref[i][j]));
+        };
+        if (wy_eq_err > 1e-13) return error.M7WyEquivalenceFailed;
+
+        // 2. Exact Cross-Tile 2D RTRL: `T(Tile 1)` + `R(Tile 2)` == Full 8-step BPTT (`L = <dH8, H8>`) on W_u!
+        var dh8_raw: [4][4]f64 = undefined;
+        var z4: [4][4]f64 = @splat(@splat(0.0));
+        const zg4 = [4]f64{ 0, 0, 0, 0 };
+        for (0..4) |i| for (0..4) |j| {
+            dh8_raw[i][j] = @sin(@as(f64, @floatFromInt(i * 4 + j + 1)) * 0.59);
+        };
+
+        // Ground-truth full 8-step `dW_u` via chaining `R(Tile 2)` -> `R(Tile 1)` (AND check against finite diff!).
+        const a2_v = try putMat4(gpa, &store, a_seq[4..8]);
+        const d2_v = try putMat4(gpa, &store, d_seq[4..8]);
+        const g2_v = try store.putRealArray(gpa, g_seq[4..8]);
+        const u2_v = try putMat4(gpa, &store, u_seq[4..8]);
+        const q2_v = try putMat4(gpa, &store, q_seq[4..8]);
+        const dh8_v = try putMat4(gpa, &store, &dh8_raw);
+        const z4_v = try putMat4(gpa, &store, &z4);
+
+        const b2 = try eval.evalGraph(gpa, &store, &wy_bwd, &.{ o1[0], a2_v, d2_v, g2_v, u2_v, q2_v, dh8_v, z4_v });
+        defer gpa.free(b2);
+        // b2 = (h2, y2, dh1, da2, dd2, dg2, du2, dq2)
+        var dh1_mat: [4][4]f64 = undefined;
+        var du2_mat: [4][4]f64 = undefined;
+        try readMat4(&store, b2[2], &dh1_mat);
+        try readMat4(&store, b2[6], &du2_mat);
+
+        const b1 = try eval.evalGraph(gpa, &store, &wy_bwd, &.{ h0_v, a1_v, d1_v, g1_v, u1_v, q1_v, b2[2], z4_v });
+        defer gpa.free(b1);
+        var du1_mat: [4][4]f64 = undefined;
+        try readMat4(&store, b1[6], &du1_mat);
+
+        var dwu_bptt: [4][4]f64 = @splat(@splat(0.0));
+        for (0..4) |i| for (0..4) |v| {
+            for (0..4) |t| dwu_bptt[i][v] += x_seq[t][i] * du1_mat[t][v] + x_seq[4 + t][i] * du2_mat[t][v];
+        };
+
+        // Cross-tile 2D RTRL: push forward tangent `Z_4[m, i] = ∂H_4[m, v] / ∂W_u[i, v]` using `T(wy_2d_chunk)`
+        // (shared across ALL value columns `v` — just 1 single matrix trace `Z ∈ R^{4×4}`!!).
+        // Seed `t_h0 = 0`, `t_u[t, i] = x_seq[t, i]`, `t_a = t_d = t_g = t_q = 0` -> output `t_h1 = Z_4`!!
+        const tu1_v = try putMat4(gpa, &store, x_seq[0..4]);
+        const zg_v = try store.putRealArray(gpa, &zg4);
+        const j1 = try eval.evalGraph(gpa, &store, &wy_jvp, &.{
+            h0_v, a1_v, d1_v, g1_v, u1_v,  q1_v,
+            z4_v, z4_v, z4_v, zg_v, tu1_v, z4_v,
+        });
+        defer gpa.free(j1);
+        var z_trace: [4][4]f64 = undefined;
+        try readMat4(&store, j1[2], &z_trace); // Z_4[m, i]!
+
+        // Combine `dW_u_rtrl[i, v] = Σ_m Z_4[m, i] * dH_1[m, v]  +  Σ_{t ∈ Tile 2} x_t[i] * du2[t, v]`!
+        var dwu_rtrl: [4][4]f64 = @splat(@splat(0.0));
+        var rtrl2d_err: f64 = 0.0;
+        for (0..4) |i| for (0..4) |v| {
+            var acc: f64 = 0.0;
+            for (0..4) |m| acc += z_trace[m][i] * dh1_mat[m][v];
+            for (0..4) |t| acc += x_seq[4 + t][i] * du2_mat[t][v];
+            dwu_rtrl[i][v] = acc;
+            rtrl2d_err = @max(rtrl2d_err, @abs(acc - dwu_bptt[i][v]));
+        };
+
+        // Also check `dwu_bptt[0][0]` directly against central finite difference on the sequential 8-step recurrence!
+        const eps: f64 = 1e-6;
+        var wu_p = wu_raw;
+        var wu_m = wu_raw;
+        wu_p[0][0] += eps;
+        wu_m[0][0] -= eps;
+        var hp = h0_raw;
+        var hm = h0_raw;
+        for (0..8) |t| {
+            var up: [4]f64 = @splat(0.0);
+            var um: [4]f64 = @splat(0.0);
+            for (0..4) |v| for (0..4) |i| {
+                up[v] += x_seq[t][i] * wu_p[i][v];
+                um[v] += x_seq[t][i] * wu_m[i][v];
+            };
+            _ = seqStep(&hp, a_seq[t], d_seq[t], g_seq[t], up, q_seq[t]);
+            _ = seqStep(&hm, a_seq[t], d_seq[t], g_seq[t], um, q_seq[t]);
+        }
+        var lp: f64 = 0.0;
+        var lm: f64 = 0.0;
+        for (0..4) |i| for (0..4) |j| {
+            lp += hp[i][j] * dh8_raw[i][j];
+            lm += hm[i][j] * dh8_raw[i][j];
+        };
+        const fd_err = @abs(dwu_rtrl[0][0] - (lp - lm) / (2.0 * eps));
+        if (rtrl2d_err > 1e-13 or fd_err > 1e-8) return error.M7Rtrl2dFailed;
+        if (verbose) std.debug.print("  [PASS] M7.5 .sph 2D Householder Compact WY: seq_err={e:.2} | Cross-Tile 2D RTRL err={e:.2} fd_err={e:.2}\n", .{
+            wy_eq_err, rtrl2d_err, fd_err,
+        });
+    }
+
+    // M7.6. Live RTX 5090 QHN T1 2D Compact WY Kernels (`C=32, m=128, v=512`, `B*H = 64` heads):
+    //       Warp `shfl.sync.idx` `tri_solve(32,512)` (fwd & upper bwd!) + `M=32` Tensor Core `mma.sync`!
+    {
+        const wy_s = sph_mod.getFn("wy_solve32") orelse return error.M7MissingFn;
+        const wy_r = sph_mod.getFn("wy_read_r") orelse return error.M7MissingFn;
+        const wy_u = sph_mod.getFn("wy_state_upd") orelse return error.M7MissingFn;
+        var wy_u_opt = try rewrite.optimizeGraph(gpa, &tp, wy_u);
+        defer wy_u_opt.deinit(gpa);
+
+        const ptx_ts120 = try ptx.emitKernelPtx(gpa, &tp, wy_s, "wy_solve32_f32", .sm_120a, .f32);
+        defer gpa.free(ptx_ts120);
+        const ptx_ts86 = try ptx.emitKernelPtx(gpa, &tp, wy_s, "wy_solve32_f32", .sm_86, .f32);
+        defer gpa.free(ptx_ts86);
+        const ptx_rr120 = try ptx.emitKernelPtx(gpa, &tp, wy_r, "wy_read_r_bf16", .sm_120a, .bf16);
+        defer gpa.free(ptx_rr120);
+        const ptx_rr86 = try ptx.emitKernelPtx(gpa, &tp, wy_r, "wy_read_r_bf16", .sm_86, .bf16);
+        defer gpa.free(ptx_rr86);
+        const ptx_su120 = try ptx.emitKernelPtx(gpa, &tp, &wy_u_opt, "wy_state_upd_bf16", .sm_120a, .bf16);
+        defer gpa.free(ptx_su120);
+        const ptx_su86 = try ptx.emitKernelPtx(gpa, &tp, &wy_u_opt, "wy_state_upd_bf16", .sm_86, .bf16);
+        defer gpa.free(ptx_su86);
+        if (std.mem.indexOf(u8, ptx_ts120, "shfl.sync.idx.b32") == null) return error.M7TriMissingShfl;
+
+        if (build_options.enable_cuda) {
+            const ts120 = try cuda_run.assemblePtx(gpa, io, ptx_ts120, .sm_120a, "m7_ts");
+            defer gpa.free(ts120.cubin);
+            const ts86 = try cuda_run.assemblePtx(gpa, io, ptx_ts86, .sm_86, "m7_ts");
+            defer gpa.free(ts86.cubin);
+            const rr120 = try cuda_run.assemblePtx(gpa, io, ptx_rr120, .sm_120a, "m7_rr");
+            defer gpa.free(rr120.cubin);
+            const rr86 = try cuda_run.assemblePtx(gpa, io, ptx_rr86, .sm_86, "m7_rr");
+            defer gpa.free(rr86.cubin);
+            const su120 = try cuda_run.assemblePtx(gpa, io, ptx_su120, .sm_120a, "m7_su");
+            defer gpa.free(su120.cubin);
+            const su86 = try cuda_run.assemblePtx(gpa, io, ptx_su86, .sm_86, "m7_su");
+            defer gpa.free(su86.cubin);
+            if (!ts120.zero_spills or !ts86.zero_spills or !rr120.zero_spills or !rr86.zero_spills or !su120.zero_spills or !su86.zero_spills) {
+                return error.M7WyPtxSpill;
+            }
+
+            // Live RTX 5090 test: `64` T1 heads (`B=16 x H=4`) for `wy_solve32` + `wy_read_r` (`M=32` Tensor Core!) + `wy_state_upd`!
+            const BH: u32 = 64;
+            const hl = try gpa.alloc(f32, @as(usize, BH) * 32 * 32);
+            defer gpa.free(hl);
+            const hr = try gpa.alloc(f32, @as(usize, BH) * 32 * 512);
+            defer gpa.free(hr);
+            const hw = try gpa.alloc(f32, @as(usize, BH) * 32 * 512);
+            defer gpa.free(hw);
+            for (0..BH) |b| {
+                for (0..32) |i| {
+                    for (0..32) |j| hl[(b * 32 + i) * 32 + j] = if (j < i) 0.04 * @sin(@as(f32, @floatFromInt(i * 7 + j * 13 + b))) else 0.0;
+                    for (0..512) |c| hr[(b * 32 + i) * 512 + c] = @cos(@as(f32, @floatFromInt((i * 11 + c + b) & 127)) * 0.13);
+                }
+            }
+            const tsl = ptx.triSolveLaunch(wy_s, BH).?;
+            const ts_bench = try cuda_run.runGridKernel(f32, gpa, ts120.cubin, "wy_solve32_f32", &.{ hl, hr }, &.{hw}, BH, tsl.grid_x, tsl.block_x, 5, 25);
+
+            // Verify head 0 col 0 & col 317 exact forward-substitution residual `|(I + L) W - R| < 1e-5`!
+            var ts_err: f64 = 0.0;
+            for ([_]usize{ 0, 317 }) |col| {
+                for (0..32) |i| {
+                    var lhs: f64 = hw[i * 512 + col];
+                    for (0..i) |j| lhs += @as(f64, hl[i * 32 + j]) * @as(f64, hw[j * 512 + col]);
+                    ts_err = @max(ts_err, @abs(lhs - @as(f64, hr[i * 512 + col])));
+                }
+            }
+            if (ts_err > 1e-5) return error.M7TriSolveGpuParityFailed;
+
+            // Live `M=32` Tensor Core `wy_read_r` (`64 x [32,128] x [128,512]`) + parity check!
+            const ha = try gpa.alloc(u16, @as(usize, BH) * 32 * 128);
+            defer gpa.free(ha);
+            const hh0 = try gpa.alloc(u16, @as(usize, BH) * 128 * 512);
+            defer gpa.free(hh0);
+            const hyr = try gpa.alloc(u16, @as(usize, BH) * 32 * 512);
+            defer gpa.free(hyr);
+            for (0..ha.len) |k| ha[k] = cuda_run.f32ToBf16(0.05 * @sin(@as(f32, @floatFromInt((k & 255) + 1)) * 0.17));
+            for (0..hh0.len) |k| hh0[k] = cuda_run.f32ToBf16(0.05 * @cos(@as(f32, @floatFromInt((k & 255) + 1)) * 0.23));
+            const rrl = ptx.matmulLaunch(wy_r, BH).?;
+            const rr_bench = try cuda_run.runGridKernel(u16, gpa, rr120.cubin, "wy_read_r_bf16", &.{ ha, hh0 }, &.{hyr}, BH, rrl.grid_x, rrl.block_x, 5, 25);
+            var rr_err: f64 = 0.0;
+            for ([_]usize{ 0, 15, 31 }) |row| {
+                for ([_]usize{ 0, 255, 511 }) |col| {
+                    var ref: f64 = 0.0;
+                    for (0..128) |k| ref += @as(f64, cuda_run.bf16ToF32(ha[row * 128 + k])) * @as(f64, cuda_run.bf16ToF32(hh0[k * 512 + col]));
+                    rr_err = @max(rr_err, @abs(@as(f64, cuda_run.bf16ToF32(hyr[row * 512 + col])) - ref));
+                }
+            }
+            if (rr_err > 5e-3) return error.M7WyReadRGpuParityFailed;
+
+            if (verbose) std.debug.print("  [PASS] M7.6 Live GPU T1 2D WY (64 heads, 0 spills): tri_solve32 {d}r/{d}r {d:.3}ms (err={e:.2}) | M=32 mma {d}r/{d}r {d:.3}ms (err={e:.2}) | state_upd {d}r/{d}r\n", .{
+                ts120.regs, ts86.regs, ts_bench.elapsed_ms, ts_err, rr120.regs, rr86.regs, rr_bench.elapsed_ms, rr_err, su120.regs, su86.regs,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.6 T1 2D WY PTX Emit: tri_solve32={d}B, wy_read_r={d}B, wy_state_upd={d}B (-Dcuda=false)\n", .{
+                ptx_ts120.len, ptx_rr120.len, ptx_su120.len,
+            });
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M7c COMPLETE] All categorical, Tensor Core, SYRK, 1D/2D WY+RTRL, CE256, Embed256 & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-7b categorical proofs, autodiff, PTX Tensor Cores, SYRK, R(Scan)/RTRL, CE256, Embed256 & ELF64" {
+test "milestone 0-7c categorical proofs, autodiff, Tensor Cores, SYRK, 1D/2D WY+RTRL, CE256, Embed256 & ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

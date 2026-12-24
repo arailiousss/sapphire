@@ -312,6 +312,57 @@ pub fn evalGraph(
                 }
                 wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
             },
+            .tril => |tl| {
+                const rows = store.get(wvals[ins[0]]).array;
+                const out_rows = try gpa.alloc(ValId, tl.n);
+                errdefer gpa.free(out_rows);
+                for (0..tl.n) |i| {
+                    const src_r = store.get(rows[i]).array;
+                    const dst_r = try gpa.alloc(ValId, tl.n);
+                    for (0..tl.n) |j| {
+                        const keep = if (tl.include_diag) j <= i else j < i;
+                        dst_r[j] = if (keep) src_r[j] else try store.put(gpa, .{ .real = 0.0 });
+                    }
+                    out_rows[i] = try store.put(gpa, .{ .array = dst_r });
+                }
+                wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
+            },
+            .tri_solve => |ts| {
+                const l_rows = store.get(wvals[ins[0]]).array;
+                const r_rows = store.get(wvals[ins[1]]).array;
+                const w_mat = try gpa.alloc(f64, @as(usize, ts.n) * ts.cols);
+                defer gpa.free(w_mat);
+                for (0..ts.n) |i| {
+                    const rr = store.get(r_rows[i]).array;
+                    for (0..ts.cols) |c| w_mat[i * ts.cols + c] = store.get(rr[c]).real;
+                }
+                if (!ts.upper) {
+                    for (0..ts.n) |i| {
+                        const lr = store.get(l_rows[i]).array;
+                        for (0..i) |j| {
+                            const lij = store.get(lr[j]).real;
+                            for (0..ts.cols) |c| w_mat[i * ts.cols + c] -= lij * w_mat[j * ts.cols + c];
+                        }
+                    }
+                } else {
+                    var i: usize = ts.n;
+                    while (i > 0) {
+                        i -= 1;
+                        for (i + 1..ts.n) |j| {
+                            const lji = store.get(store.get(l_rows[j]).array[i]).real;
+                            for (0..ts.cols) |c| w_mat[i * ts.cols + c] -= lji * w_mat[j * ts.cols + c];
+                        }
+                    }
+                }
+                const out_rows = try gpa.alloc(ValId, ts.n);
+                errdefer gpa.free(out_rows);
+                for (0..ts.n) |i| {
+                    const row_elems = try gpa.alloc(ValId, ts.cols);
+                    for (0..ts.cols) |c| row_elems[c] = try store.put(gpa, .{ .real = w_mat[i * ts.cols + c] });
+                    out_rows[i] = try store.put(gpa, .{ .array = row_elems });
+                }
+                wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
+            },
             .curry => |c| {
                 const env_vals = try gpa.alloc(ValId, ins.len);
                 for (ins, 0..) |iw, i| env_vals[i] = wvals[iw];

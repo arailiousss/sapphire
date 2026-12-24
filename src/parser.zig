@@ -738,8 +738,7 @@ const Parser = struct {
                 _ = try self.expect(.comma);
                 const vw = try self.parseExprSingle(g, env, null);
                 _ = try self.expect(.rparen);
-                if (g.wires.items[vw] != TypePool.REAL) return error.TypeMismatch;
-                const arr_ty = try self.tp.array(self.gpa, TypePool.REAL, len);
+                const arr_ty = try self.tp.array(self.gpa, g.wires.items[vw], len);
                 return g.emit(self.gpa, .{ .broadcast = len }, &.{vw}, arr_ty);
             },
             .kw_box => {
@@ -1111,6 +1110,23 @@ const Parser = struct {
         } else if (std.mem.eql(u8, name, "free_buf")) {
             if (a.len != 1) return error.ArityMismatch;
             return g.emit(self.gpa, .free_buf, a, TypePool.UNIT);
+        } else if (std.mem.eql(u8, name, "tril") or std.mem.eql(u8, name, "tril_strict")) {
+            if (a.len != 1) return error.ArityMismatch;
+            const ot = self.tp.get(g.wires.items[a[0]]);
+            if (ot != .array) return error.TypeMismatch;
+            const it = self.tp.get(ot.array.elem);
+            if (it != .array or it.array.elem != TypePool.REAL or it.array.len != ot.array.len) return error.TypeMismatch;
+            return g.emit(self.gpa, .{ .tril = .{ .n = ot.array.len, .include_diag = std.mem.eql(u8, name, "tril") } }, a, g.wires.items[a[0]]);
+        } else if (std.mem.eql(u8, name, "tri_solve")) {
+            if (a.len != 2) return error.ArityMismatch;
+            const lt = self.tp.get(g.wires.items[a[0]]);
+            const rt = self.tp.get(g.wires.items[a[1]]);
+            if (lt != .array or rt != .array or lt.array.len != rt.array.len) return error.TypeMismatch;
+            const lin = self.tp.get(lt.array.elem);
+            const rin = self.tp.get(rt.array.elem);
+            if (lin != .array or lin.array.len != lt.array.len or lin.array.elem != TypePool.REAL) return error.TypeMismatch;
+            if (rin != .array or rin.array.elem != TypePool.REAL) return error.TypeMismatch;
+            return g.emit(self.gpa, .{ .tri_solve = .{ .n = lt.array.len, .cols = rin.array.len, .upper = false } }, a, g.wires.items[a[1]]);
         } else if (std.mem.eql(u8, name, "transpose")) {
             if (a.len != 1) return error.ArityMismatch;
             const ot = self.tp.get(g.wires.items[a[0]]);

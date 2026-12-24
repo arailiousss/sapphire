@@ -46,6 +46,32 @@ pub fn emitZero(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: Type
     };
 }
 
+/// Emits exact type-directed negation `-a : ty` for any additive type `ty ∈ D`.
+pub fn emitNeg(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: TypeId, a: Wire) DiffError!Wire {
+    return switch (tp.get(ty)) {
+        .unit => a,
+        .real => blk: {
+            const m1 = try g.emit(gpa, .{ .const_real = -1.0 }, &.{}, TypePool.REAL);
+            break :blk try g.emit(gpa, .mul, &.{ m1, a }, TypePool.REAL);
+        },
+        .tensor => |p| blk: {
+            const u = try g.emitMulti(gpa, .unpack, &.{a}, &.{ p.a, p.b });
+            const n0 = try emitNeg(g, gpa, tp, p.a, u[0]);
+            const n1 = try emitNeg(g, gpa, tp, p.b, u[1]);
+            break :blk try g.emit(gpa, .pair, &.{ n0, n1 }, ty);
+        },
+        .array => |arr| blk: {
+            var neg_g = Graph{};
+            errdefer neg_g.deinit(gpa);
+            const x = try neg_g.addInput(gpa, arr.elem);
+            try neg_g.addOutput(gpa, try emitNeg(&neg_g, gpa, tp, arr.elem, x));
+            const sg_id = try g.addSubGraph(gpa, neg_g);
+            break :blk try g.emit(gpa, .{ .map = .{ .body = sg_id, .len = arr.len } }, &.{a}, ty);
+        },
+        else => error.NotDifferentiable,
+    };
+}
+
 /// Emits exact type-directed addition `a + b : ty` (the reverse of wire fanout Δ* in D).
 pub fn emitAdd(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: TypeId, a: Wire, b: Wire) DiffError!Wire {
     return switch (tp.get(ty)) {
@@ -435,6 +461,28 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
                 try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], da);
                 try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[1], db);
             },
+            .tril => |tl| {
+                const dz = grad[outs[0]].?;
+                const dx = try out.emit(gpa, .{ .tril = tl }, &.{dz}, fwd.wires.items[ins[0]]);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+            },
+            .tri_solve => |ts| {
+                // Exact closed-form adjoint of `(I + tril_1(L)) W = R`:
+                //   dR = (I + tril_1(L))^{-T} dW,  dL = -tril_1(dR · W^T) (or -tril_1(W · dR^T) when upper).
+                const dw = grad[outs[0]].?;
+                const l_w = pmap[ins[0]];
+                const w_w = pmap[outs[0]];
+                const l_ty = fwd.wires.items[ins[0]];
+                const dr = try out.emit(gpa, .{ .tri_solve = .{ .n = ts.n, .cols = ts.cols, .upper = !ts.upper } }, &.{ l_w, dw }, fwd.wires.items[ins[1]]);
+                const raw_dl = if (!ts.upper)
+                    try out.emit(gpa, .{ .matmul = .{ .m = ts.n, .n = ts.n, .k = ts.cols, .trans_a = false, .trans_b = true } }, &.{ dr, w_w }, l_ty)
+                else
+                    try out.emit(gpa, .{ .matmul = .{ .m = ts.n, .n = ts.n, .k = ts.cols, .trans_a = false, .trans_b = true } }, &.{ w_w, dr }, l_ty);
+                const neg_dl = try emitNeg(&out, gpa, tp, l_ty, raw_dl);
+                const dl = try out.emit(gpa, .{ .tril = .{ .n = ts.n, .include_diag = false } }, &.{neg_dl}, l_ty);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dl);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[1], dr);
+            },
             .map => |m| {
                 const bg = &fwd.sub_graphs.items[m.body];
                 var body_lens = try diffGraph(gpa, tp, bg);
@@ -688,6 +736,21 @@ pub fn jvpGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffEr
                 const t0 = try out.emit(gpa, .{ .matmul = mm }, &.{ tmap[ins[0]], pmap[ins[1]] }, c_ty);
                 const t1 = try out.emit(gpa, .{ .matmul = mm }, &.{ pmap[ins[0]], tmap[ins[1]] }, c_ty);
                 tmap[outs[0]] = try emitAdd(&out, gpa, tp, c_ty, t0, t1);
+            },
+            .tril => |tl| {
+                pmap[outs[0]] = try out.emit(gpa, .{ .tril = tl }, &.{pmap[ins[0]]}, fwd.wires.items[outs[0]]);
+                tmap[outs[0]] = try out.emit(gpa, .{ .tril = tl }, &.{tmap[ins[0]]}, fwd.wires.items[outs[0]]);
+            },
+            .tri_solve => |ts| {
+                const w_ty = fwd.wires.items[outs[0]];
+                const l_ty = fwd.wires.items[ins[0]];
+                const w_p = try out.emit(gpa, .{ .tri_solve = ts }, &.{ pmap[ins[0]], pmap[ins[1]] }, w_ty);
+                pmap[outs[0]] = w_p;
+                const tl_m = try out.emit(gpa, .{ .tril = .{ .n = ts.n, .include_diag = false } }, &.{tmap[ins[0]]}, l_ty);
+                const prod = try out.emit(gpa, .{ .matmul = .{ .m = ts.n, .n = ts.cols, .k = ts.n, .trans_a = ts.upper, .trans_b = false } }, &.{ tl_m, w_p }, w_ty);
+                const nprod = try emitNeg(&out, gpa, tp, w_ty, prod);
+                const rhs = try emitAdd(&out, gpa, tp, w_ty, tmap[ins[1]], nprod);
+                tmap[outs[0]] = try out.emit(gpa, .{ .tri_solve = ts }, &.{ pmap[ins[0]], rhs }, w_ty);
             },
             .map => |m| {
                 const body_jvp = try jvpGraph(gpa, tp, &fwd.sub_graphs.items[m.body]);

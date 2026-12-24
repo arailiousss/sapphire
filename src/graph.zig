@@ -71,9 +71,11 @@ pub const Op = union(enum) {
     max_grad: u32, // (x: R^N, m: R, dz: R) -> dX: R^N (adjoint of reduce(.max))
     broadcast: u32, // T -> T^N
 
-    // Bilinear Matrix Contraction (Tensor Core `mma.sync` target in D)
+    // Bilinear Matrix Contraction & Triangular Linear Solve (Tensor Core `mma.sync` + Warp `shfl.sync` in D)
     transpose: struct { rows: u32, cols: u32 }, // Mat[rows, cols] -> Mat[cols, rows]
     matmul: struct { m: u32, n: u32, k: u32, trans_a: bool, trans_b: bool },
+    tril: struct { n: u32, include_diag: bool }, // Mat[n, n] -> Mat[n, n] lower-triangular mask
+    tri_solve: struct { n: u32, cols: u32, upper: bool = false }, // (I + tril_1(L)) W = R -> W
 
     // Higher-Order Linear Closures (⊗ ⊣ ⊸) & Benton LNL Adjunction (F ⊣ U, !A)
     curry: struct { body: SubGraphId }, // env... -> (A ⊸ B)
@@ -509,6 +511,23 @@ pub const Graph = struct {
                 if (ain != .array or ain.array.len != ac or ain.array.elem != TypePool.REAL) return error.TypeMismatch;
                 if (bin != .array or bin.array.len != bc or bin.array.elem != TypePool.REAL) return error.TypeMismatch;
                 if (cin != .array or cin.array.len != mm.n or cin.array.elem != TypePool.REAL) return error.TypeMismatch;
+            },
+            .tril => |tl| {
+                if (tl.n == 0 or ins.len != 1 or outs.len != 1 or wt[ins[0]] != wt[outs[0]]) return error.TypeMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .array or it.array.len != tl.n) return error.TypeMismatch;
+                const iin = tp.get(it.array.elem);
+                if (iin != .array or iin.array.len != tl.n or iin.array.elem != TypePool.REAL) return error.TypeMismatch;
+            },
+            .tri_solve => |ts| {
+                if (ts.n == 0 or ts.cols == 0 or ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                const lt = tp.get(wt[ins[0]]);
+                const rt = tp.get(wt[ins[1]]);
+                if (wt[outs[0]] != wt[ins[1]] or lt != .array or lt.array.len != ts.n or rt != .array or rt.array.len != ts.n) return error.TypeMismatch;
+                const lin = tp.get(lt.array.elem);
+                const rin = tp.get(rt.array.elem);
+                if (lin != .array or lin.array.len != ts.n or lin.array.elem != TypePool.REAL) return error.TypeMismatch;
+                if (rin != .array or rin.array.len != ts.cols or rin.array.elem != TypePool.REAL) return error.TypeMismatch;
             },
             .curry => |c| {
                 is_diff.* = false;
