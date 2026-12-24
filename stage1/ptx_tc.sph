@@ -641,14 +641,58 @@ fn tc_kstep_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits))
     }
 }
 
+fn tc_res_add_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits) {
+    (st, q, acc_base, fr_rs, is_one, f_rs) = s
+    match q < 4 {
+        left(_) => {
+            (s0, dq) = rpool_get(st, acc_base + q)
+            (s1, fq) = rpool_get(s0, fr_rs + q)
+            s2 = match is_one == 1 {
+                left(_) => {
+                    (t0, p0) = ps_pos(s1)
+                    (t1, p1) = emit_str(t0, p0, "    add.f32 ")
+                    t2 = ptx_f(ps_end(t1, p1), dq)
+                    t3 = ptx_f(ptx_cs(t2), dq)
+                    ptx_semi(ptx_f(ptx_cs(t3), fq))
+                },
+                right(_) => {
+                    (t0, p0) = ps_pos(s1)
+                    (t1, p1) = emit_str(t0, p0, "    fma.rn.f32 ")
+                    t2 = ptx_f(ps_end(t1, p1), dq)
+                    t3 = ptx_f(ptx_cs(t2), f_rs)
+                    t4 = ptx_f(ptx_cs(t3), fq)
+                    ptx_semi(ptx_f(ptx_cs(t4), dq))
+                }
+            }
+            inr((s2, q + 1, acc_base, fr_rs, is_one, f_rs))
+        },
+        right(_) => inl(st)
+    }
+}
+
 fn tc_epil_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, mi, ni, acc_rs, rd_p0, rd_p1, r_pack, prec) = s
-    eb = match prec == 2 { left(_) => 1, right(_) => match prec == 1 { left(_) => 2, right(_) => 4 } }
+    eb = prec_eb(prec)
     match ni < 4 {
         left(_) => {
             di = (mi * 4 + ni) * 4
             off = ni * 8 * eb
-            (s0, d0) = rpool_get(st, acc_rs + di)
+            (s0a, has_res) = load_buf(st, 56)
+            s0b = match has_res == 1 {
+                left(_) => {
+                    (u0, is_one) = load_buf(s0a, 57)
+                    (u1, f_rs) = load_buf(u0, 59)
+                    (u2, rd_d0) = load_buf(u1, 60)
+                    (u3, rd_d1) = load_buf(u2, 61)
+                    (u4, fr_rs) = ptx_rpool_alloc(u3, 4)
+                    u5 = loop(emit_alloc_fregs_step, (u4, 0, 4, fr_rs))
+                    u6 = emit_vec_load(u5, rd_d0, off, fr_rs, 2, prec)
+                    u7 = emit_vec_load(u6, rd_d1, off, fr_rs + 2, 2, prec)
+                    loop(tc_res_add_step, (u7, 0, acc_rs + di, fr_rs, is_one, f_rs))
+                },
+                right(_) => s0a
+            }
+            (s0, d0) = rpool_get(s0b, acc_rs + di)
             (s1, d1) = rpool_get(s0, acc_rs + di + 1)
             (s2, d2) = rpool_get(s1, acc_rs + di + 2)
             (s3, d3) = rpool_get(s2, acc_rs + di + 3)
@@ -772,7 +816,28 @@ fn tc_epil_m_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> B
             s44 = ptx_rd(ps_end(s43, p15), rdp1)
             s45 = ptx_rd(ptx_cs(s44), rd_c)
             s46 = ptx_semi(ptx_rd(ptx_cs(s45), rdt1))
-            s47 = loop(tc_epil_n_step, (s46, mi, 0, acc_rs, rdp0, rdp1, r_pack, prec))
+            (s46a, has_res) = load_buf(s46, 56)
+            s46b = match has_res == 1 {
+                left(_) => {
+                    (u0, rd_d) = load_buf(s46a, 58)
+                    (u1, rd_d0) = ptx_alloc_rd(u0)
+                    (u2, rd_d1) = ptx_alloc_rd(u1)
+                    (u3, q0) = ps_pos(u2)
+                    (u4, q1) = emit_str(u3, q0, "    add.u64 ")
+                    u5 = ptx_rd(ps_end(u4, q1), rd_d0)
+                    u6 = ptx_rd(ptx_cs(u5), rd_d)
+                    u7 = ptx_rd(ptx_cs(u6), rdt0)
+                    (u8, q2) = ps_pos(u7)
+                    (u9, q3) = emit_str(u8, q2, ";\n    add.u64 ")
+                    u10 = ptx_rd(ps_end(u9, q3), rd_d1)
+                    u11 = ptx_rd(ptx_cs(u10), rd_d)
+                    u12 = ptx_semi(ptx_rd(ptx_cs(u11), rdt1))
+                    u13 = store_buf(u12, 60, rd_d0)
+                    store_buf(u13, 61, rd_d1)
+                },
+                right(_) => s46a
+            }
+            s47 = loop(tc_epil_n_step, (s46b, mi, 0, acc_rs, rdp0, rdp1, r_pack, prec))
             inr((s47, mi + 1, n_dim, r_rbase, r_cbase, rd_c, acc_rs, r_pack, prec))
         },
         right(_) => inl(st)
@@ -944,15 +1009,18 @@ fn tc_syrk_n_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits,
     }
 }
 
-fn emit_matmul_tc_body(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, prec: Bits, is_syrk: Bits) -> Buf {
-    eb = match prec == 2 { left(_) => 1, right(_) => match prec == 1 { left(_) => 2, right(_) => 4 } }
+fn emit_matmul_tc_body_fused(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, prec: Bits, is_syrk: Bits, has_res: Bits, res_scale_bits: Bits) -> Buf {
+    eb = prec_eb(prec)
     a_k_smem = match prec == 2 { left(_) => 1, right(_) => 1 - ta }
     b_k_smem = match prec == 2 { left(_) => 1, right(_) => tb }
     bk = match prec == 2 { left(_) => 64, right(_) => 32 }
     tiles_n = n / 64
     tiles_mn = match is_syrk == 1 { left(_) => (tiles_n * (tiles_n + 1)) / 2, right(_) => ((m + 63) / 64) * tiles_n }
+    is_one = match res_scale_bits == 4607182418800017408 { left(_) => 1, right(_) => 0 }
+    st_r0 = store_buf(st, 56, has_res)
+    st_r1 = store_buf(st_r0, 57, is_one)
 
-    (s0, r_batch) = ptx_alloc_r(st)
+    (s0, r_batch) = ptx_alloc_r(st_r1)
     (s1, r_rem) = ptx_alloc_r(s0)
     (s2, r_tm) = ptx_alloc_r(s1)
     (s3, r_tn) = ptx_alloc_r(s2)
@@ -1143,7 +1211,27 @@ fn emit_matmul_tc_body(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, p
     (s58, q11) = emit_str(s57, q10, ";\n    add.u64 ")
     s59 = ptx_rd(ps_end(s58, q11), rd_c)
     s60 = ptx_rd(ptx_cs(s59), rd_c)
-    s61 = ptx_semi(ptx_rd(ptx_cs(s60), rd_bo))
+    s61a = ptx_semi(ptx_rd(ptx_cs(s60), rd_bo))
+
+    s61 = match has_res == 1 {
+        left(_) => {
+            (u0, rd_d) = ptx_alloc_rd(s61a)
+            res_pi = match is_syrk == 1 { left(_) => 1, right(_) => 2 }
+            (u1, rq0) = ps_pos(u0)
+            (u2, rq1) = emit_str(u1, rq0, "    ld.param.u64 ")
+            u3 = ptx_rd(ps_end(u2, rq1), rd_d)
+            (u4, rq2) = ps_pos(u3)
+            (u5, rq3) = emit_str(u4, rq2, ", [in_")
+            u6 = ptx_dec(ps_end(u5, rq3), res_pi)
+            (u7, rq4) = ps_pos(u6)
+            (u8, rq5) = emit_str(u7, rq4, "];\n    add.u64 ")
+            u9 = ptx_rd(ps_end(u8, rq5), rd_d)
+            u10 = ptx_rd(ptx_cs(u9), rd_d)
+            u11 = ptx_semi(ptx_rd(ptx_cs(u10), rd_bo))
+            store_buf(u11, 58, rd_d)
+        },
+        right(_) => s61a
+    }
 
     // Warp / lane / ldmatrix shared pointers
     (s62, r_warp) = ptx_alloc_r(s61)
@@ -1441,7 +1529,21 @@ fn emit_matmul_tc_body(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, p
     (s192, e9) = emit_str(s191, e8, ";\n    add.u32 ")
     s193 = ptx_r(ps_end(s192, e9), r_cbase)
     s194 = ptx_r(ptx_cs(s193), r_cbase)
-    s195 = ptx_semi(ptx_r(ptx_cs(s194), r_t2))
+    s195a = ptx_semi(ptx_r(ptx_cs(s194), r_t2))
+    s195 = match has_res == 1 {
+        left(_) => match is_one == 1 {
+            left(_) => s195a,
+            right(_) => {
+                (u0, f_rs) = ptx_alloc_f(s195a)
+                (u1, rsq0) = ps_pos(u0)
+                (u2, rsq1) = emit_str(u1, rsq0, "    mov.f32 ")
+                u3 = ptx_f(ps_end(u2, rsq1), f_rs)
+                u4 = ptx_semi(ptx_hex8(ptx_cs(u3), u64_to_f32_bits(res_scale_bits)))
+                store_buf(u4, 59, f_rs)
+            }
+        },
+        right(_) => s195a
+    }
     s196 = loop(tc_epil_m_step, (s195, 0, n, r_rbase, r_cbase, rd_c, acc_rs, r_pack, prec))
 
     match is_syrk == 1 {
@@ -1467,6 +1569,10 @@ fn emit_matmul_tc_body(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, p
         },
         right(_) => s196
     }
+}
+
+fn emit_matmul_tc_body(st: Buf, m: Bits, n: Bits, k: Bits, ta: Bits, tb: Bits, prec: Bits, is_syrk: Bits) -> Buf {
+    emit_matmul_tc_body_fused(st, m, n, k, ta, tb, prec, is_syrk, 0, 0)
 }
 
 // -----------------------------------------------------------------------------

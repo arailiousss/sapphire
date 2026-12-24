@@ -8,7 +8,7 @@
 //   - `sapphire <in.sph> <out.ptx> <mode><prec><arch>:<fn>`
 //       Compiles `.sph` differentiable AI kernel -> Graph IR -> AD (R/T) -> Rewriter
 //       -> raw zero-spill NVIDIA PTX!
-//         <mode>: 'f' = forward, 'd' = reverse AD (R), 'j' = forward tangent/RTRL (T)
+//         <mode>: 'f' = forward, 'd' = reverse AD (R), 'j' = forward tangent/RTRL (T), 'g' = multi-kernel GPU DAG
 //         <prec>: 'f' = FP32,    'b' = BF16, '8' = FP8 e4m3 (Blackwell sm_120a Tensor Core)
 //         <arch>: '1' = sm_120a (Blackwell), '8' = sm_86 (Ampere)
 
@@ -18,6 +18,7 @@ import "graph.sph"
 import "diff.sph"
 import "ptx_core.sph"
 import "ptx_tc.sph"
+import "gpu_dag.sph"
 
 fn find_fn_from_buf_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bits) | (Buf, Buf, Bits, Bits, Bits, Bits) {
     (st, mb, i, cnt, moff, mlen) = s
@@ -40,7 +41,7 @@ fn find_fn_from_buf_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf, Bi
 }
 
 fn main(in_path: Buf, in_len: Bits, out_path: Buf, _out_len: Bits, mode_buf: Buf, mode_len: Bits) -> Bits {
-    st0 = alloc_buf(3145728)
+    st0 = alloc_buf(4194304)
     st1 = init_types(st0)
     st2 = store_buf(st1, 11, 999999)
 
@@ -81,11 +82,14 @@ fn main(in_path: Buf, in_len: Bits, out_path: Buf, _out_len: Bits, mode_buf: Buf
                     (st10, g2) = opt_graph(st9, g1)
                     (st11, err) = load_buf(st10, 10)
                     match err == 0 {
-                        left(_) => {
-                            fbase = 34000 + fid * 16
-                            (st12, fo) = load_buf(st11, fbase)
-                            (st13, fl) = load_buf(st12, fbase + 1)
-                            emit_kernel_ptx_to_file(st13, g2, fo, fl, arch_sm86, prec_mode, out_path)
+                        left(_) => match c0 == 'g' {
+                            left(_) => emit_gpu_dag_to_file(st11, g2, arch_sm86, prec_mode, out_path),
+                            right(_) => {
+                                fbase = 34000 + fid * 16
+                                (st12, fo) = load_buf(st11, fbase)
+                                (st13, fl) = load_buf(st12, fbase + 1)
+                                emit_kernel_ptx_to_file(st13, g2, fo, fl, arch_sm86, prec_mode, out_path)
+                            }
                         },
                         right(_) => {
                             _ = free_buf(out_path)

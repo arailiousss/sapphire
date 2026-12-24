@@ -485,3 +485,225 @@ pub fn executeCompiledDag(
         .has_dual_stream = dag.has_dual_stream,
     };
 }
+
+fn parseKeyUsize(line: []const u8, key: []const u8) !usize {
+    const pos = std.mem.indexOf(u8, line, key) orelse return error.InvalidDagManifest;
+    const rest = line[pos + key.len ..];
+    var end: usize = 0;
+    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
+    return std.fmt.parseInt(usize, rest[0..end], 10);
+}
+
+fn parseKeyWireList(line: []const u8, key: []const u8, out: []u32) !usize {
+    const pos = std.mem.indexOf(u8, line, key) orelse return error.InvalidDagManifest;
+    const rest = line[pos + key.len ..];
+    var end: usize = 0;
+    while (end < rest.len and rest[end] != ' ' and rest[end] != '\n' and rest[end] != '\r') : (end += 1) {}
+    var cnt: usize = 0;
+    var it = std.mem.splitScalar(u8, rest[0..end], ',');
+    while (it.next()) |tok| {
+        if (tok.len == 0) continue;
+        if (cnt >= out.len) return error.InvalidDagManifest;
+        out[cnt] = try std.fmt.parseInt(u32, tok, 10);
+        cnt += 1;
+    }
+    return cnt;
+}
+
+/// Parses a self-contained pure-Sapphire multi-entry `.ptx` module (`// SAPPHIRE_DAG` + `// STAGE`),
+/// assembles the ENTIRE module in ONE `ptxas -O3 -v` call (`0` spills across all entries), captures
+/// the automatic dual-stream (`s0 || s1`) CUDA Graph, executes `iters` times on GPU, and copies outputs back!
+pub fn executeManifestDagPtx(
+    comptime T: type,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    ptx_src: []const u8,
+    host_ins: []const []const T,
+    host_outs: []const []T,
+    target: ptx.PtxTarget,
+    tag: []const u8,
+    warmup: u32,
+    iters: u32,
+) !DagRunResult {
+    if (!build_options.enable_cuda) return error.CudaDisabled;
+
+    const MStage = struct {
+        name: [32]u8,
+        name_len: usize,
+        grid_x: u32,
+        block_x: u32,
+        n_arg: u32,
+        stream: u8,
+        in_wires: [4]u32,
+        nin: usize,
+        out_wire: u32,
+        out_elems: usize,
+    };
+
+    var stages: [64]MStage = undefined;
+    var ns: usize = 0;
+    var n_fus: usize = 0;
+    var n_syrk: usize = 0;
+    var has_ds = false;
+    var g_ins: [16]u32 = undefined;
+    var g_nin: usize = 0;
+    var g_outs: [16]u32 = undefined;
+    var g_nout: usize = 0;
+    var max_wid: u32 = 0;
+
+    var lines = std.mem.splitScalar(u8, ptx_src, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "// SAPPHIRE_DAG ")) {
+            n_fus = try parseKeyUsize(line, "fused=");
+            n_syrk = try parseKeyUsize(line, "syrk=");
+            has_ds = (try parseKeyUsize(line, "dual_stream=")) != 0;
+            g_nin = try parseKeyWireList(line, "ins=", &g_ins);
+            g_nout = try parseKeyWireList(line, "outs=", &g_outs);
+            for (g_ins[0..g_nin]) |w| max_wid = @max(max_wid, w);
+            for (g_outs[0..g_nout]) |w| max_wid = @max(max_wid, w);
+        } else if (std.mem.startsWith(u8, line, "// STAGE ")) {
+            if (ns >= stages.len) return error.InvalidDagManifest;
+            var toks = std.mem.tokenizeScalar(u8, line, ' ');
+            _ = toks.next(); // "//"
+            _ = toks.next(); // "STAGE"
+            _ = toks.next(); // idx
+            const name_tok = toks.next() orelse return error.InvalidDagManifest;
+            var st: MStage = undefined;
+            st.name = @splat(0);
+            st.name_len = @min(name_tok.len, st.name.len - 1);
+            @memcpy(st.name[0..st.name_len], name_tok[0..st.name_len]);
+            st.grid_x = @intCast(try parseKeyUsize(line, "grid="));
+            st.block_x = @intCast(try parseKeyUsize(line, "block="));
+            st.n_arg = @intCast(try parseKeyUsize(line, "n="));
+            st.stream = @intCast(try parseKeyUsize(line, "stream="));
+            st.nin = try parseKeyWireList(line, "ins=", &st.in_wires);
+            var ow_buf: [2]u32 = undefined;
+            if ((try parseKeyWireList(line, "outs=", &ow_buf)) != 1) return error.InvalidDagManifest;
+            st.out_wire = ow_buf[0];
+            st.out_elems = try parseKeyUsize(line, "out_elems=");
+            for (st.in_wires[0..st.nin]) |w| max_wid = @max(max_wid, w);
+            max_wid = @max(max_wid, st.out_wire);
+            stages[ns] = st;
+            ns += 1;
+        }
+    }
+    if (ns == 0 or g_nin != host_ins.len or g_nout != host_outs.len) return error.InvalidDagManifest;
+
+    // 1. Assemble ALL stages in ONE `ptxas -O3 -v` call and enforce 0 spills across every entry!
+    const as = try cuda_run.assemblePtx(gpa, io, ptx_src, target, tag);
+    defer gpa.free(as.cubin);
+    if (!as.zero_spills) return error.DagPtxSpill;
+
+    cuda_run.ensureCtx();
+    var mod: cuda_run.CUmodule = null;
+    cuda_run.check(cuda_run.cuModuleLoadData(&mod, as.cubin.ptr), "s3DagMod");
+    defer _ = cuda_run.cuModuleUnload(mod);
+
+    var funcs: [64]cuda_run.CUfunction = undefined;
+    for (0..ns) |si| {
+        cuda_run.check(cuda_run.cuModuleGetFunction(&funcs[si], mod, @ptrCast(&stages[si].name)), "s3DagFn");
+    }
+
+    // 2. Allocate VRAM wire pool purely from manifest wire IDs and `out_elems`!
+    const d_wire = try gpa.alloc(cuda_run.CUdeviceptr, @as(usize, max_wid) + 1);
+    defer gpa.free(d_wire);
+    @memset(d_wire, 0);
+    defer for (d_wire) |dp| if (dp != 0) {
+        _ = cuda_run.cuMemFree_v2(dp);
+    };
+
+    for (0..g_nin) |i| {
+        const w = g_ins[i];
+        const nb = host_ins[i].len * @sizeOf(T);
+        cuda_run.check(cuda_run.cuMemAlloc_v2(&d_wire[w], nb), "s3DagInAlloc");
+        cuda_run.check(cuda_run.cuMemcpyHtoD_v2(d_wire[w], host_ins[i].ptr, nb), "s3DagH2D");
+    }
+    for (0..ns) |si| {
+        const w = stages[si].out_wire;
+        if (d_wire[w] == 0) {
+            cuda_run.check(cuda_run.cuMemAlloc_v2(&d_wire[w], stages[si].out_elems * @sizeOf(T)), "s3DagOutAlloc");
+        }
+    }
+
+    // 3. Build parameter arrays + capture automatic dual-stream (`s0 || s1`) CUDA Graph!
+    var n_args: [64]u32 = undefined;
+    var param_storage: [64][6]?*anyopaque = undefined;
+    for (0..ns) |si| {
+        n_args[si] = stages[si].n_arg;
+        for (0..stages[si].nin) |i| param_storage[si][i] = @ptrCast(&d_wire[stages[si].in_wires[i]]);
+        param_storage[si][stages[si].nin] = @ptrCast(&d_wire[stages[si].out_wire]);
+        param_storage[si][stages[si].nin + 1] = @ptrCast(&n_args[si]);
+    }
+
+    var s0: cuda_run.CUstream = null;
+    var s1: cuda_run.CUstream = null;
+    var ev_fork: cuda_run.CUevent = null;
+    var ev_join: cuda_run.CUevent = null;
+    var ev_t0: cuda_run.CUevent = null;
+    var ev_t1: cuda_run.CUevent = null;
+    cuda_run.check(cuda_run.cuStreamCreate(&s0, 1), "s0");
+    defer _ = cuda_run.cuStreamDestroy_v2(s0);
+    cuda_run.check(cuda_run.cuStreamCreate(&s1, 1), "s1");
+    defer _ = cuda_run.cuStreamDestroy_v2(s1);
+    cuda_run.check(cuda_run.cuEventCreate(&ev_fork, 2), "ev_fork");
+    defer _ = cuda_run.cuEventDestroy_v2(ev_fork);
+    cuda_run.check(cuda_run.cuEventCreate(&ev_join, 2), "ev_join");
+    defer _ = cuda_run.cuEventDestroy_v2(ev_join);
+    cuda_run.check(cuda_run.cuEventCreate(&ev_t0, 0), "ev_t0");
+    defer _ = cuda_run.cuEventDestroy_v2(ev_t0);
+    cuda_run.check(cuda_run.cuEventCreate(&ev_t1, 0), "ev_t1");
+    defer _ = cuda_run.cuEventDestroy_v2(ev_t1);
+
+    cuda_run.check(cuda_run.cuStreamBeginCapture_v2(s0, 0), "s3BeginCap");
+    var s1_active = false;
+    for (0..ns) |si| {
+        const st = stages[si];
+        if (st.stream == 1) {
+            cuda_run.check(cuda_run.cuStreamWaitEvent(s1, ev_fork, 0), "s3WaitFork");
+            cuda_run.check(cuda_run.cuLaunchKernel(funcs[si], st.grid_x, 1, 1, st.block_x, 1, 1, 0, s1, &param_storage[si], null), "s3LaunchS1");
+            cuda_run.check(cuda_run.cuEventRecord(ev_join, s1), "s3RecJoin");
+            s1_active = true;
+        } else {
+            if (s1_active) {
+                cuda_run.check(cuda_run.cuStreamWaitEvent(s0, ev_join, 0), "s3WaitJoin");
+                s1_active = false;
+            }
+            if (si + 1 < ns and stages[si + 1].stream == 1) {
+                cuda_run.check(cuda_run.cuEventRecord(ev_fork, s0), "s3RecFork");
+            }
+            cuda_run.check(cuda_run.cuLaunchKernel(funcs[si], st.grid_x, 1, 1, st.block_x, 1, 1, 0, s0, &param_storage[si], null), "s3LaunchS0");
+        }
+    }
+    if (s1_active) cuda_run.check(cuda_run.cuStreamWaitEvent(s0, ev_join, 0), "s3WaitJoinEnd");
+
+    var cu_graph: cuda_run.CUgraph = null;
+    cuda_run.check(cuda_run.cuStreamEndCapture(s0, &cu_graph), "s3EndCap");
+    defer _ = cuda_run.cuGraphDestroy(cu_graph);
+    var gexec: cuda_run.CUgraphExec = null;
+    cuda_run.check(cuda_run.cuGraphInstantiateWithFlags(&gexec, cu_graph, 0), "s3InstDag");
+    defer _ = cuda_run.cuGraphExecDestroy(gexec);
+
+    for (0..warmup) |_| cuda_run.check(cuda_run.cuGraphLaunch(gexec, s0), "s3WarmDag");
+    cuda_run.check(cuda_run.cuStreamSynchronize(s0), "s3SyncWarm");
+
+    cuda_run.check(cuda_run.cuEventRecord(ev_t0, s0), "s3T0");
+    for (0..iters) |_| cuda_run.check(cuda_run.cuGraphLaunch(gexec, s0), "s3RunDag");
+    cuda_run.check(cuda_run.cuEventRecord(ev_t1, s0), "s3T1");
+    cuda_run.check(cuda_run.cuEventSynchronize(ev_t1), "s3SyncT1");
+    var ms: f32 = 0.0;
+    cuda_run.check(cuda_run.cuEventElapsedTime(&ms, ev_t0, ev_t1), "s3Elapsed");
+
+    for (0..g_nout) |j| {
+        const w = g_outs[j];
+        cuda_run.check(cuda_run.cuMemcpyDtoH_v2(host_outs[j].ptr, d_wire[w], host_outs[j].len * @sizeOf(T)), "s3DagD2H");
+    }
+
+    return .{
+        .elapsed_ms = @as(f64, ms) / @as(f64, @floatFromInt(iters)),
+        .max_regs = as.regs,
+        .num_kernels = ns,
+        .num_fused_epilogues = n_fus,
+        .num_syrk = n_syrk,
+        .has_dual_stream = has_ds,
+    };
+}

@@ -137,6 +137,10 @@ fn ps_end(st: Buf, end_pos: Bits) -> Buf {
 // Vectorized Global Loads & Stores (`f32`: v4.f32, `bf16`: v4/v2.u32 + cvt)
 // -----------------------------------------------------------------------------
 
+fn prec_eb(prec: Bits) -> Bits {
+    match prec == 2 { left(_) => 1, right(_) => match prec == 1 { left(_) => 2, right(_) => 4 } }
+}
+
 fn emit_unpack_bf16x2(st: Buf, pr: Bits, flo: Bits, fhi: Bits) -> Buf {
     (s0, t0) = ptx_alloc_r(st)
     (s1, t1) = ptx_alloc_r(s0)
@@ -159,10 +163,100 @@ fn emit_unpack_bf16x2(st: Buf, pr: Bits, flo: Bits, fhi: Bits) -> Buf {
     ptx_semi(s17)
 }
 
+fn emit_unpack_e4m3x2_rs(st: Buf, rs_idx: Bits, flo: Bits, fhi: Bits) -> Buf {
+    (s0, t0) = ptx_alloc_r(st)
+    (s1, p0) = ps_pos(s0)
+    (s2, p1) = emit_str(s1, p0, "    cvt.rn.f16x2.e4m3x2 ")
+    s3 = ptx_r(ps_end(s2, p1), t0)
+    (s4, p2) = ps_pos(s3)
+    s5 = match rs_idx == 0 {
+        left(_) => {
+            (u0, q0) = emit_str(s4, p2, ", %rs0;\n    mov.b32 {%rs2, %rs3}, ")
+            ps_end(u0, q0)
+        },
+        right(_) => {
+            (u0, q0) = emit_str(s4, p2, ", %rs1;\n    mov.b32 {%rs2, %rs3}, ")
+            ps_end(u0, q0)
+        }
+    }
+    s6 = ptx_r(s5, t0)
+    (s7, p3) = ps_pos(s6)
+    (s8, p4) = emit_str(s7, p3, ";\n    cvt.f32.f16 ")
+    s9 = ptx_f(ps_end(s8, p4), flo)
+    (s10, p5) = ps_pos(s9)
+    (s11, p6) = emit_str(s10, p5, ", %rs2;\n    cvt.f32.f16 ")
+    s12 = ptx_f(ps_end(s11, p6), fhi)
+    (s13, p7) = ps_pos(s12)
+    (s14, p8) = emit_str(s13, p7, ", %rs3;\n")
+    ps_end(s14, p8)
+}
+
 fn emit_vec_load_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, rd_ptr, boff, rstart, rlen, i, prec) = s
     match i < rlen {
-        left(_) => match prec == 0 {
+        left(_) => match prec == 2 {
+            left(_) => match i + 3 < rlen {
+                left(_) => {
+                    (s0, pk0) = ptx_alloc_r(st)
+                    (s1, p0) = ps_pos(s0)
+                    (s2, p1) = emit_str(s1, p0, "    ld.global.u32 ")
+                    s3 = ptx_r(ps_end(s2, p1), pk0)
+                    (s4, p2) = ps_pos(s3)
+                    (s5, p3) = emit_str(s4, p2, ", [")
+                    s6 = ptx_rd(ps_end(s5, p3), rd_ptr)
+                    s7 = ptx_dec(ptx_b(s6, '+'), boff + i)
+                    (s8, p4) = ps_pos(s7)
+                    (s9, p5) = emit_str(s8, p4, "];\n    mov.b32 {%rs0, %rs1}, ")
+                    s10 = ptx_semi(ptx_r(ps_end(s9, p5), pk0))
+                    (s11, f0) = rpool_get(s10, rstart + i)
+                    (s12, f1) = rpool_get(s11, rstart + i + 1)
+                    (s13, f2) = rpool_get(s12, rstart + i + 2)
+                    (s14, f3) = rpool_get(s13, rstart + i + 3)
+                    s15 = emit_unpack_e4m3x2_rs(s14, 0, f0, f1)
+                    s16 = emit_unpack_e4m3x2_rs(s15, 1, f2, f3)
+                    inr((s16, rd_ptr, boff, rstart, rlen, i + 4, prec))
+                },
+                right(_) => match i + 1 < rlen {
+                    left(_) => {
+                        (s0, p0) = ps_pos(st)
+                        (s1, p1) = emit_str(s0, p0, "    ld.global.b16 %rs0, [")
+                        s2 = ptx_rd(ps_end(s1, p1), rd_ptr)
+                        s3 = ptx_semi(ptx_b(ptx_dec(ptx_b(s2, '+'), boff + i), ']'))
+                        (s4, f0) = rpool_get(s3, rstart + i)
+                        (s5, f1) = rpool_get(s4, rstart + i + 1)
+                        s6 = emit_unpack_e4m3x2_rs(s5, 0, f0, f1)
+                        inr((s6, rd_ptr, boff, rstart, rlen, i + 2, prec))
+                    },
+                    right(_) => {
+                        (s0, t0) = ptx_alloc_r(st)
+                        (s1, t1) = ptx_alloc_r(s0)
+                        (s2, f0) = rpool_get(s1, rstart + i)
+                        (s3, p0) = ps_pos(s2)
+                        (s4, p1) = emit_str(s3, p0, "    ld.global.u8 ")
+                        s5 = ptx_r(ps_end(s4, p1), t0)
+                        (s6, p2) = ps_pos(s5)
+                        (s7, p3) = emit_str(s6, p2, ", [")
+                        s8 = ptx_rd(ps_end(s7, p3), rd_ptr)
+                        s9 = ptx_dec(ptx_b(s8, '+'), boff + i)
+                        (s10, p4) = ps_pos(s9)
+                        (s11, p5) = emit_str(s10, p4, "];\n    cvt.u16.u32 %rs0, ")
+                        s12 = ptx_r(ps_end(s11, p5), t0)
+                        (s13, p6) = ps_pos(s12)
+                        (s14, p7) = emit_str(s13, p6, ";\n    cvt.rn.f16x2.e4m3x2 ")
+                        s15 = ptx_r(ps_end(s14, p7), t1)
+                        (s16, p8) = ps_pos(s15)
+                        (s17, p9) = emit_str(s16, p8, ", %rs0;\n    mov.b32 {%rs1, %rs2}, ")
+                        s18 = ptx_r(ps_end(s17, p9), t1)
+                        (s19, p10) = ps_pos(s18)
+                        (s20, p11) = emit_str(s19, p10, ";\n    cvt.f32.f16 ")
+                        s21 = ptx_f(ps_end(s20, p11), f0)
+                        (s22, p12) = ps_pos(s21)
+                        (s23, p13) = emit_str(s22, p12, ", %rs1;\n")
+                        inr((ps_end(s23, p13), rd_ptr, boff, rstart, rlen, i + 1, prec))
+                    }
+                }
+            },
+            right(_) => match prec == 0 {
             left(_) => match i + 3 < rlen {
                 left(_) => {
                     (s0, f0) = rpool_get(st, rstart + i)
@@ -286,6 +380,7 @@ fn emit_vec_load_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Bu
                     }
                 }
             }
+        }
         },
         right(_) => inl(st)
     }
@@ -303,7 +398,72 @@ fn emit_cvt_bf16x2(st: Buf, dst_r: Bits, fhi: Bits, flo: Bits) -> Buf {
 fn emit_vec_store_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, rd_ptr, boff, rstart, rlen, i, prec) = s
     match i < rlen {
-        left(_) => match prec == 0 {
+        left(_) => match prec == 2 {
+            left(_) => match i + 3 < rlen {
+                left(_) => {
+                    (s0, pk0) = ptx_alloc_r(st)
+                    (s1, f0) = rpool_get(s0, rstart + i)
+                    (s2, f1) = rpool_get(s1, rstart + i + 1)
+                    (s3, f2) = rpool_get(s2, rstart + i + 2)
+                    (s4, f3) = rpool_get(s3, rstart + i + 3)
+                    (s5, p0) = ps_pos(s4)
+                    (s6, p1) = emit_str(s5, p0, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+                    s7 = ptx_f(ps_end(s6, p1), f1)
+                    s8 = ptx_f(ptx_cs(s7), f0)
+                    (s9, p2) = ps_pos(s8)
+                    (s10, p3) = emit_str(s9, p2, ";\n    cvt.rn.satfinite.e4m3x2.f32 %rs1, ")
+                    s11 = ptx_f(ps_end(s10, p3), f3)
+                    s12 = ptx_f(ptx_cs(s11), f2)
+                    (s13, p4) = ps_pos(s12)
+                    (s14, p5) = emit_str(s13, p4, ";\n    mov.b32 ")
+                    s15 = ptx_r(ps_end(s14, p5), pk0)
+                    (s16, p6) = ps_pos(s15)
+                    (s17, p7) = emit_str(s16, p6, ", {%rs0, %rs1};\n    st.global.u32 [")
+                    s18 = ptx_rd(ps_end(s17, p7), rd_ptr)
+                    s19 = ptx_dec(ptx_b(s18, '+'), boff + i)
+                    (s20, p8) = ps_pos(s19)
+                    (s21, p9) = emit_str(s20, p8, "], ")
+                    s22 = ptx_semi(ptx_r(ps_end(s21, p9), pk0))
+                    inr((s22, rd_ptr, boff, rstart, rlen, i + 4, prec))
+                },
+                right(_) => match i + 1 < rlen {
+                    left(_) => {
+                        (s0, f0) = rpool_get(st, rstart + i)
+                        (s1, f1) = rpool_get(s0, rstart + i + 1)
+                        (s2, p0) = ps_pos(s1)
+                        (s3, p1) = emit_str(s2, p0, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+                        s4 = ptx_f(ps_end(s3, p1), f1)
+                        s5 = ptx_f(ptx_cs(s4), f0)
+                        (s6, p2) = ps_pos(s5)
+                        (s7, p3) = emit_str(s6, p2, ";\n    st.global.b16 [")
+                        s8 = ptx_rd(ps_end(s7, p3), rd_ptr)
+                        s9 = ptx_dec(ptx_b(s8, '+'), boff + i)
+                        (s10, p4) = ps_pos(s9)
+                        (s11, p5) = emit_str(s10, p4, "], %rs0;\n")
+                        inr((ps_end(s11, p5), rd_ptr, boff, rstart, rlen, i + 2, prec))
+                    },
+                    right(_) => {
+                        (s0, pk0) = ptx_alloc_r(st)
+                        (s1, f0) = rpool_get(s0, rstart + i)
+                        (s2, p0) = ps_pos(s1)
+                        (s3, p1) = emit_str(s2, p0, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, ")
+                        s4 = ptx_f(ps_end(s3, p1), f0)
+                        s5 = ptx_f(ptx_cs(s4), f0)
+                        (s6, p2) = ps_pos(s5)
+                        (s7, p3) = emit_str(s6, p2, ";\n    cvt.u32.u16 ")
+                        s8 = ptx_r(ps_end(s7, p3), pk0)
+                        (s9, p4) = ps_pos(s8)
+                        (s10, p5) = emit_str(s9, p4, ", %rs0;\n    st.global.u8 [")
+                        s11 = ptx_rd(ps_end(s10, p5), rd_ptr)
+                        s12 = ptx_dec(ptx_b(s11, '+'), boff + i)
+                        (s13, p6) = ps_pos(s12)
+                        (s14, p7) = emit_str(s13, p6, "], ")
+                        s15 = ptx_semi(ptx_r(ps_end(s14, p7), pk0))
+                        inr((s15, rd_ptr, boff, rstart, rlen, i + 1, prec))
+                    }
+                }
+            },
+            right(_) => match prec == 0 {
             left(_) => match i + 3 < rlen {
                 left(_) => {
                     (s0, f0) = rpool_get(st, rstart + i)
@@ -418,6 +578,7 @@ fn emit_vec_store_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (B
                     }
                 }
             }
+        }
         },
         right(_) => inl(st)
     }
@@ -918,7 +1079,7 @@ fn emit_alloc_fregs_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, 
 
 fn emit_coal_chunks_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, is_store, rd_addr, c, chunks, rstart, vec, bs, prec) = s
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     match c < chunks {
         left(_) => {
             boff = c * bs * vec * eb
@@ -943,7 +1104,7 @@ fn coll_vec_width(k_loc: Bits, prec: Bits) -> Bits {
 }
 
 fn emit_coal_io(st: Buf, is_store: Bits, param_i: Bits, rd_row_off: Bits, bs: Bits, rstart: Bits, k_loc: Bits, prec: Bits) -> Buf {
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     vec = coll_vec_width(k_loc, prec)
     chunks = k_loc / vec
     (s0, rd_base) = ptx_alloc_rd(st)
@@ -985,7 +1146,7 @@ fn emit_coal_io(st: Buf, is_store: Bits, param_i: Bits, rd_row_off: Bits, bs: Bi
 
 fn coll_load_ins_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, i, nin, in0, rd_row_off, bs, k_loc, prec) = s
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     match i < nin {
         left(_) => {
             (s0, iw) = gl_get(st, in0 + i)
@@ -1496,7 +1657,7 @@ fn coll_emit_nodes_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, B
 
 fn coll_store_outs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, j, nout, out0, rd_row_off, bs, k_loc, prec) = s
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     match j < nout {
         left(_) => {
             (s0, ow) = gl_get(st, out0 + j)
@@ -1550,7 +1711,7 @@ fn coll_store_outs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> B
 }
 
 fn emit_collective_body(st: Buf, gid: Bits, len: Bits, bs: Bits, prec: Bits) -> Buf {
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     k_loc = len / bs
     vec = coll_vec_width(k_loc, prec)
     n_warps = bs / 32
@@ -1753,7 +1914,7 @@ fn sp_scan_smem_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
 }
 
 fn emit_batched_param_io(st: Buf, is_store: Bits, pidx: Bits, rstart: Bits, w: Bits, prec: Bits) -> Buf {
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     (s0, rdp) = ptx_alloc_rd(st)
     (s1, rdo) = ptx_alloc_rd(s0)
     (s2, p0) = ps_pos(s1)
@@ -1831,7 +1992,7 @@ fn sp_mov_regs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits,
 // Per-scan array metadata stored in `880000 + slot*4`: (ptr_reg, es, is_smem, extra)
 fn sp_init_arr_ptrs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, k, n, list0, steps, rev, bs, r_sbase, prec, tbl_off) = s
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     match k < n {
         left(_) => {
             (s0, w) = gl_get(st, list0 + 1 + k)
@@ -1996,7 +2157,7 @@ fn sp_store_step_ys_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, 
 
 fn sp_adv_ptrs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
     (st, k, n, tbl_off, rev, bs, prec) = s
-    eb = match prec == 1 { left(_) => 2, right(_) => 4 }
+    eb = prec_eb(prec)
     match k < n {
         left(_) => {
             tb = 880000 + (tbl_off + k) * 4

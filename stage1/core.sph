@@ -2,8 +2,8 @@
 // Sapphire Self-Hosted Compiler — Core Arena, IEEE-754 FP64, Type Pool & Lexer
 // (`stage1/core.sph`)
 // =============================================================================
-// Single Linear Arena Layout (`st: Buf` = 3,145,728 u64 words = 24 MiB mmap):
-//   word 0..31            : compiler state header
+// Single Linear Arena Layout (`st: Buf` = 4,194,304 u64 words = 32 MiB mmap):
+//   word 0..63            : compiler state header
 //     0: src_len      1: tok_cnt      2: tok_pos      3: code_len
 //     4: fn_cnt       5: patch_cnt    6: next_slot    7: var_cnt
 //     8: type_cnt     9: cur_fn      10: err_flag    11: entry_fn
@@ -11,13 +11,14 @@
 //    16: arg_sp      17: ty_sp       18: name_sp     19: imp_cnt
 //    20: imp_str_len 21: dir_len     22..31: Graph IR / Diff / PTX header
 //    47..55: rodata(47..49), inline_depth(50), var_base(51), wl(52..53), elgot_exit_sp(54), next_reg(55)
+//    56..61: TC fused residual epilogue(has_res, is_one, rd_d, f_rscale, rd_d0, rd_d1)
 //   word 1024..33791      : Type Table (4096 x 8w: kind, slots, is_lin, a, b, flat, add)
 //   word 34000..66767     : Fn Table (2048 x 16w: noff, nlen, btok, coff, nin, in0, nout, out0, isz, osz, pn0, g_id)
 //   word 67000..99767     : Fn Type Pool (32768 x 1w)
 //   word 100000..116383   : Fn Param Name Pool (8192 x 2w: off, len)
 //   word 117000..133383   : Local Var Table (2048 x 8w: off, len, ty, slot, uses)
 //   word 134000..199535   : Call Patch Table (32768 x 2w: patch_off, callee_fid)
-//   word 200000..724287   : Token Table (131072 x 4w: kind, off, len, line)
+//   word 200000..724287   : PTX Wire Freg Map (scratch during PTX codegen)
 //   word 725000..856071   : Linearity Snapshot Stack (131072 x 1w)
 //   word 860000..863999   : Multi-Return Temp Buffer (2000 x 2w: slot, ty)
 //   word 864000..879999   : Call/Tuple Arg Stack (8000 x 2w: slot, ty)
@@ -27,6 +28,7 @@
 //   word 900000..908191   : Deduplicated .rodata String Index (4096 x 2w: off, len)
 //   word 910000..912047   : Demand-Driven Reachable Fn Worklist (2048 x 1w: fid)
 //   word 912048..914095   : Elgot Continuation Exit Patch Stack (2048 x 1w: jmp_off)
+//   word 915000..932919   : GPU DAG Compiler Scratch (FUSED/WALIAS/WUSES/PROD/STAGES/WBUF)
 //   word 933000..998535   : RIP-Relative .rodata Patch Table (32768 x 2w: patch_off, ro_off)
 //   byte 7176192..7184383 : IMP_STR_BYTES (8 KiB)
 //   byte 7184384..7188479 : DIR_BYTES (4 KiB base directory prefix)
@@ -34,6 +36,7 @@
 //   byte 8388608..10485759: SRC_BYTES (2 MiB concatenated .sph source text)
 //   byte 10485760..16777215: CODE_BYTES (6 MiB x86_64 machine code OR .ptx output)
 //   word 2097152..3145727 : Graph IR / Diff / Rewrite / PTX Arena (8 MiB, demand-paged)
+//   word 3145728..4194303 : Token Table (262144 x 4w: kind, off, len, line; 8 MiB, demand-paged)
 // =============================================================================
 
 fn rd(st: Buf, idx: Bits) -> (Buf, Bits) {
@@ -448,7 +451,7 @@ fn intern_array(st: Buf, elem: Bits, len: Bits) -> (Buf, Bits) {
 
 fn add_tok(st: Buf, kind: Bits, off: Bits, len: Bits, line: Bits) -> Buf {
     (st1, tc) = load_buf(st, 1)
-    base = 200000 + tc * 4
+    base = 3145728 + tc * 4
     st2 = store_buf(st1, base, kind)
     st3 = store_buf(st2, base + 1, off)
     st4 = store_buf(st3, base + 2, len)
@@ -959,25 +962,25 @@ fn load_and_lex_root(st: Buf, in_path: Buf, in_len: Bits) -> (Buf, Buf) {
 
 fn peek_kind(st: Buf) -> (Buf, Bits) {
     (st1, p) = load_buf(st, 2)
-    rd(st1, 200000 + p * 4)
+    rd(st1, 3145728 + p * 4)
 }
 
 fn peek_at_kind(st: Buf, delta: Bits) -> (Buf, Bits) {
     (st1, p) = load_buf(st, 2)
     (st2, tc) = load_buf(st1, 1)
     idx = match p + delta < tc { left(_) => p + delta, right(_) => tc - 1 }
-    rd(st2, 200000 + idx * 4)
+    rd(st2, 3145728 + idx * 4)
 }
 
 fn peek_at_line(st: Buf, delta: Bits) -> (Buf, Bits) {
     (st1, p) = load_buf(st, 2)
     (st2, tc) = load_buf(st1, 1)
     idx = match p + delta < tc { left(_) => p + delta, right(_) => tc - 1 }
-    rd(st2, 200000 + idx * 4 + 3)
+    rd(st2, 3145728 + idx * 4 + 3)
 }
 
 fn tok_info(st: Buf, idx: Bits) -> (Buf, Bits, Bits, Bits) {
-    base = 200000 + idx * 4
+    base = 3145728 + idx * 4
     (st1, k) = load_buf(st, base)
     (st2, off) = load_buf(st1, base + 1)
     (st3, len) = load_buf(st2, base + 2)

@@ -189,14 +189,25 @@ pub fn assemblePtx(
         else => return error.PtxasFailed,
     }
 
-    const zero_spills = std.mem.indexOf(u8, run.stderr, "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads") != null;
+    var spill_lines: usize = 0;
+    var zero_spills = true;
     var regs: u32 = 0;
-    if (std.mem.indexOf(u8, run.stderr, "Used ")) |pos| {
-        const rest = run.stderr[pos + 5 ..];
-        var end: usize = 0;
-        while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
-        if (end > 0) regs = std.fmt.parseInt(u32, rest[0..end], 10) catch 0;
+    var lines = std.mem.splitScalar(u8, run.stderr, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, "bytes stack frame") != null) {
+            spill_lines += 1;
+            if (std.mem.indexOf(u8, line, "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads") == null) {
+                zero_spills = false;
+            }
+        }
+        if (std.mem.indexOf(u8, line, "Used ")) |pos| {
+            const rest = line[pos + 5 ..];
+            var end: usize = 0;
+            while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') : (end += 1) {}
+            if (end > 0) regs = @max(regs, std.fmt.parseInt(u32, rest[0..end], 10) catch 0);
+        }
     }
+    if (spill_lines == 0) zero_spills = false;
 
     const cubin = try std.Io.Dir.cwd().readFileAlloc(io, cubin_path, gpa, .limited(16 * 1024 * 1024));
     return .{ .cubin = cubin, .regs = regs, .zero_spills = zero_spills };

@@ -766,7 +766,7 @@ fn d_parse_primary(st: Buf, gid: Bits) -> (Buf, Bits) {
                                     (st2, ti) = expect_tok(st1, 1)
                                     (st3, _, off, len) = tok_info(st2, ti)
                                     (st4, nk) = peek_kind(st3)
-                                    (st5, tline) = load_buf(st4, 200000 + ti * 4 + 3)
+                                    (st5, tline) = load_buf(st4, 3145728 + ti * 4 + 3)
                                     (st6, nline) = peek_at_line(st5, 0)
                                     is_call = match nk == 20 {
                                         left(_) => match tline == nline { left(_) => 1, right(_) => 0 },
