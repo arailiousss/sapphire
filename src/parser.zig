@@ -1,0 +1,914 @@
+//! Bijective `.sph` Surface Syntax Lexer, Parser & Direct Categorical Graph Lowerer.
+//!
+//! Maps clean mathematical equations 1-to-1 into Sapphire's irreducible `Graph` IR
+//! over the triangle `D ↪ C ⇄ L`:
+//!   - Types: `0`, `1`, `R`, `Bits`, `Bool` (`1 | 1`), `Quat` (`R[4]`), `GpuStream`/`VramArena`/`File`/`Allocator` (`Cap`),
+//!            `(A, B)` (`⊗`), `A | B` (`⊕`), `T[N]` (`T^N`), `A -o B` (`⊸`), `!A` (Benton `!`), `A => B` (`!A -o B`).
+//!   - Wiring: single-assignment wire bindings (`x = e`, `(a, b) = e`), user `fn` calls (`inlineGraph`),
+//!             `match c { left(x) => e1, right(y) => e2 }` (`⊕`), `loop(step, s0)` (`Tr_⊕`), `scan(step, h0, xs)` (`Tr_⊗`).
+//!   - Zero function-coloring keywords: D/C/L capabilities & linearity are verified by `Graph.validate()`.
+
+const std = @import("std");
+const types = @import("types.zig");
+const graph_mod = @import("graph.zig");
+const TypeId = types.TypeId;
+const TypePool = types.TypePool;
+const Graph = graph_mod.Graph;
+const Wire = graph_mod.Wire;
+
+pub const ParseError = error{
+    UnexpectedChar,
+    UnexpectedToken,
+    ExpectedIdent,
+    ExpectedType,
+    ExpectedNumber,
+    DuplicateBinding,
+    UnknownIdent,
+    UnknownFunction,
+    ArityMismatch,
+    TypeMismatch,
+    AmbiguousSumType,
+    OutOfMemory,
+} || graph_mod.ValidateError;
+
+pub const TokenKind = enum {
+    eof,
+    ident,
+    int_lit,
+    float_lit,
+    kw_fn,
+    kw_match,
+    kw_left,
+    kw_right,
+    kw_scan,
+    kw_loop,
+    kw_inl,
+    kw_inr,
+    lparen,
+    rparen,
+    lbracket,
+    rbracket,
+    lbrace,
+    rbrace,
+    comma,
+    colon,
+    eq,
+    arrow, // ->
+    fat_arrow, // =>
+    lin_arrow, // -o
+    pipe, // |
+    bang, // !
+    plus,
+    minus,
+    star,
+    slash,
+    lt,
+};
+
+pub const Token = struct {
+    kind: TokenKind,
+    text: []const u8,
+    line: u32,
+};
+
+pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
+    var out: std.ArrayList(Token) = .empty;
+    errdefer out.deinit(gpa);
+
+    var i: usize = 0;
+    var line: u32 = 1;
+    while (i < src.len) {
+        const c = src[i];
+        if (c == ' ' or c == '\t' or c == '\r' or c == ';') {
+            i += 1;
+            continue;
+        }
+        if (c == '\n') {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        if (c == '-' and i + 1 < src.len and src[i + 1] == '>') {
+            try out.append(gpa, .{ .kind = .arrow, .text = src[i .. i + 2], .line = line });
+            i += 2;
+            continue;
+        }
+        if (c == '-' and i + 1 < src.len and src[i + 1] == 'o' and (i + 2 >= src.len or !isIdentCont(src[i + 2]))) {
+            try out.append(gpa, .{ .kind = .lin_arrow, .text = src[i .. i + 2], .line = line });
+            i += 2;
+            continue;
+        }
+        if (c == '=' and i + 1 < src.len and src[i + 1] == '>') {
+            try out.append(gpa, .{ .kind = .fat_arrow, .text = src[i .. i + 2], .line = line });
+            i += 2;
+            continue;
+        }
+        const single: ?TokenKind = switch (c) {
+            '(' => .lparen,
+            ')' => .rparen,
+            '[' => .lbracket,
+            ']' => .rbracket,
+            '{' => .lbrace,
+            '}' => .rbrace,
+            ',' => .comma,
+            ':' => .colon,
+            '=' => .eq,
+            '|' => .pipe,
+            '!' => .bang,
+            '+' => .plus,
+            '-' => .minus,
+            '*' => .star,
+            '/' => .slash,
+            '<' => .lt,
+            else => null,
+        };
+        if (single) |k| {
+            try out.append(gpa, .{ .kind = k, .text = src[i .. i + 1], .line = line });
+            i += 1;
+            continue;
+        }
+        if (c >= '0' and c <= '9') {
+            const start = i;
+            var is_float = false;
+            while (i < src.len and src[i] >= '0' and src[i] <= '9') : (i += 1) {}
+            if (i < src.len and src[i] == '.' and i + 1 < src.len and src[i + 1] >= '0' and src[i + 1] <= '9') {
+                is_float = true;
+                i += 1;
+                while (i < src.len and src[i] >= '0' and src[i] <= '9') : (i += 1) {}
+            }
+            if (i < src.len and (src[i] == 'e' or src[i] == 'E')) {
+                is_float = true;
+                i += 1;
+                if (i < src.len and (src[i] == '+' or src[i] == '-')) i += 1;
+                while (i < src.len and src[i] >= '0' and src[i] <= '9') : (i += 1) {}
+            }
+            try out.append(gpa, .{ .kind = if (is_float) .float_lit else .int_lit, .text = src[start..i], .line = line });
+            continue;
+        }
+        if (isIdentStart(c)) {
+            const start = i;
+            while (i < src.len and isIdentCont(src[i])) : (i += 1) {}
+            const txt = src[start..i];
+            const kind: TokenKind = if (std.mem.eql(u8, txt, "fn"))
+                .kw_fn
+            else if (std.mem.eql(u8, txt, "match"))
+                .kw_match
+            else if (std.mem.eql(u8, txt, "left"))
+                .kw_left
+            else if (std.mem.eql(u8, txt, "right"))
+                .kw_right
+            else if (std.mem.eql(u8, txt, "scan"))
+                .kw_scan
+            else if (std.mem.eql(u8, txt, "loop"))
+                .kw_loop
+            else if (std.mem.eql(u8, txt, "inl"))
+                .kw_inl
+            else if (std.mem.eql(u8, txt, "inr"))
+                .kw_inr
+            else
+                .ident;
+            try out.append(gpa, .{ .kind = kind, .text = txt, .line = line });
+            continue;
+        }
+        return error.UnexpectedChar;
+    }
+    try out.append(gpa, .{ .kind = .eof, .text = "", .line = line });
+    return out.toOwnedSlice(gpa);
+}
+
+fn isIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+}
+
+fn isIdentCont(c: u8) bool {
+    return isIdentStart(c) or (c >= '0' and c <= '9');
+}
+
+pub const FnEntry = struct {
+    name: []const u8,
+    graph: Graph,
+};
+
+pub const Module = struct {
+    fns: std.ArrayList(FnEntry) = .empty,
+
+    pub fn deinit(self: *Module, gpa: std.mem.Allocator) void {
+        for (self.fns.items) |*f| {
+            gpa.free(f.name);
+            f.graph.deinit(gpa);
+        }
+        self.fns.deinit(gpa);
+    }
+
+    pub fn getFn(self: *const Module, name: []const u8) ?*const Graph {
+        for (self.fns.items) |*f| {
+            if (std.mem.eql(u8, f.name, name)) return &f.graph;
+        }
+        return null;
+    }
+};
+
+const Binding = struct {
+    name: []const u8,
+    wire: Wire,
+};
+
+const Parser = struct {
+    gpa: std.mem.Allocator,
+    tp: *TypePool,
+    mod: *Module,
+    toks: []const Token,
+    pos: usize = 0,
+
+    fn peek(self: *const Parser) Token {
+        return self.toks[self.pos];
+    }
+
+    fn peekAt(self: *const Parser, off: usize) Token {
+        const idx = self.pos + off;
+        return if (idx < self.toks.len) self.toks[idx] else self.toks[self.toks.len - 1];
+    }
+
+    fn advance(self: *Parser) Token {
+        const t = self.toks[self.pos];
+        if (self.pos + 1 < self.toks.len) self.pos += 1;
+        return t;
+    }
+
+    fn expect(self: *Parser, kind: TokenKind) ParseError!Token {
+        const t = self.peek();
+        if (t.kind != kind) return error.UnexpectedToken;
+        return self.advance();
+    }
+
+    fn parseType(self: *Parser) ParseError!TypeId {
+        const lhs = try self.parseSumType();
+        if (self.peek().kind == .lin_arrow) {
+            _ = self.advance();
+            const rhs = try self.parseType();
+            return self.tp.linFn(self.gpa, lhs, rhs);
+        }
+        if (self.peek().kind == .fat_arrow) {
+            _ = self.advance();
+            const rhs = try self.parseType();
+            return self.tp.fnType(self.gpa, lhs, rhs);
+        }
+        return lhs;
+    }
+
+    fn parseSumType(self: *Parser) ParseError!TypeId {
+        const lhs = try self.parsePostfixType();
+        if (self.peek().kind == .pipe) {
+            _ = self.advance();
+            const rhs = try self.parseSumType();
+            return self.tp.sum(self.gpa, lhs, rhs);
+        }
+        return lhs;
+    }
+
+    fn parsePostfixType(self: *Parser) ParseError!TypeId {
+        var ty = try self.parseAtomType();
+        while (self.peek().kind == .lbracket) {
+            _ = self.advance();
+            const ntok = try self.expect(.int_lit);
+            const len = std.fmt.parseInt(u32, ntok.text, 10) catch return error.ExpectedNumber;
+            _ = try self.expect(.rbracket);
+            ty = try self.tp.array(self.gpa, ty, len);
+        }
+        return ty;
+    }
+
+    fn parseAtomType(self: *Parser) ParseError!TypeId {
+        const t = self.peek();
+        switch (t.kind) {
+            .bang => {
+                _ = self.advance();
+                return self.tp.bang(self.gpa, try self.parsePostfixType());
+            },
+            .int_lit => {
+                _ = self.advance();
+                if (std.mem.eql(u8, t.text, "0")) return TypePool.ZERO;
+                if (std.mem.eql(u8, t.text, "1")) return TypePool.UNIT;
+                return error.ExpectedType;
+            },
+            .ident => {
+                _ = self.advance();
+                if (std.mem.eql(u8, t.text, "R")) return TypePool.REAL;
+                if (std.mem.eql(u8, t.text, "Bits")) return TypePool.BITS;
+                if (std.mem.eql(u8, t.text, "Bool")) return self.tp.boolType(self.gpa);
+                if (std.mem.eql(u8, t.text, "Quat")) return self.tp.quatType(self.gpa);
+                if (std.mem.eql(u8, t.text, "GpuStream")) return self.tp.cap(self.gpa, .gpu_stream);
+                if (std.mem.eql(u8, t.text, "VramArena")) return self.tp.cap(self.gpa, .vram_arena);
+                if (std.mem.eql(u8, t.text, "File")) return self.tp.cap(self.gpa, .file);
+                if (std.mem.eql(u8, t.text, "Allocator")) return self.tp.cap(self.gpa, .allocator);
+                return error.ExpectedType;
+            },
+            .lparen => {
+                _ = self.advance();
+                if (self.peek().kind == .rparen) {
+                    _ = self.advance();
+                    return TypePool.UNIT;
+                }
+                var elems: std.ArrayList(TypeId) = .empty;
+                defer elems.deinit(self.gpa);
+                try elems.append(self.gpa, try self.parseType());
+                while (self.peek().kind == .comma) {
+                    _ = self.advance();
+                    try elems.append(self.gpa, try self.parseType());
+                }
+                _ = try self.expect(.rparen);
+                var acc = elems.items[elems.items.len - 1];
+                var k = elems.items.len - 1;
+                while (k > 0) {
+                    k -= 1;
+                    acc = try self.tp.tensor(self.gpa, elems.items[k], acc);
+                }
+                return acc;
+            },
+            else => return error.ExpectedType,
+        }
+    }
+
+    fn parseFn(self: *Parser) ParseError!void {
+        _ = try self.expect(.kw_fn);
+        const name_tok = try self.expect(.ident);
+        _ = try self.expect(.lparen);
+
+        var g = Graph{};
+        errdefer g.deinit(self.gpa);
+        var env: std.ArrayList(Binding) = .empty;
+        defer env.deinit(self.gpa);
+
+        if (self.peek().kind != .rparen) {
+            while (true) {
+                const pn = try self.expect(.ident);
+                _ = try self.expect(.colon);
+                const pt = try self.parseType();
+                const pw = try g.addInput(self.gpa, pt);
+                try addBinding(&env, self.gpa, pn.text, pw);
+                if (self.peek().kind != .comma) break;
+                _ = self.advance();
+            }
+        }
+        _ = try self.expect(.rparen);
+        _ = try self.expect(.arrow);
+
+        var ret_tys: std.ArrayList(TypeId) = .empty;
+        defer ret_tys.deinit(self.gpa);
+        try ret_tys.append(self.gpa, try self.parseType());
+        while (self.peek().kind == .comma) {
+            _ = self.advance();
+            try ret_tys.append(self.gpa, try self.parseType());
+        }
+
+        _ = try self.expect(.lbrace);
+        const out_ws = try self.parseBlock(&g, &env, ret_tys.items);
+        defer self.gpa.free(out_ws);
+        _ = try self.expect(.rbrace);
+
+        if (out_ws.len != ret_tys.items.len) return error.ArityMismatch;
+        for (out_ws, 0..) |ow, i| {
+            if (g.wires.items[ow] != ret_tys.items[i]) return error.TypeMismatch;
+            try g.addOutput(self.gpa, ow);
+        }
+
+        const name_copy = try self.gpa.dupe(u8, name_tok.text);
+        errdefer self.gpa.free(name_copy);
+        try self.mod.fns.append(self.gpa, .{ .name = name_copy, .graph = g });
+    }
+
+    fn isBindingStmt(self: *const Parser) bool {
+        if (self.peek().kind == .ident and self.peekAt(1).kind == .eq) return true;
+        if (self.peek().kind == .lparen) {
+            var k: usize = 1;
+            while (true) {
+                const tk = self.peekAt(k);
+                if (tk.kind == .eof) return false;
+                if (tk.kind == .rparen) return self.peekAt(k + 1).kind == .eq;
+                if (tk.kind != .ident and tk.kind != .comma) return false;
+                k += 1;
+            }
+        }
+        return false;
+    }
+
+    fn parseBlock(self: *Parser, g: *Graph, env: *std.ArrayList(Binding), expected_outs: []const TypeId) ParseError![]Wire {
+        while (self.isBindingStmt()) {
+            if (self.peek().kind == .ident) {
+                const nm = self.advance().text;
+                _ = try self.expect(.eq);
+                const ws = try self.parseExprMulti(g, env, null);
+                defer self.gpa.free(ws);
+                if (ws.len != 1) return error.ArityMismatch;
+                if (!std.mem.eql(u8, nm, "_")) try addBinding(env, self.gpa, nm, ws[0]);
+            } else {
+                _ = try self.expect(.lparen);
+                var names: std.ArrayList([]const u8) = .empty;
+                defer names.deinit(self.gpa);
+                try names.append(self.gpa, (try self.expect(.ident)).text);
+                while (self.peek().kind == .comma) {
+                    _ = self.advance();
+                    try names.append(self.gpa, (try self.expect(.ident)).text);
+                }
+                _ = try self.expect(.rparen);
+                _ = try self.expect(.eq);
+                const ws = try self.parseExprMulti(g, env, null);
+                defer self.gpa.free(ws);
+
+                if (ws.len == names.items.len) {
+                    for (names.items, 0..) |nm, k| {
+                        if (!std.mem.eql(u8, nm, "_")) try addBinding(env, self.gpa, nm, ws[k]);
+                    }
+                } else if (ws.len == 1) {
+                    const src_w = ws[0];
+                    const sty = self.tp.get(g.wires.items[src_w]);
+                    switch (sty) {
+                        .array => |a| {
+                            if (a.len != names.items.len) return error.ArityMismatch;
+                            const elem_tys = try self.gpa.alloc(TypeId, a.len);
+                            defer self.gpa.free(elem_tys);
+                            @memset(elem_tys, a.elem);
+                            const unpacked = try self.gpa.dupe(Wire, try g.emitMulti(self.gpa, .{ .unpack_array = a.len }, &.{src_w}, elem_tys));
+                            defer self.gpa.free(unpacked);
+                            for (names.items, 0..) |nm, k| {
+                                if (!std.mem.eql(u8, nm, "_")) try addBinding(env, self.gpa, nm, unpacked[k]);
+                            }
+                        },
+                        .tensor => {
+                            var cur_w = src_w;
+                            for (names.items, 0..) |nm, k| {
+                                if (k + 1 == names.items.len) {
+                                    if (!std.mem.eql(u8, nm, "_")) try addBinding(env, self.gpa, nm, cur_w);
+                                } else {
+                                    const pt = self.tp.get(g.wires.items[cur_w]);
+                                    if (pt != .tensor) return error.TypeMismatch;
+                                    const up = try g.emitMulti(self.gpa, .unpack, &.{cur_w}, &.{ pt.tensor.a, pt.tensor.b });
+                                    const a_w = up[0];
+                                    cur_w = up[1];
+                                    if (!std.mem.eql(u8, nm, "_")) try addBinding(env, self.gpa, nm, a_w);
+                                }
+                            }
+                        },
+                        else => return error.TypeMismatch,
+                    }
+                } else return error.ArityMismatch;
+            }
+        }
+
+        // Final return expression(s): either one multi-output expr (`scan`/`call`) or comma-separated wires.
+        const exp0: ?TypeId = if (expected_outs.len > 0) expected_outs[0] else null;
+        const first = try self.parseExprMulti(g, env, exp0);
+        if (self.peek().kind != .comma) return first;
+
+        var res: std.ArrayList(Wire) = .empty;
+        errdefer res.deinit(self.gpa);
+        try res.appendSlice(self.gpa, first);
+        self.gpa.free(first);
+        while (self.peek().kind == .comma) {
+            _ = self.advance();
+            const exp_k: ?TypeId = if (res.items.len < expected_outs.len) expected_outs[res.items.len] else null;
+            const next = try self.parseExprMulti(g, env, exp_k);
+            defer self.gpa.free(next);
+            try res.appendSlice(self.gpa, next);
+        }
+        return res.toOwnedSlice(self.gpa);
+    }
+
+    fn parseExprMulti(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError![]Wire {
+        // Multi-output forms: `scan(...)` or multi-output user `fn(...)` call at top of expr.
+        if (self.peek().kind == .kw_scan) {
+            _ = self.advance();
+            _ = try self.expect(.lparen);
+            const fn_tok = try self.expect(.ident);
+            _ = try self.expect(.comma);
+            const init_w = try self.parseExprSingle(g, env, null);
+            _ = try self.expect(.comma);
+            const xs_w = try self.parseExprSingle(g, env, null);
+            _ = try self.expect(.rparen);
+
+            const step_g = self.mod.getFn(fn_tok.text) orelse return error.UnknownFunction;
+            if (step_g.inputs.items.len != 2 or step_g.outputs.items.len != 2) return error.ArityMismatch;
+            const xs_ty = self.tp.get(g.wires.items[xs_w]);
+            if (xs_ty != .array) return error.TypeMismatch;
+            const s_ty = g.wires.items[init_w];
+            const y_elem_ty = step_g.wires.items[step_g.outputs.items[1]];
+            const ys_ty = try self.tp.array(self.gpa, y_elem_ty, xs_ty.array.len);
+            const sg_id = try g.addSubGraph(self.gpa, try step_g.clone(self.gpa));
+            const outs = try g.emitMulti(self.gpa, .{ .scan = .{ .step = sg_id, .steps = xs_ty.array.len } }, &.{ init_w, xs_w }, &.{ s_ty, ys_ty });
+            return self.gpa.dupe(Wire, outs);
+        }
+        if (self.peek().kind == .ident and self.peekAt(1).kind == .lparen and self.peekAt(1).line == self.peek().line) {
+            if (self.mod.getFn(self.peek().text)) |callee| {
+                if (callee.outputs.items.len > 1) {
+                    _ = self.advance();
+                    _ = try self.expect(.lparen);
+                    var args: std.ArrayList(Wire) = .empty;
+                    defer args.deinit(self.gpa);
+                    if (self.peek().kind != .rparen) {
+                        while (true) {
+                            try args.append(self.gpa, try self.parseExprSingle(g, env, null));
+                            if (self.peek().kind != .comma) break;
+                            _ = self.advance();
+                        }
+                    }
+                    _ = try self.expect(.rparen);
+                    if (args.items.len != callee.inputs.items.len) return error.ArityMismatch;
+                    return g.inlineGraph(self.gpa, callee, args.items);
+                }
+            }
+        }
+        const w = try self.parseExprSingle(g, env, expected_ty);
+        return self.gpa.dupe(Wire, &.{w});
+    }
+
+    fn parseExprSingle(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        return self.parseCmp(g, env, expected_ty);
+    }
+
+    fn parseCmp(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        const lhs = try self.parseAdd(g, env, expected_ty);
+        if (self.peek().kind == .lt) {
+            _ = self.advance();
+            const rhs = try self.parseAdd(g, env, null);
+            const bt = try self.tp.boolType(self.gpa);
+            if (g.wires.items[lhs] == TypePool.REAL and g.wires.items[rhs] == TypePool.REAL) {
+                return g.emit(self.gpa, .lt_real, &.{ lhs, rhs }, bt);
+            } else if (g.wires.items[lhs] == TypePool.BITS and g.wires.items[rhs] == TypePool.BITS) {
+                return g.emit(self.gpa, .lt_bits, &.{ lhs, rhs }, bt);
+            }
+            return error.TypeMismatch;
+        }
+        return lhs;
+    }
+
+    fn parseAdd(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        var lhs = try self.parseMul(g, env, expected_ty);
+        while (self.peek().kind == .plus or self.peek().kind == .minus) {
+            const is_sub = self.advance().kind == .minus;
+            const rhs = try self.parseMul(g, env, null);
+            const lt = g.wires.items[lhs];
+            if (lt != g.wires.items[rhs]) return error.TypeMismatch;
+            if (lt == TypePool.REAL) {
+                if (is_sub) {
+                    const m1 = try g.emit(self.gpa, .{ .const_real = -1.0 }, &.{}, TypePool.REAL);
+                    const nr = try g.emit(self.gpa, .mul, &.{ m1, rhs }, TypePool.REAL);
+                    lhs = try g.emit(self.gpa, .add, &.{ lhs, nr }, TypePool.REAL);
+                } else {
+                    lhs = try g.emit(self.gpa, .add, &.{ lhs, rhs }, TypePool.REAL);
+                }
+            } else if (lt == TypePool.BITS and !is_sub) {
+                lhs = try g.emit(self.gpa, .iadd, &.{ lhs, rhs }, TypePool.BITS);
+            } else return error.TypeMismatch;
+        }
+        return lhs;
+    }
+
+    fn parseMul(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        var lhs = try self.parseUnary(g, env, expected_ty);
+        while (self.peek().kind == .star or self.peek().kind == .slash) {
+            const is_div = self.advance().kind == .slash;
+            const rhs = try self.parseUnary(g, env, null);
+            const lt = g.wires.items[lhs];
+            if (lt != g.wires.items[rhs]) return error.TypeMismatch;
+            if (lt == TypePool.REAL) {
+                if (is_div) {
+                    const inv = try g.emit(self.gpa, .rcp, &.{rhs}, TypePool.REAL);
+                    lhs = try g.emit(self.gpa, .mul, &.{ lhs, inv }, TypePool.REAL);
+                } else {
+                    lhs = try g.emit(self.gpa, .mul, &.{ lhs, rhs }, TypePool.REAL);
+                }
+            } else if (lt == TypePool.BITS) {
+                lhs = try g.emit(self.gpa, if (is_div) .idiv else .imul, &.{ lhs, rhs }, TypePool.BITS);
+            } else return error.TypeMismatch;
+        }
+        return lhs;
+    }
+
+    fn parseUnary(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        if (self.peek().kind == .minus) {
+            _ = self.advance();
+            if (self.peek().kind == .float_lit) {
+                const tok = self.advance();
+                const val = std.fmt.parseFloat(f64, tok.text) catch return error.ExpectedNumber;
+                return g.emit(self.gpa, .{ .const_real = -val }, &.{}, TypePool.REAL);
+            }
+            const x = try self.parseUnary(g, env, null);
+            if (g.wires.items[x] != TypePool.REAL) return error.TypeMismatch;
+            const m1 = try g.emit(self.gpa, .{ .const_real = -1.0 }, &.{}, TypePool.REAL);
+            return g.emit(self.gpa, .mul, &.{ m1, x }, TypePool.REAL);
+        }
+        return self.parsePrimary(g, env, expected_ty);
+    }
+
+    fn parsePrimary(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        const t = self.peek();
+        switch (t.kind) {
+            .float_lit => {
+                _ = self.advance();
+                const val = std.fmt.parseFloat(f64, t.text) catch return error.ExpectedNumber;
+                return g.emit(self.gpa, .{ .const_real = val }, &.{}, TypePool.REAL);
+            },
+            .int_lit => {
+                _ = self.advance();
+                const val = std.fmt.parseInt(u64, t.text, 10) catch return error.ExpectedNumber;
+                return g.emit(self.gpa, .{ .const_bits = val }, &.{}, TypePool.BITS);
+            },
+            .kw_inl, .kw_inr => {
+                const is_left = self.advance().kind == .kw_inl;
+                var other_ty: ?TypeId = null;
+                if (self.peek().kind == .lbracket) {
+                    _ = self.advance();
+                    other_ty = try self.parseType();
+                    _ = try self.expect(.rbracket);
+                }
+                _ = try self.expect(.lparen);
+                const payload_exp: ?TypeId = if (expected_ty) |et| blk: {
+                    const st = self.tp.get(et);
+                    break :blk if (st == .sum) (if (is_left) st.sum.a else st.sum.b) else null;
+                } else null;
+                const val_w = try self.parseExprSingle(g, env, payload_exp);
+                _ = try self.expect(.rparen);
+
+                const sum_ty: TypeId = if (other_ty) |ot|
+                    if (is_left) try self.tp.sum(self.gpa, g.wires.items[val_w], ot) else try self.tp.sum(self.gpa, ot, g.wires.items[val_w])
+                else if (expected_ty) |et| blk: {
+                    const st = self.tp.get(et);
+                    if (st != .sum) return error.TypeMismatch;
+                    break :blk et;
+                } else return error.AmbiguousSumType;
+
+                const st = self.tp.get(sum_ty).sum;
+                if (g.wires.items[val_w] != (if (is_left) st.a else st.b)) return error.TypeMismatch;
+                return g.emit(self.gpa, if (is_left) .{ .inl = st.b } else .{ .inr = st.a }, &.{val_w}, sum_ty);
+            },
+            .kw_loop => {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const fn_tok = try self.expect(.ident);
+                _ = try self.expect(.comma);
+                const init_w = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+
+                const step_g = self.mod.getFn(fn_tok.text) orelse return error.UnknownFunction;
+                if (step_g.inputs.items.len != 1 or step_g.outputs.items.len != 1) return error.ArityMismatch;
+                const step_out = self.tp.get(step_g.wires.items[step_g.outputs.items[0]]);
+                if (step_out != .sum) return error.TypeMismatch;
+                const sg_id = try g.addSubGraph(self.gpa, try step_g.clone(self.gpa));
+                return g.emit(self.gpa, .{ .loop_sum = .{ .step = sg_id } }, &.{init_w}, step_out.sum.a);
+            },
+            .kw_match => return self.parseMatch(g, env, expected_ty),
+            .lbracket => {
+                _ = self.advance();
+                var elems: std.ArrayList(Wire) = .empty;
+                defer elems.deinit(self.gpa);
+                if (self.peek().kind != .rbracket) {
+                    while (true) {
+                        try elems.append(self.gpa, try self.parseExprSingle(g, env, null));
+                        if (self.peek().kind != .comma) break;
+                        _ = self.advance();
+                    }
+                }
+                _ = try self.expect(.rbracket);
+                if (elems.items.len == 0) return error.ArityMismatch;
+                const elem_ty = g.wires.items[elems.items[0]];
+                const arr_ty = try self.tp.array(self.gpa, elem_ty, @intCast(elems.items.len));
+                return g.emit(self.gpa, .{ .pack_array = @intCast(elems.items.len) }, elems.items, arr_ty);
+            },
+            .lparen => {
+                _ = self.advance();
+                if (self.peek().kind == .rparen) {
+                    _ = self.advance();
+                    return g.emit(self.gpa, .const_unit, &.{}, TypePool.UNIT);
+                }
+                var elems: std.ArrayList(Wire) = .empty;
+                defer elems.deinit(self.gpa);
+                try elems.append(self.gpa, try self.parseExprSingle(g, env, null));
+                while (self.peek().kind == .comma) {
+                    _ = self.advance();
+                    try elems.append(self.gpa, try self.parseExprSingle(g, env, null));
+                }
+                _ = try self.expect(.rparen);
+                if (elems.items.len == 1) return elems.items[0];
+                var acc = elems.items[elems.items.len - 1];
+                var k = elems.items.len - 1;
+                while (k > 0) {
+                    k -= 1;
+                    const pt = try self.tp.tensor(self.gpa, g.wires.items[elems.items[k]], g.wires.items[acc]);
+                    acc = try g.emit(self.gpa, .pair, &.{ elems.items[k], acc }, pt);
+                }
+                return acc;
+            },
+            .ident => {
+                const tok = self.advance();
+                if (self.peek().kind == .lparen and self.peek().line == tok.line) {
+                    return self.parseCall(g, env, tok.text);
+                }
+                return lookupBinding(env, tok.text) orelse error.UnknownIdent;
+            },
+            else => return error.UnexpectedToken,
+        }
+    }
+
+    fn parseMatch(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        _ = try self.expect(.kw_match);
+        const cond_w = try self.parseExprSingle(g, env, null);
+        const sum_t = self.tp.get(g.wires.items[cond_w]);
+        if (sum_t != .sum) return error.TypeMismatch;
+
+        _ = try self.expect(.lbrace);
+        // Pre-scan the match body tokens to capture ONLY referenced outer env bindings (linear-safe!).
+        var cap_binds: std.ArrayList(Binding) = .empty;
+        defer cap_binds.deinit(self.gpa);
+        {
+            var depth: usize = 1;
+            var k: usize = self.pos;
+            while (k < self.toks.len and depth > 0) : (k += 1) {
+                switch (self.toks[k].kind) {
+                    .lbrace => depth += 1,
+                    .rbrace => depth -= 1,
+                    .ident => {
+                        const is_arm_pat = k >= 2 and self.toks[k - 1].kind == .lparen and
+                            (self.toks[k - 2].kind == .kw_left or self.toks[k - 2].kind == .kw_right);
+                        const is_call = k + 1 < self.toks.len and self.toks[k + 1].kind == .lparen;
+                        if (!is_arm_pat and !is_call) {
+                            if (lookupBinding(env, self.toks[k].text)) |ow| {
+                                if (lookupBinding(&cap_binds, self.toks[k].text) == null) {
+                                    try cap_binds.append(self.gpa, .{ .name = self.toks[k].text, .wire = ow });
+                                }
+                            }
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+
+        // Parse `left(x) => expr` and `right(y) => expr`
+        var lg = Graph{};
+        errdefer lg.deinit(self.gpa);
+        var rg = Graph{};
+        errdefer rg.deinit(self.gpa);
+
+        _ = try self.expect(.kw_left);
+        _ = try self.expect(.lparen);
+        const l_name = (try self.expect(.ident)).text;
+        _ = try self.expect(.rparen);
+        _ = try self.expect(.fat_arrow);
+        const l_out = try self.parseBranchArm(&lg, sum_t.sum.a, l_name, g, cap_binds.items, expected_ty);
+        _ = try self.expect(.comma);
+
+        _ = try self.expect(.kw_right);
+        _ = try self.expect(.lparen);
+        const r_name = (try self.expect(.ident)).text;
+        _ = try self.expect(.rparen);
+        _ = try self.expect(.fat_arrow);
+        const r_out = try self.parseBranchArm(&rg, sum_t.sum.b, r_name, g, cap_binds.items, expected_ty orelse lg.wires.items[l_out]);
+        _ = try self.expect(.rbrace);
+
+        const out_ty = lg.wires.items[l_out];
+        if (rg.wires.items[r_out] != out_ty) return error.TypeMismatch;
+
+        const l_id = try g.addSubGraph(self.gpa, lg);
+        const r_id = try g.addSubGraph(self.gpa, rg);
+        var br_ins: std.ArrayList(Wire) = .empty;
+        defer br_ins.deinit(self.gpa);
+        try br_ins.append(self.gpa, cond_w);
+        for (cap_binds.items) |cb| try br_ins.append(self.gpa, cb.wire);
+        return g.emit(self.gpa, .{ .branch = .{ .left = l_id, .right = r_id } }, br_ins.items, out_ty);
+    }
+
+    fn parseBranchArm(
+        self: *Parser,
+        arm_g: *Graph,
+        payload_ty: TypeId,
+        payload_name: []const u8,
+        outer_g: *const Graph,
+        cap_binds: []const Binding,
+        expected_ty: ?TypeId,
+    ) ParseError!Wire {
+        var arm_env: std.ArrayList(Binding) = .empty;
+        defer arm_env.deinit(self.gpa);
+        const pw = try arm_g.addInput(self.gpa, payload_ty);
+        if (!std.mem.eql(u8, payload_name, "_")) try addBinding(&arm_env, self.gpa, payload_name, pw);
+        for (cap_binds) |cb| {
+            const cw = try arm_g.addInput(self.gpa, outer_g.wires.items[cb.wire]);
+            if (!std.mem.eql(u8, cb.name, payload_name)) try addBinding(&arm_env, self.gpa, cb.name, cw);
+        }
+        const ow = if (self.peek().kind == .lbrace) blk: {
+            _ = self.advance();
+            const exp_buf = [1]TypeId{expected_ty orelse TypePool.UNIT};
+            const exp_slice: []const TypeId = if (expected_ty != null) &exp_buf else &.{};
+            const ws = try self.parseBlock(arm_g, &arm_env, exp_slice);
+            defer self.gpa.free(ws);
+            _ = try self.expect(.rbrace);
+            if (ws.len != 1) return error.ArityMismatch;
+            break :blk ws[0];
+        } else try self.parseExprSingle(arm_g, &arm_env, expected_ty);
+        try arm_g.addOutput(self.gpa, ow);
+        return ow;
+    }
+
+    fn parseCall(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), name: []const u8) ParseError!Wire {
+        _ = try self.expect(.lparen);
+        var args: std.ArrayList(Wire) = .empty;
+        defer args.deinit(self.gpa);
+        if (self.peek().kind != .rparen) {
+            while (true) {
+                try args.append(self.gpa, try self.parseExprSingle(g, env, null));
+                if (self.peek().kind != .comma) break;
+                _ = self.advance();
+            }
+        }
+        _ = try self.expect(.rparen);
+        const a = args.items;
+
+        if (std.mem.eql(u8, name, "rcp")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .rcp, a, TypePool.REAL);
+        } else if (std.mem.eql(u8, name, "rsqrt")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .rsqrt, a, TypePool.REAL);
+        } else if (std.mem.eql(u8, name, "exp2")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .exp2, a, TypePool.REAL);
+        } else if (std.mem.eql(u8, name, "log2")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .log2, a, TypePool.REAL);
+        } else if (std.mem.eql(u8, name, "nand")) {
+            if (a.len != 2) return error.ArityMismatch;
+            return g.emit(self.gpa, .nand, a, TypePool.BITS);
+        } else if (std.mem.eql(u8, name, "shl")) {
+            if (a.len != 2) return error.ArityMismatch;
+            return g.emit(self.gpa, .shl, a, TypePool.BITS);
+        } else if (std.mem.eql(u8, name, "shr")) {
+            if (a.len != 2) return error.ArityMismatch;
+            return g.emit(self.gpa, .shr, a, TypePool.BITS);
+        } else if (std.mem.eql(u8, name, "cast_real")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .cast_bits_to_real, a, TypePool.REAL);
+        } else if (std.mem.eql(u8, name, "cast_bits")) {
+            if (a.len != 1) return error.ArityMismatch;
+            return g.emit(self.gpa, .cast_real_to_bits, a, TypePool.BITS);
+        } else if (std.mem.eql(u8, name, "fst")) {
+            if (a.len != 1) return error.ArityMismatch;
+            const pt = self.tp.get(g.wires.items[a[0]]);
+            if (pt != .tensor) return error.TypeMismatch;
+            return g.emit(self.gpa, .fst, a, pt.tensor.a);
+        } else if (std.mem.eql(u8, name, "snd")) {
+            if (a.len != 1) return error.ArityMismatch;
+            const pt = self.tp.get(g.wires.items[a[0]]);
+            if (pt != .tensor) return error.TypeMismatch;
+            return g.emit(self.gpa, .snd, a, pt.tensor.b);
+        } else if (std.mem.eql(u8, name, "index")) {
+            if (a.len != 2) return error.ArityMismatch;
+            const at = self.tp.get(g.wires.items[a[0]]);
+            if (at != .array) return error.TypeMismatch;
+            return g.emit(self.gpa, .index, a, at.array.elem);
+        } else if (std.mem.eql(u8, name, "set")) {
+            if (a.len != 3) return error.ArityMismatch;
+            return g.emit(self.gpa, .set, a, g.wires.items[a[0]]);
+        } else if (self.mod.getFn(name)) |callee| {
+            if (a.len != callee.inputs.items.len or callee.outputs.items.len != 1) return error.ArityMismatch;
+            const outs = try g.inlineGraph(self.gpa, callee, a);
+            defer self.gpa.free(outs);
+            return outs[0];
+        }
+        return error.UnknownFunction;
+    }
+};
+
+fn addBinding(env: *std.ArrayList(Binding), gpa: std.mem.Allocator, name: []const u8, w: Wire) ParseError!void {
+    if (lookupBinding(env, name) != null) return error.DuplicateBinding;
+    try env.append(gpa, .{ .name = name, .wire = w });
+}
+
+fn lookupBinding(env: *const std.ArrayList(Binding), name: []const u8) ?Wire {
+    for (env.items) |b| {
+        if (std.mem.eql(u8, b.name, name)) return b.wire;
+    }
+    return null;
+}
+
+/// Parses a complete `.sph` Sapphire source file into a `Module` of categorical `Graph`s.
+pub fn parseModule(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8) ParseError!Module {
+    const toks = try tokenize(gpa, src);
+    defer gpa.free(toks);
+
+    var mod = Module{};
+    errdefer mod.deinit(gpa);
+
+    var p = Parser{
+        .gpa = gpa,
+        .tp = tp,
+        .mod = &mod,
+        .toks = toks,
+    };
+    while (p.peek().kind != .eof) {
+        try p.parseFn();
+    }
+    return mod;
+}

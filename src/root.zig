@@ -11,7 +11,9 @@ pub const eval = @import("eval.zig");
 pub const diff = @import("diff.zig");
 pub const rewrite = @import("rewrite.zig");
 pub const ptx = @import("ptx.zig");
+pub const parser = @import("parser.zig");
 pub const cuda_run = if (build_options.enable_cuda) @import("cuda_run.zig") else struct {};
+const qhn_core_sph = @embedFile("qhn_core_sph");
 
 pub const TypeId = types.TypeId;
 pub const TypePool = types.TypePool;
@@ -1086,11 +1088,176 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0+M1+M2 COMPLETE] All categorical, autodiff & PTX gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M3] Bijective .sph Surface Syntax -> Diff -> Rewrite -> PTX\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M3.1. Parse `examples/qhn_core.sph`, verify automatic D/C/L tier inference, & reject linear violations in .sph!
+    var sph_mod = try parser.parseModule(gpa, &tp, qhn_core_sph);
+    defer sph_mod.deinit(gpa);
+    const sph_qglu = sph_mod.getFn("qglu") orelse return error.M3MissingFn;
+    const sph_cay = sph_mod.getFn("cayley_1d") orelse return error.M3MissingFn;
+    const sph_sum = sph_mod.getFn("sum_to") orelse return error.M3MissingFn;
+    const sph_lin = sph_mod.getFn("stream_pass") orelse return error.M3MissingFn;
+
+    const r_qglu = try sph_qglu.validate(gpa, &tp);
+    const r_cay = try sph_cay.validate(gpa, &tp);
+    const r_sum = try sph_sum.validate(gpa, &tp);
+    const r_lin = try sph_lin.validate(gpa, &tp);
+    if (!r_qglu.is_differentiable or !r_qglu.is_pure) return error.M3TierWrong;
+    if (!r_cay.is_differentiable or !r_cay.is_pure) return error.M3TierWrong;
+    if (r_sum.is_differentiable or !r_sum.is_pure) return error.M3TierWrong;
+    if (r_lin.is_differentiable or r_lin.is_pure or r_lin.linear_wires < 2) return error.M3TierWrong;
+
+    // Illegal .sph programs must be rejected by Theorem 1 linearity!
+    {
+        var bad_clone = try parser.parseModule(gpa, &tp, "fn bad(s: GpuStream) -> GpuStream, GpuStream { s, s }");
+        defer bad_clone.deinit(gpa);
+        if (bad_clone.getFn("bad").?.validate(gpa, &tp) != error.LinearUseViolation) return error.M3CloneNotRejected;
+
+        var bad_leak = try parser.parseModule(gpa, &tp, "fn leak(s: GpuStream) -> Bits { 0 }");
+        defer bad_leak.deinit(gpa);
+        if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
+    }
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (7 fns): qglu/cayley=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
+
+    // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
+    {
+        var store = Store{};
+        defer store.deinit(gpa);
+        const u_v = try store.putRealArray(gpa, &.{ 0.7, -0.3, 1.2, -0.5 });
+        const z_v = try store.putRealArray(gpa, &.{ -0.4, 0.8, -0.2, 0.6 });
+        const o_ref = try eval.evalGraph(gpa, &store, &qglu_base, &.{ u_v, z_v });
+        defer gpa.free(o_ref);
+        const o_sph = try eval.evalGraph(gpa, &store, sph_qglu, &.{ u_v, z_v });
+        defer gpa.free(o_sph);
+        var vr: [4]f64 = undefined;
+        var vs: [4]f64 = undefined;
+        try store.readRealArray(o_ref[0], &vr);
+        try store.readRealArray(o_sph[0], &vs);
+        var err_q: f64 = 0.0;
+        for (0..4) |k| err_q = @max(err_q, @abs(vr[k] - vs[k]));
+        if (err_q > 1e-14) return error.M3QGluParityFailed;
+
+        // 1D Cayley Scan (T=32) parity
+        const h0_v = try store.putRealArray(gpa, &.{ 0.6, -0.4, 0.5, 0.47958315233127197 });
+        var xids: [32]eval.ValId = undefined;
+        for (0..32) |t| {
+            const tf: f64 = @floatFromInt(t + 1);
+            xids[t] = try store.putRealArray(gpa, &.{
+                @sin(tf * 0.31),        @cos(tf * 0.47),       @sin(tf * 0.73),        @cos(tf * 0.19),
+                0.35 * @sin(tf * 0.53), 0.7 * @cos(tf * 0.29), -0.6 * @sin(tf * 0.41), 0.5 * @cos(tf * 0.67),
+            });
+        }
+        const xs_v = try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &xids) });
+        const c_ref = try eval.evalGraph(gpa, &store, &cayley_raw, &.{ h0_v, xs_v });
+        defer gpa.free(c_ref);
+        const c_sph = try eval.evalGraph(gpa, &store, sph_cay, &.{ h0_v, xs_v });
+        defer gpa.free(c_sph);
+        try store.readRealArray(c_ref[0], &vr);
+        try store.readRealArray(c_sph[0], &vs);
+        var err_c: f64 = 0.0;
+        for (0..4) |k| err_c = @max(err_c, @abs(vr[k] - vs[k]));
+        if (err_c > 1e-14) return error.M3CayleyParityFailed;
+
+        // Elgot Tr_⊕ sum_to(100) == 4950
+        const n100 = try store.put(gpa, .{ .bits = 100 });
+        const s_out = try eval.evalGraph(gpa, &store, sph_sum, &.{n100});
+        defer gpa.free(s_out);
+        if (store.get(s_out[0]).bits != 4950) return error.M3ElgotSumFailed;
+        if (verbose) std.debug.print("  [PASS] M3.2 .sph Eval_CPU Parity: qglu_err={e:.2} cayley_err={e:.2} sum_to(100)=4950\n", .{ err_q, err_c });
+    }
+
+    // M3.3. End-to-End `.sph -> R (diffGraph) -> Rewrite -> Raw PTX -> 0-spill sm_120a/sm_86 -> Live RTX 5090`!
+    {
+        var sph_lens_raw = try diff.diffGraph(gpa, &tp, sph_qglu);
+        defer sph_lens_raw.deinit(gpa);
+        var sph_lens_opt = try rewrite.optimizeGraph(gpa, &tp, &sph_lens_raw);
+        defer sph_lens_opt.deinit(gpa);
+        var sph_cay_opt = try rewrite.optimizeGraph(gpa, &tp, sph_cay);
+        defer sph_cay_opt.deinit(gpa);
+
+        const sp_q120 = try ptx.emitKernelPtx(gpa, &tp, &sph_lens_opt, "sph_qglu_bwd", .sm_120a);
+        defer gpa.free(sp_q120);
+        const sp_q86 = try ptx.emitKernelPtx(gpa, &tp, &sph_lens_opt, "sph_qglu_bwd", .sm_86);
+        defer gpa.free(sp_q86);
+        const sp_c120 = try ptx.emitKernelPtx(gpa, &tp, &sph_cay_opt, "sph_cayley_1d", .sm_120a);
+        defer gpa.free(sp_c120);
+        const sp_c86 = try ptx.emitKernelPtx(gpa, &tp, &sph_cay_opt, "sph_cayley_1d", .sm_86);
+        defer gpa.free(sp_c86);
+
+        if (build_options.enable_cuda) {
+            const qa120 = try cuda_run.assemblePtx(gpa, io, sp_q120, .sm_120a, "sph_q");
+            defer gpa.free(qa120.cubin);
+            const qa86 = try cuda_run.assemblePtx(gpa, io, sp_q86, .sm_86, "sph_q");
+            defer gpa.free(qa86.cubin);
+            const ca120 = try cuda_run.assemblePtx(gpa, io, sp_c120, .sm_120a, "sph_c");
+            defer gpa.free(ca120.cubin);
+            const ca86 = try cuda_run.assemblePtx(gpa, io, sp_c86, .sm_86, "sph_c");
+            defer gpa.free(ca86.cubin);
+            if (!qa120.zero_spills or !qa86.zero_spills or !ca120.zero_spills or !ca86.zero_spills) {
+                return error.M3PtxSpillDetected;
+            }
+
+            // Live RTX 5090 execution directly from `.sph` source (`N = 4096` quaternions) vs `Eval_CPU`!
+            const N: u32 = 4096;
+            const hu = try gpa.alloc(f32, @as(usize, N) * 4);
+            defer gpa.free(hu);
+            const hz = try gpa.alloc(f32, @as(usize, N) * 4);
+            defer gpa.free(hz);
+            const hdh = try gpa.alloc(f32, @as(usize, N) * 4);
+            defer gpa.free(hdh);
+            const oh = try gpa.alloc(f32, @as(usize, N) * 4);
+            defer gpa.free(oh);
+            const odu = try gpa.alloc(f32, @as(usize, N) * 4);
+            defer gpa.free(odu);
+            const odz = try gpa.alloc(f32, @as(usize, N) * 4);
+            defer gpa.free(odz);
+            for (0..N) |i| {
+                const f: f32 = @floatFromInt((i & 255) + 1);
+                hu[i * 4 ..][0..4].* = .{ @sin(f * 0.13), @cos(f * 0.29), @sin(f * 0.41), @cos(f * 0.53) };
+                hz[i * 4 ..][0..4].* = .{ @cos(f * 0.17), @sin(f * 0.31), -@cos(f * 0.47), @sin(f * 0.61) };
+                hdh[i * 4 ..][0..4].* = .{ 0.5 * @sin(f * 0.19), -0.7 * @cos(f * 0.23), 0.4 * @sin(f * 0.37), 0.6 * @cos(f * 0.43) };
+            }
+            _ = try cuda_run.runBatchedKernel(gpa, qa120.cubin, "sph_qglu_bwd", &.{ hu, hz, hdh }, &.{ oh, odu, odz }, N, 1, 1);
+
+            var gpu_err: f64 = 0.0;
+            var store = Store{};
+            defer store.deinit(gpa);
+            for (0..8) |i| {
+                const uv = try store.putRealArray(gpa, &.{ hu[i * 4], hu[i * 4 + 1], hu[i * 4 + 2], hu[i * 4 + 3] });
+                const zv = try store.putRealArray(gpa, &.{ hz[i * 4], hz[i * 4 + 1], hz[i * 4 + 2], hz[i * 4 + 3] });
+                const dv = try store.putRealArray(gpa, &.{ hdh[i * 4], hdh[i * 4 + 1], hdh[i * 4 + 2], hdh[i * 4 + 3] });
+                const co = try eval.evalGraph(gpa, &store, &sph_lens_opt, &.{ uv, zv, dv });
+                defer gpa.free(co);
+                var ch: [4]f64 = undefined;
+                var cdu: [4]f64 = undefined;
+                var cdz: [4]f64 = undefined;
+                try store.readRealArray(co[0], &ch);
+                try store.readRealArray(co[1], &cdu);
+                try store.readRealArray(co[2], &cdz);
+                for (0..4) |k| {
+                    gpu_err = @max(gpu_err, @abs(@as(f64, oh[i * 4 + k]) - ch[k]));
+                    gpu_err = @max(gpu_err, @abs(@as(f64, odu[i * 4 + k]) - cdu[k]));
+                    gpu_err = @max(gpu_err, @abs(@as(f64, odz[i * 4 + k]) - cdz[k]));
+                }
+            }
+            if (gpu_err > 1e-6) return error.M3GpuParityFailed;
+            if (verbose) std.debug.print("  [PASS] M3.3 End-to-End .sph -> PTX -> Live RTX 5090 (0 spills): qglu_bwd {d}r/{d}r, cayley {d}r/{d}r, err={e:.2}\n", .{
+                qa120.regs, qa86.regs, ca120.regs, ca86.regs, gpu_err,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M3.3 End-to-End .sph -> Diff -> Rewrite -> PTX Emit: qglu_bwd={d}B, cayley={d}B (-Dcuda=false)\n", .{ sp_q120.len, sp_c120.len });
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0+M1+M2+M3 COMPLETE] All categorical, autodiff, PTX & .sph gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0+1+2 categorical proofs, autodiff, rewrites, and PTX" {
+test "milestone 0+1+2+3 categorical proofs, autodiff, rewrites, PTX, and .sph" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

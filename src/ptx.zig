@@ -4,7 +4,7 @@
 //! ZERO Zig/LLVM NVPTX compiler in the loop!
 //!
 //! Features:
-//!   - Targets both Blackwell (`sm_120a`, `.version 8.5`) and Ampere (`sm_86`, `.version 7.5`).
+//!   - Targets both Blackwell (`sm_120a`, `.version 8.7`) and Ampere (`sm_86`, `.version 7.5`).
 //!   - Automatic `128-bit` `ld.global.v4.f32` / `st.global.v4.f32` vectorization on 4-wide (`Quat`) ports.
 //!   - Automatic peephole `neg.f32` (`mul(-1, x)`) and `fma.rn.f32` (`add(mul(a, b), c)`) fusion.
 //!   - Zero-instruction structural wiring (`pair`, `unpack`, `pack_array`, `unpack_array` = pure register aliasing).

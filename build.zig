@@ -58,6 +58,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = enable_cuda,
     });
     mod.addOptions("build_options", opts);
+    mod.addAnonymousImport("qhn_core_sph", .{ .root_source_file = b.path("examples/qhn_core.sph") });
     if (enable_cuda) {
         for ([_][]const u8{ "/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu" }) |sys_lib| {
             if (pathExists(io, sys_lib)) mod.addLibraryPath(.{ .cwd_relative = sys_lib });

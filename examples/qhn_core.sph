@@ -1,0 +1,64 @@
+// Sapphire Core Example: QHN Q-GLU, 1D Quaternion Cayley Scan,
+// Turing-Complete Elgot Loop (Tr_⊕), and Linear Capability Safety (L).
+//
+// Zero function-coloring keywords (`pure`, `diff`, `io`) — capabilities
+// and linearity are inferred directly from wires & atomic chips.
+
+// 1. Hamilton quaternion product (derived purely from +, -, *).
+fn qmul(a: Quat, b: Quat) -> Quat {
+    (ar, ax, ay, az) = a
+    (br, bx, by, bz) = b
+    [
+        ar * br - ax * bx - ay * by - az * bz,
+        ar * bx + ax * br + ay * bz - az * by,
+        ar * by - ax * bz + ay * br + az * bx,
+        ar * bz + ax * by - ay * bx + az * br
+    ]
+}
+
+// 2. QHN 0D Klein-Ball Q-GLU (lives in D: auto-differentiable -> 0-spill PTX!).
+fn qglu(u: Quat, z: Quat) -> Quat {
+    (zr, zx, zy, zz) = z
+    r = rsqrt(1.0 + zr * zr + zx * zx + zy * zy + zz * zz)
+    s = 0.25 * (1.0 + zr * r)
+    qmul(u, [zr * s, zx * s, zy * s, zz * s])
+}
+
+// 3. QHN 1D Quaternion Cayley Recurrence (`Scan` / Tr_⊗ in D -> 0-spill PTX!).
+fn cayley_step(h: Quat, x: R[8]) -> Quat, Quat {
+    (ur, ux, uy, uz, g, wx, wy, wz) = x
+    r = g * g
+    p = 1.0 + r
+    inv = rcp(p * p + wx * wx + wy * wy + wz * wz)
+    opm = 2.0 * p * inv
+    n2i = -2.0 * inv
+    mu = [opm - 1.0, wx * n2i, wy * n2i, wz * n2i]
+    gm = [r * opm, r * (wx * n2i), r * (wy * n2i), r * (wz * n2i)]
+    (mr, mx, my, mz) = qmul(mu, h)
+    (gr, gx, gy, gz) = qmul(gm, [ur, ux, uy, uz])
+    hn = [mr + gr, mx + gx, my + gy, mz + gz]
+    hn, hn
+}
+
+fn cayley_1d(h0: Quat, xs: R[8][32]) -> Quat, Quat[32] {
+    scan(cayley_step, h0, xs)
+}
+
+// 4. General-Purpose Turing-Complete Elgot Loop (`Tr_⊕` in C, pure, non-D).
+fn sum_step(st: (Bits, Bits, Bits)) -> Bits | (Bits, Bits, Bits) {
+    (acc, i, n) = st
+    match i < n {
+        left(_) => inr((acc + i, i + 1, n)),
+        right(_) => inl(acc)
+    }
+}
+
+fn sum_to(n: Bits) -> Bits {
+    loop(sum_step, (0, 0, n))
+}
+
+// 5. Linear Hardware Capability Safety (lives strictly in L).
+fn stream_pass(b: Bits, s: GpuStream) -> Bits, GpuStream {
+    (b2, s2) = (b, s)
+    b2, s2
+}
