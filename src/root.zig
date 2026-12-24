@@ -2791,13 +2791,36 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         if (verbose) std.debug.print("  [PASS] M8.2 Standalone Static ELF64 File Tool ({d}B, 0 LLVM/ld/libc): count_lines(argv[1]) -> 5\n", .{elf_sz});
     }
 
+    // M8.3. Source `line:col` Diagnostics & Caret Rendering (parse error + Theorem 1 File leak)!
+    {
+        var d1 = parser.Diagnostic{};
+        const bad_src = "fn broken(x: Bits) -> Bits {\n    x + missing_var\n}\n";
+        if (parser.parseModuleDiag(gpa, &tp, bad_src, &d1) != error.UnknownIdent) return error.M8DiagParseFailed;
+        if (d1.line != 2 or d1.col != 9) return error.M8DiagSpanWrong;
+        const fmt1 = try parser.formatDiagnostic(gpa, "test.sph", bad_src, d1);
+        defer gpa.free(fmt1);
+        if (std.mem.indexOf(u8, fmt1, "test.sph:2:9: error: unknown wire identifier") == null or
+            std.mem.indexOf(u8, fmt1, "        ^") == null) return error.M8DiagFormatWrong;
+
+        const leak_src = "fn ok(x: Bits) -> Bits { x }\nfn bad_leak(_n: Bits) -> Bits {\n    b = alloc_buf(2)\n    0\n}\n";
+        var lm = try parser.parseModule(gpa, &tp, leak_src);
+        defer lm.deinit(gpa);
+        var d2 = parser.Diagnostic{};
+        if (parser.validateEntryDiag(lm.getFnEntry("bad_leak").?, gpa, &tp, &d2) != error.LinearLeakViolation) return error.M8DiagLeakFailed;
+        if (d2.line != 2) return error.M8DiagLeakLineWrong;
+        const fmt2 = try parser.formatDiagnostic(gpa, "leak.sph", leak_src, d2);
+        defer gpa.free(fmt2);
+        if (std.mem.indexOf(u8, fmt2, "leak.sph:2:1: error: Theorem 1 violation: linear capability leaked") == null) return error.M8DiagLeakFmtWrong;
+        if (verbose) std.debug.print("  [PASS] M8.3 Source Diagnostics (line:col + ^ caret): parse span 2:9 & Theorem 1 leak span 2:1 verified\n", .{});
+    }
+
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M8a COMPLETE] All categorical, GPU QHN, x86_64, linear File/Buf & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M0-M8b COMPLETE] All categorical, GPU QHN, x86_64, linear File/Buf, Diagnostics & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-8a complete categorical proofs, QHN GPU DAG, linear File/Buf & static ELF64" {
+test "milestone 0-8b complete categorical proofs, QHN GPU DAG, linear File/Buf, Diagnostics & static ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

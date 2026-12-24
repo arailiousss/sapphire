@@ -1,6 +1,28 @@
 const std = @import("std");
 const sapphire = @import("sapphire");
 
+fn loadModuleOrReport(gpa: std.mem.Allocator, tp: *sapphire.TypePool, path: []const u8, src: []const u8) !sapphire.parser.Module {
+    var diag = sapphire.parser.Diagnostic{};
+    return sapphire.parser.parseModuleDiag(gpa, tp, src, &diag) catch |err| {
+        if (sapphire.parser.formatDiagnostic(gpa, path, src, diag)) |msg| {
+            defer gpa.free(msg);
+            std.debug.print("{s}", .{msg});
+        } else |_| {}
+        return err;
+    };
+}
+
+fn validateOrReport(entry: *const sapphire.parser.FnEntry, gpa: std.mem.Allocator, tp: *const sapphire.TypePool, path: []const u8, src: []const u8) !sapphire.graph.Report {
+    var diag = sapphire.parser.Diagnostic{};
+    return sapphire.parser.validateEntryDiag(entry, gpa, tp, &diag) catch |err| {
+        if (sapphire.parser.formatDiagnostic(gpa, path, src, diag)) |msg| {
+            defer gpa.free(msg);
+            std.debug.print("{s}", .{msg});
+        } else |_| {}
+        return err;
+    };
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
@@ -21,9 +43,11 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(src);
         var tp = try sapphire.TypePool.init(gpa);
         defer tp.deinit(gpa);
-        var mod = try sapphire.parser.parseModule(gpa, &tp, src);
+        var mod = try loadModuleOrReport(gpa, &tp, path, src);
         defer mod.deinit(gpa);
-        const base = mod.getFn(fn_name) orelse return error.UnknownFunction;
+        const entry = mod.getFnEntry(fn_name) orelse return error.UnknownFunction;
+        _ = try validateOrReport(entry, gpa, &tp, path, src);
+        const base = &entry.graph;
         var opt = try sapphire.rewrite.optimizeGraph(gpa, &tp, base);
         defer opt.deinit(gpa);
         var compiled = try sapphire.x86.compileX86(gpa, &tp, &opt);
@@ -95,9 +119,11 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(src);
         var tp = try sapphire.TypePool.init(gpa);
         defer tp.deinit(gpa);
-        var mod = try sapphire.parser.parseModule(gpa, &tp, src);
+        var mod = try loadModuleOrReport(gpa, &tp, path, src);
         defer mod.deinit(gpa);
-        const base = mod.getFn(fn_name) orelse return error.UnknownFunction;
+        const entry = mod.getFnEntry(fn_name) orelse return error.UnknownFunction;
+        _ = try validateOrReport(entry, gpa, &tp, path, src);
+        const base = &entry.graph;
         var opt = try sapphire.rewrite.optimizeGraph(gpa, &tp, base);
         defer opt.deinit(gpa);
         const nbytes = try sapphire.elf.writeExecutableElf64(gpa, io, &tp, &opt, dest);
@@ -138,12 +164,12 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(src);
         var tp = try sapphire.TypePool.init(gpa);
         defer tp.deinit(gpa);
-        var mod = try sapphire.parser.parseModule(gpa, &tp, src);
+        var mod = try loadModuleOrReport(gpa, &tp, path, src);
         defer mod.deinit(gpa);
 
         if (fn_name == null) {
             for (mod.fns.items) |*f| {
-                const rep = try f.graph.validate(gpa, &tp);
+                const rep = try validateOrReport(f, gpa, &tp, path, src);
                 const tier: []const u8 = if (rep.is_differentiable) "D (smooth/pure)" else if (rep.is_pure) "C (pure)" else "L (linear)";
                 std.debug.print("  fn {s}: tier={s} | nodes={d} | slots={d}->{d} peak ({d} in-place)\n", .{
                     f.name, tier, f.graph.nodes.items.len, rep.total_slots, rep.peak_slots, rep.inplace_reuses,
@@ -152,8 +178,9 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        const base = mod.getFn(fn_name.?) orelse return error.UnknownFunction;
-        const base_rep = try base.validate(gpa, &tp);
+        const entry = mod.getFnEntry(fn_name.?) orelse return error.UnknownFunction;
+        const base_rep = try validateOrReport(entry, gpa, &tp, path, src);
+        const base = &entry.graph;
         var cur = if (do_diff)
             try sapphire.diff.diffGraph(gpa, &tp, base)
         else if (do_jvp)

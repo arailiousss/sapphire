@@ -77,16 +77,49 @@ pub const Token = struct {
     kind: TokenKind,
     text: []const u8,
     line: u32,
+    col: u32,
 };
 
+pub const Diagnostic = struct {
+    line: u32 = 1,
+    col: u32 = 1,
+    msg: []const u8 = "",
+};
+
+/// Formats a compiler diagnostic with `path:line:col`, offending source line, and `^` caret.
+pub fn formatDiagnostic(gpa: std.mem.Allocator, path: []const u8, src: []const u8, d: Diagnostic) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.print(gpa, "{s}:{d}:{d}: error: {s}\n", .{ path, d.line, d.col, d.msg });
+    // Extract exact 1-indexed line from `src`.
+    var cur_line: u32 = 1;
+    var start: usize = 0;
+    while (cur_line < d.line and start < src.len) : (start += 1) {
+        if (src[start] == '\n') cur_line += 1;
+    }
+    var end = start;
+    while (end < src.len and src[end] != '\n' and src[end] != '\r') : (end += 1) {}
+    try out.print(gpa, "  {s}\n  ", .{src[start..end]});
+    const pad = if (d.col > 1) d.col - 1 else 0;
+    for (0..pad) |_| try out.append(gpa, ' ');
+    try out.appendSlice(gpa, "^\n");
+    return out.toOwnedSlice(gpa);
+}
+
 pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
+    return tokenizeDiag(gpa, src, null);
+}
+
+pub fn tokenizeDiag(gpa: std.mem.Allocator, src: []const u8, diag: ?*Diagnostic) ParseError![]Token {
     var out: std.ArrayList(Token) = .empty;
     errdefer out.deinit(gpa);
 
     var i: usize = 0;
     var line: u32 = 1;
+    var line_start: usize = 0;
     while (i < src.len) {
         const c = src[i];
+        const col: u32 = @intCast(i - line_start + 1);
         if (c == ' ' or c == '\t' or c == '\r' or c == ';') {
             i += 1;
             continue;
@@ -94,6 +127,7 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
         if (c == '\n') {
             line += 1;
             i += 1;
+            line_start = i;
             continue;
         }
         if (c == '/' and i + 1 < src.len and src[i + 1] == '/') {
@@ -101,22 +135,22 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
             continue;
         }
         if (c == '-' and i + 1 < src.len and src[i + 1] == '>') {
-            try out.append(gpa, .{ .kind = .arrow, .text = src[i .. i + 2], .line = line });
+            try out.append(gpa, .{ .kind = .arrow, .text = src[i .. i + 2], .line = line, .col = col });
             i += 2;
             continue;
         }
         if (c == '-' and i + 1 < src.len and src[i + 1] == 'o' and (i + 2 >= src.len or !isIdentCont(src[i + 2]))) {
-            try out.append(gpa, .{ .kind = .lin_arrow, .text = src[i .. i + 2], .line = line });
+            try out.append(gpa, .{ .kind = .lin_arrow, .text = src[i .. i + 2], .line = line, .col = col });
             i += 2;
             continue;
         }
         if (c == '=' and i + 1 < src.len and src[i + 1] == '>') {
-            try out.append(gpa, .{ .kind = .fat_arrow, .text = src[i .. i + 2], .line = line });
+            try out.append(gpa, .{ .kind = .fat_arrow, .text = src[i .. i + 2], .line = line, .col = col });
             i += 2;
             continue;
         }
         if (c == '=' and i + 1 < src.len and src[i + 1] == '=') {
-            try out.append(gpa, .{ .kind = .eq_eq, .text = src[i .. i + 2], .line = line });
+            try out.append(gpa, .{ .kind = .eq_eq, .text = src[i .. i + 2], .line = line, .col = col });
             i += 2;
             continue;
         }
@@ -126,8 +160,11 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
             while (i < src.len and src[i] != '"') {
                 if (src[i] == '\\' and i + 1 < src.len) i += 2 else i += 1;
             }
-            if (i >= src.len) return error.UnexpectedChar;
-            try out.append(gpa, .{ .kind = .str_lit, .text = src[start..i], .line = line });
+            if (i >= src.len) {
+                if (diag) |d| d.* = .{ .line = line, .col = col, .msg = "unterminated string literal" };
+                return error.UnexpectedChar;
+            }
+            try out.append(gpa, .{ .kind = .str_lit, .text = src[start..i], .line = line, .col = col });
             i += 1;
             continue;
         }
@@ -135,8 +172,11 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
             const start = i + 1;
             i += 1;
             if (i < src.len and src[i] == '\\') i += 2 else i += 1;
-            if (i >= src.len or src[i] != '\'') return error.UnexpectedChar;
-            try out.append(gpa, .{ .kind = .char_lit, .text = src[start..i], .line = line });
+            if (i >= src.len or src[i] != '\'') {
+                if (diag) |d| d.* = .{ .line = line, .col = col, .msg = "unterminated char literal" };
+                return error.UnexpectedChar;
+            }
+            try out.append(gpa, .{ .kind = .char_lit, .text = src[start..i], .line = line, .col = col });
             i += 1;
             continue;
         }
@@ -160,7 +200,7 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
             else => null,
         };
         if (single) |k| {
-            try out.append(gpa, .{ .kind = k, .text = src[i .. i + 1], .line = line });
+            try out.append(gpa, .{ .kind = k, .text = src[i .. i + 1], .line = line, .col = col });
             i += 1;
             continue;
         }
@@ -179,7 +219,7 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
                 if (i < src.len and (src[i] == '+' or src[i] == '-')) i += 1;
                 while (i < src.len and src[i] >= '0' and src[i] <= '9') : (i += 1) {}
             }
-            try out.append(gpa, .{ .kind = if (is_float) .float_lit else .int_lit, .text = src[start..i], .line = line });
+            try out.append(gpa, .{ .kind = if (is_float) .float_lit else .int_lit, .text = src[start..i], .line = line, .col = col });
             continue;
         }
         if (isIdentStart(c)) {
@@ -214,12 +254,13 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
                 .kw_inr
             else
                 .ident;
-            try out.append(gpa, .{ .kind = kind, .text = txt, .line = line });
+            try out.append(gpa, .{ .kind = kind, .text = txt, .line = line, .col = col });
             continue;
         }
+        if (diag) |d| d.* = .{ .line = line, .col = col, .msg = "unexpected character" };
         return error.UnexpectedChar;
     }
-    try out.append(gpa, .{ .kind = .eof, .text = "", .line = line });
+    try out.append(gpa, .{ .kind = .eof, .text = "", .line = line, .col = @intCast(i - line_start + 1) });
     return out.toOwnedSlice(gpa);
 }
 
@@ -233,6 +274,7 @@ fn isIdentCont(c: u8) bool {
 
 pub const FnEntry = struct {
     name: []const u8,
+    line: u32 = 1,
     graph: Graph,
 };
 
@@ -250,6 +292,13 @@ pub const Module = struct {
     pub fn getFn(self: *const Module, name: []const u8) ?*const Graph {
         for (self.fns.items) |*f| {
             if (std.mem.eql(u8, f.name, name)) return &f.graph;
+        }
+        return null;
+    }
+
+    pub fn getFnEntry(self: *const Module, name: []const u8) ?*const FnEntry {
+        for (self.fns.items) |*f| {
+            if (std.mem.eql(u8, f.name, name)) return f;
         }
         return null;
     }
@@ -433,7 +482,7 @@ const Parser = struct {
 
         const name_copy = try self.gpa.dupe(u8, name_tok.text);
         errdefer self.gpa.free(name_copy);
-        try self.mod.fns.append(self.gpa, .{ .name = name_copy, .graph = g });
+        try self.mod.fns.append(self.gpa, .{ .name = name_copy, .line = name_tok.line, .graph = g });
     }
 
     fn isBindingStmt(self: *const Parser) bool {
@@ -1308,7 +1357,12 @@ fn lookupBinding(env: *const std.ArrayList(Binding), name: []const u8) ?Wire {
 
 /// Parses a complete `.sph` Sapphire source file into a `Module` of categorical `Graph`s.
 pub fn parseModule(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8) ParseError!Module {
-    const toks = try tokenize(gpa, src);
+    return parseModuleDiag(gpa, tp, src, null);
+}
+
+/// Parses `.sph` source and populates `diag` with exact `line:col` + human explanation on error!
+pub fn parseModuleDiag(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8, diag: ?*Diagnostic) ParseError!Module {
+    const toks = try tokenizeDiag(gpa, src, diag);
     defer gpa.free(toks);
 
     var mod = Module{};
@@ -1321,7 +1375,52 @@ pub fn parseModule(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8) Parse
         .toks = toks,
     };
     while (p.peek().kind != .eof) {
-        try p.parseFn();
+        p.parseFn() catch |err| {
+            if (diag) |d| {
+                const tk = if (p.pos > 0 and (err == error.UnknownIdent or err == error.UnknownFunction or err == error.DuplicateBinding))
+                    p.toks[p.pos - 1]
+                else
+                    p.peek();
+                d.* = .{
+                    .line = tk.line,
+                    .col = tk.col,
+                    .msg = switch (err) {
+                        error.UnexpectedToken => "unexpected token",
+                        error.ExpectedIdent => "expected identifier",
+                        error.ExpectedType => "expected type",
+                        error.ExpectedNumber => "expected number literal",
+                        error.DuplicateBinding => "duplicate wire binding (single-assignment SSA)",
+                        error.UnknownIdent => "unknown wire identifier",
+                        error.UnknownFunction => "unknown function",
+                        error.ArityMismatch => "argument/return arity mismatch",
+                        error.TypeMismatch => "type mismatch",
+                        error.AmbiguousSumType => "ambiguous sum type (specify inl[T]/inr[T])",
+                        else => @errorName(err),
+                    },
+                };
+            }
+            return err;
+        };
     }
     return mod;
+}
+
+/// Validates a parsed `FnEntry` and fills `diag` with a clear Theorem 1 / typing diagnostic on error.
+pub fn validateEntryDiag(entry: *const FnEntry, gpa: std.mem.Allocator, tp: *const TypePool, diag: ?*Diagnostic) graph_mod.ValidateError!graph_mod.Report {
+    return entry.graph.validate(gpa, tp) catch |err| {
+        if (diag) |d| {
+            d.* = .{
+                .line = entry.line,
+                .col = 1,
+                .msg = switch (err) {
+                    error.LinearLeakViolation => "Theorem 1 violation: linear capability leaked (must be consumed, freed, or closed exactly once)",
+                    error.LinearUseViolation => "Theorem 1 violation: linear capability cloned or used after move/free/close",
+                    error.TypeMismatch => "IR type mismatch",
+                    error.ArityMismatch => "IR arity mismatch",
+                    else => @errorName(err),
+                },
+            };
+        }
+        return err;
+    };
 }
