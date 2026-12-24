@@ -1519,6 +1519,263 @@ fn rw_emit_mul_neg(st: Buf, out_gid: Bits, a: Bits, b: Bits, orig_x: Bits, sow: 
     }
 }
 
+fn rw_uses_clear_list_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, l0) = s
+    match i < n {
+        left(_) => {
+            (st1, w) = gl_get(st, l0 + i)
+            st2 = wm2_set(st1, w, 0)
+            inr((st2, i + 1, n, l0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_uses_clear_nodes_step(s: (Buf, Bits)) -> Buf | (Buf, Bits) {
+    (st, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, o0) = gn_out0(st, nid)
+            (st2, nout) = gn_nout(st1, nid)
+            (st3, nxt) = gn_next(st2, nid)
+            st4 = loop(rw_uses_clear_list_step, (st3, 0, nout, o0))
+            inr((st4, nxt))
+        }
+    }
+}
+
+fn rw_uses_inc_list_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, l0) = s
+    match i < n {
+        left(_) => {
+            (st1, w) = gl_get(st, l0 + i)
+            (st2, u) = wm2_get(st1, w)
+            st3 = wm2_set(st2, w, u + 1)
+            inr((st3, i + 1, n, l0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_uses_count_nodes_step(s: (Buf, Bits)) -> Buf | (Buf, Bits) {
+    (st, nid) = s
+    match nid == 999999 {
+        left(_) => inl(st),
+        right(_) => {
+            (st1, i0) = gn_in0(st, nid)
+            (st2, nin) = gn_nin(st1, nid)
+            (st3, nxt) = gn_next(st2, nid)
+            st4 = loop(rw_uses_inc_list_step, (st3, 0, nin, i0))
+            inr((st4, nxt))
+        }
+    }
+}
+
+fn rw_map_is_fusable_in(st: Buf, sw: Bits, len: Bits) -> (Buf, Bits, Bits) {
+    (s0, u) = wm2_get(st, sw)
+    match u == 1 {
+        left(_) => {
+            (s1, dw) = wmap_get(s0, sw)
+            (s2, tag) = wm0_get(s1, dw)
+            match tag == 6 {
+                left(_) => {
+                    (s3, gnid) = wm1_get(s2, dw)
+                    (s4, glen) = gn_p1(s3, gnid)
+                    (s5, gnout) = gn_nout(s4, gnid)
+                    ok = match glen == len { left(_) => match gnout == 1 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+                    (s5, ok, gnid)
+                },
+                right(_) => (s2, 0, 0)
+            }
+        },
+        right(_) => (s0, 0, 0)
+    }
+}
+
+fn rw_map_check_any_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, j, nin, sin0, len) = s
+    match j < nin {
+        left(_) => {
+            (s0, sw) = gl_get(st, sin0 + j)
+            (s1, ok, _) = rw_map_is_fusable_in(s0, sw, len)
+            match ok == 1 { left(_) => inl((s1, 1)), right(_) => inr((s1, j + 1, nin, sin0, len)) }
+        },
+        right(_) => inl((st, 0))
+    }
+}
+
+fn rw_find_outer_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (st, k, fcnt, ow) = s
+    match k < fcnt {
+        left(_) => {
+            (s0, ex) = load_buf(st, 880000 + k)
+            match ex == ow { left(_) => inl((s0, k)), right(_) => inr((s0, k + 1, fcnt, ow)) }
+        },
+        right(_) => inl((st, 999999))
+    }
+}
+
+fn rw_add_fused_outer(st: Buf, ow: Bits, fcnt: Bits) -> (Buf, Bits, Bits) {
+    (s0, hit) = loop(rw_find_outer_step, (st, 0, fcnt, ow))
+    match hit == 999999 {
+        left(_) => {
+            (s1, oty) = gw_ty(s0, ow)
+            (s2, ety) = ty_a(s1, oty)
+            (s3, hw) = g_new_wire(s2, ety)
+            s4 = store_buf(s3, 880000 + fcnt, ow)
+            s5 = store_buf(s4, 884000 + fcnt, hw)
+            (s5, hw, fcnt + 1)
+        },
+        right(_) => {
+            (s1, hw) = load_buf(s0, 884000 + hit)
+            (s1, hw, fcnt)
+        }
+    }
+}
+
+fn rw_fuse_g_args_step(s: (Buf, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits) {
+    (st, k, gnin, gi0, fcnt) = s
+    match k < gnin {
+        left(_) => {
+            (s0, giw) = gl_get(st, gi0 + k)
+            (s1, hw, nfc) = rw_add_fused_outer(s0, giw, fcnt)
+            s2 = dstk_push(s1, hw)
+            inr((s2, k + 1, gnin, gi0, nfc))
+        },
+        right(_) => inl((st, fcnt))
+    }
+}
+
+fn rw_fuse_inputs_step(s: (Buf, Bits, Bits, Bits, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits, Bits, Bits, Bits) {
+    (st, j, nin, sin0, len, h_gid, fcnt) = s
+    match j < nin {
+        left(_) => {
+            (s0, sw) = gl_get(st, sin0 + j)
+            (s1, ok, gnid) = rw_map_is_fusable_in(s0, sw, len)
+            (s2, fa_w, nfc) = match ok == 1 {
+                left(_) => {
+                    (t0, ggid) = gn_p0(s1, gnid)
+                    (t1, gi0) = gn_in0(t0, gnid)
+                    (t2, gnin) = gn_nin(t1, gnid)
+                    (t3, arg0) = load_buf(t2, 27)
+                    (t4, fc2) = loop(rw_fuse_g_args_step, (t3, 0, gnin, gi0, fcnt))
+                    t5 = g_inline_to_retbuf(t4, h_gid, ggid, arg0)
+                    (t6, gout) = load_buf(t5, 860000)
+                    t7 = store_buf(t6, 27, arg0)
+                    (t7, gout, fc2)
+                },
+                right(_) => {
+                    (t0, dw) = wmap_get(s1, sw)
+                    rw_add_fused_outer(t0, dw, fcnt)
+                }
+            }
+            s3 = store_buf(s2, 888000 + j, fa_w)
+            inr((s3, j + 1, nin, sin0, len, h_gid, nfc))
+        },
+        right(_) => inl((st, fcnt))
+    }
+}
+
+fn rw_copy_buf_to_gl_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, n, src_base, dst_gl) = s
+    match i < n {
+        left(_) => {
+            (s0, w) = load_buf(st, src_base + i)
+            s1 = gl_set(s0, dst_gl + i, w)
+            inr((s1, i + 1, n, src_base, dst_gl))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_push_buf_to_dstk_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, src_base) = s
+    match i < n {
+        left(_) => {
+            (s0, w) = load_buf(st, src_base + i)
+            s1 = dstk_push(s0, w)
+            inr((s1, i + 1, n, src_base))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_copy_retbuf_to_gl_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (st, i, n, dst_gl) = s
+    match i < n {
+        left(_) => {
+            (s0, w) = load_buf(st, 860000 + i * 2)
+            s1 = gl_set(s0, dst_gl + i, w)
+            inr((s1, i + 1, n, dst_gl))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_alloc_map_outs_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits, Bits) {
+    (st, i, nout, sout0, dout0) = s
+    match i < nout {
+        left(_) => {
+            (s0, sw) = gl_get(st, sout0 + i)
+            (s1, sty) = gw_ty(s0, sw)
+            (s2, dw) = g_new_wire(s1, sty)
+            s3 = wm0_set(s2, dw, 0)
+            s4 = wmap_set(s3, sw, dw)
+            s5 = gl_set(s4, dout0 + i, dw)
+            inr((s5, i + 1, nout, sout0, dout0))
+        },
+        right(_) => inl(st)
+    }
+}
+
+fn rw_emit_map_node(st: Buf, out_gid: Bits, f_gid: Bits, len: Bits, sin0: Bits, nin: Bits, sout0: Bits, nout: Bits) -> Buf {
+    // Functor Composition Law: `map(f, ..., map(g, ys), ...) => map(f ∘ g, ..., ys, ...)`
+    (s0, has_f) = loop(rw_map_check_any_step, (st, 0, nin, sin0, len))
+    match has_f == 1 {
+        left(_) => {
+            (s1, h_gid) = g_new(s0)
+            (s2, fcnt) = loop(rw_fuse_inputs_step, (s1, 0, nin, sin0, len, h_gid, 0))
+            (s3, hin0) = gl_alloc(s2, fcnt)
+            s4 = g_set_inputs(s3, h_gid, hin0, fcnt)
+            s5 = loop(rw_copy_buf_to_gl_step, (s4, 0, fcnt, 884000, hin0))
+            (s6, arg0) = load_buf(s5, 27)
+            s7 = loop(rw_push_buf_to_dstk_step, (s6, 0, nin, 888000))
+            s8 = g_inline_to_retbuf(s7, h_gid, f_gid, arg0)
+            s9 = store_buf(s8, 27, arg0)
+            (s10, hout0) = gl_alloc(s9, nout)
+            s11 = g_set_outputs(s10, h_gid, hout0, nout)
+            s12 = loop(rw_copy_retbuf_to_gl_step, (s11, 0, nout, hout0))
+
+            (s13, din0) = gl_alloc(s12, fcnt)
+            s14 = loop(rw_copy_buf_to_gl_step, (s13, 0, fcnt, 880000, din0))
+            (s15, dout0) = gl_alloc(s14, nout)
+            s16 = loop(rw_alloc_map_outs_step, (s15, 0, nout, sout0, dout0))
+            (s17, new_nid) = g_append_node(s16, out_gid, 20, h_gid, len, 0, din0, fcnt, dout0, nout)
+            match nout == 1 {
+                left(_) => {
+                    (t0, nw) = gl_get(s17, dout0)
+                    t1 = wm0_set(t0, nw, 6)
+                    wm1_set(t1, nw, new_nid)
+                },
+                right(_) => s17
+            }
+        },
+        right(_) => {
+            (s1, new_nid) = rw_emit_default_node(s0, out_gid, 20, f_gid, len, 0, sin0, nin, sout0, nout)
+            match nout == 1 {
+                left(_) => {
+                    (t0, sow) = gl_get(s1, sout0)
+                    (t1, nw) = wmap_get(t0, sow)
+                    t2 = wm0_set(t1, nw, 6)
+                    wm1_set(t2, nw, new_nid)
+                },
+                right(_) => s1
+            }
+        }
+    }
+}
+
 fn rw_struct_node(st: Buf, out_gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits, sin0: Bits, nin: Bits, sout0: Bits, nout: Bits) -> Buf {
     match op == 10 {
         left(_) => {
@@ -1636,9 +1893,12 @@ fn rw_struct_node(st: Buf, out_gid: Bits, op: Bits, p0: Bits, p1: Bits, p2: Bits
                                 s11 = wm0_set(s10, nw, 0)
                                 wmap_set(s11, sow, nw)
                             },
-                            right(_) => {
-                                (s0, _) = rw_emit_default_node(st, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
-                                s0
+                            right(_) => match op == 20 {
+                                left(_) => rw_emit_map_node(st, out_gid, p0, p1, sin0, nin, sout0, nout),
+                                right(_) => {
+                                    (s0, _) = rw_emit_default_node(st, out_gid, op, p0, p1, p2, sin0, nin, sout0, nout)
+                                    s0
+                                }
                             }
                         }
                     }
@@ -1680,7 +1940,12 @@ fn rewrite_pass(st: Buf, src_gid: Bits) -> (Buf, Bits) {
     (st3, sout0) = g_out0(st2, src_gid)
     (st4, nout) = g_nout(st3, src_gid)
     (st5, head) = g_head(st4, src_gid)
-    (st6, out_gid) = g_new(st5)
+    // Pre-compute exact single-use counts in `src_gid` (`wm2[sw]` on disjoint src WireIds) for Functor Composition!
+    u0 = loop(rw_uses_clear_list_step, (st5, 0, nin, sin0))
+    u1 = loop(rw_uses_clear_nodes_step, (u0, head))
+    u2 = loop(rw_uses_count_nodes_step, (u1, head))
+    u3 = loop(rw_uses_inc_list_step, (u2, 0, nout, sout0))
+    (st6, out_gid) = g_new(u3)
     (st7, oin0) = gl_alloc(st6, nin)
     st8 = g_set_inputs(st7, out_gid, oin0, nin)
     st9 = loop(rw_init_ins_step, (st8, 0, nin, sin0, oin0))
@@ -1848,7 +2113,11 @@ fn opt_fixpoint_step(s: (Buf, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits) {
             (st3, pr_gid) = dead_wire_elim(st2, rw_gid)
             (st4, new_nc) = g_ncnt(st3, pr_gid)
             match new_nc < old_nc {
-                left(_) => inr((st4, pr_gid, iter + 1)),
+                left(_) => {
+                    (st5, pr_head) = g_head(st4, pr_gid)
+                    st6 = loop(opt_subgraphs_step, (st5, pr_head))
+                    inr((st6, pr_gid, iter + 1))
+                },
                 right(_) => inl((st4, pr_gid))
             }
         },

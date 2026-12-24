@@ -29,6 +29,7 @@ const WireMeta = struct {
     trans_of: ?Wire = null,
     box_of: ?Wire = null,
     curry_node: ?u32 = null,
+    map_node: ?u32 = null,
 };
 
 const RewriteCtx = struct {
@@ -67,7 +68,7 @@ const RewriteCtx = struct {
 };
 
 /// Runs equational rewrites + dead-wire elimination to fixed point on `src` and all nested sub-graphs.
-pub fn optimizeGraph(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !Graph {
+pub fn optimizeGraph(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) std.mem.Allocator.Error!Graph {
     var cur = try src.clone(gpa);
     errdefer cur.deinit(gpa);
 
@@ -101,6 +102,16 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
     const wmap = try gpa.alloc(Wire, src.wires.items.len);
     defer gpa.free(wmap);
     for (src.inputs.items) |iw| wmap[iw] = try out.addInput(gpa, src.wires.items[iw]);
+
+    // Pre-compute exact wire use counts in `src` so Functor Composition (`map(f, map(g, xs)) => map(f ∘ g, xs)`)
+    // only fuses single-use producer maps (zero work duplication, strictly monotonic reduction).
+    const orig_uses = try gpa.alloc(u32, src.wires.items.len);
+    defer gpa.free(orig_uses);
+    @memset(orig_uses, 0);
+    for (src.nodes.items) |sn| for (src.nodeInputs(sn)) |iw| {
+        orig_uses[iw] += 1;
+    };
+    for (src.outputs.items) |ow| orig_uses[ow] += 1;
 
     var ctx = try RewriteCtx.init(gpa, &out);
     defer ctx.deinit();
@@ -274,6 +285,79 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                         continue;
                     }
                 }
+            },
+            .map => |mp| {
+                // Functor Composition Law: `map(f, ..., map(g, ys), ...) => map(f ∘ g, ..., ys, ...)`
+                // for single-use, single-output producer `map` nodes of identical array length `mp.len`.
+                var has_fusable = false;
+                for (ins, 0..) |iw, j| {
+                    if (orig_uses[orig_ins[j]] == 1) {
+                        if (ctx.meta.items[iw].map_node) |gni| {
+                            const gn = out.nodes.items[gni];
+                            if (gn.op == .map and gn.op.map.len == mp.len and gn.out_len == 1) {
+                                has_fusable = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (has_fusable) {
+                    var h = Graph{};
+                    errdefer h.deinit(gpa);
+                    var fused_outer: std.ArrayList(Wire) = .empty;
+                    defer fused_outer.deinit(gpa);
+                    var f_args = try gpa.alloc(Wire, ins.len);
+                    defer gpa.free(f_args);
+
+                    const addOuter = struct {
+                        fn go(al: std.mem.Allocator, tp_p: *const TypePool, out_g: *const Graph, hg: *Graph, fo: *std.ArrayList(Wire), ow: Wire) !Wire {
+                            for (fo.items, 0..) |ex, k| if (ex == ow) return hg.inputs.items[k];
+                            try fo.append(al, ow);
+                            const ety = tp_p.get(out_g.wires.items[ow]).array.elem;
+                            return hg.addInput(al, ety);
+                        }
+                    }.go;
+
+                    for (ins, 0..) |iw, j| {
+                        var fused_j = false;
+                        if (orig_uses[orig_ins[j]] == 1) {
+                            if (ctx.meta.items[iw].map_node) |gni| {
+                                const gn = out.nodes.items[gni];
+                                if (gn.op == .map and gn.op.map.len == mp.len and gn.out_len == 1) {
+                                    const g_ins = out.nodeInputs(gn);
+                                    const g_args = try gpa.alloc(Wire, g_ins.len);
+                                    defer gpa.free(g_args);
+                                    for (g_ins, 0..) |giw, k| g_args[k] = try addOuter(gpa, tp, &out, &h, &fused_outer, giw);
+                                    const g_outs = try h.inlineGraph(gpa, &out.sub_graphs.items[gn.op.map.body], g_args);
+                                    defer gpa.free(g_outs);
+                                    f_args[j] = g_outs[0];
+                                    fused_j = true;
+                                }
+                            }
+                        }
+                        if (!fused_j) f_args[j] = try addOuter(gpa, tp, &out, &h, &fused_outer, iw);
+                    }
+
+                    const f_outs = try h.inlineGraph(gpa, &out.sub_graphs.items[mp.body], f_args);
+                    defer gpa.free(f_outs);
+                    for (f_outs) |fow| try h.addOutput(gpa, fow);
+
+                    const h_opt = try optimizeGraph(gpa, tp, &h);
+                    h.deinit(gpa);
+                    const h_id = try out.addSubGraph(gpa, h_opt);
+                    const node_idx: u32 = @intCast(out.nodes.items.len);
+                    const new_outs = try out.emitMulti(gpa, .{ .map = .{ .body = h_id, .len = mp.len } }, fused_outer.items, tmp_ty.items);
+                    try ctx.sync();
+                    if (new_outs.len == 1) ctx.meta.items[new_outs[0]].map_node = node_idx;
+                    for (orig_outs, 0..) |ow, i| wmap[ow] = new_outs[i];
+                    continue;
+                }
+                const node_idx: u32 = @intCast(out.nodes.items.len);
+                const new_outs = try out.emitMulti(gpa, n.op, ins, tmp_ty.items);
+                try ctx.sync();
+                if (new_outs.len == 1) ctx.meta.items[new_outs[0]].map_node = node_idx;
+                for (orig_outs, 0..) |ow, i| wmap[ow] = new_outs[i];
+                continue;
             },
             .reduce => |r| {
                 const key = CseKey{ .tag = if (r.kind == .add) 8 else 10, .a = ins[0], .b = r.len };
