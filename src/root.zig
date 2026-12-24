@@ -936,7 +936,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (17 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (18 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -1590,11 +1590,182 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M5 COMPLETE] Full D ↪ C ⇄ L kernel, PTX Tensor Cores, closures & native x86_64 pass!\n", .{});
+        std.debug.print("[SAPPHIRE M6a] Full QHN Block (RMSNorm -> Dual Linear || -> Q-GLU -> Out) CUDA Graph\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M6.1. End-to-end 5-kernel QHN FFN Block compiled 100% from `.sph` (0 LLVM, 0 cuBLAS),
+    // running dual-stream concurrent Tensor Core projections (`s0 || s1`) inside a native CUDA Graph!
+    if (build_options.enable_cuda) {
+        const rms1024 = sph_mod.getFn("rmsnorm1024") orelse return error.M6MissingFn;
+        var rms1024_opt = try rewrite.optimizeGraph(gpa, &tp, rms1024);
+        defer rms1024_opt.deinit(gpa);
+        const lin_nt = sph_mod.getFn("linear_nt") orelse return error.M6MissingFn;
+        var nt_opt = try rewrite.optimizeGraph(gpa, &tp, lin_nt);
+        defer nt_opt.deinit(gpa);
+        var qglu_fwd_opt = try rewrite.optimizeGraph(gpa, &tp, sph_qglu);
+        defer qglu_fwd_opt.deinit(gpa);
+
+        const ptx_rms = try ptx.emitKernelPtx(gpa, &tp, &rms1024_opt, "qhn_rms1024", .sm_120a, .bf16);
+        defer gpa.free(ptx_rms);
+        const ptx_gemm = try ptx.emitKernelPtx(gpa, &tp, &nt_opt, "qhn_gemm_nt", .sm_120a, .bf16);
+        defer gpa.free(ptx_gemm);
+        const ptx_qglu = try ptx.emitKernelPtx(gpa, &tp, &qglu_fwd_opt, "qhn_qglu_fwd", .sm_120a, .bf16);
+        defer gpa.free(ptx_qglu);
+
+        const c_rms = try cuda_run.assemblePtx(gpa, io, ptx_rms, .sm_120a, "m6_rms");
+        defer gpa.free(c_rms.cubin);
+        const c_gemm = try cuda_run.assemblePtx(gpa, io, ptx_gemm, .sm_120a, "m6_gemm");
+        defer gpa.free(c_gemm.cubin);
+        const c_qglu = try cuda_run.assemblePtx(gpa, io, ptx_qglu, .sm_120a, "m6_qglu");
+        defer gpa.free(c_qglu.cubin);
+        if (!c_rms.zero_spills or !c_gemm.zero_spills or !c_qglu.zero_spills) return error.M6PtxSpill;
+
+        cuda_run.ensureCtx();
+        var m_rms: cuda_run.CUmodule = null;
+        var m_gemm: cuda_run.CUmodule = null;
+        var m_qglu: cuda_run.CUmodule = null;
+        cuda_run.check(cuda_run.cuModuleLoadData(&m_rms, c_rms.cubin.ptr), "m_rms");
+        defer _ = cuda_run.cuModuleUnload(m_rms);
+        cuda_run.check(cuda_run.cuModuleLoadData(&m_gemm, c_gemm.cubin.ptr), "m_gemm");
+        defer _ = cuda_run.cuModuleUnload(m_gemm);
+        cuda_run.check(cuda_run.cuModuleLoadData(&m_qglu, c_qglu.cubin.ptr), "m_qglu");
+        defer _ = cuda_run.cuModuleUnload(m_qglu);
+
+        var f_rms: cuda_run.CUfunction = null;
+        var f_gemm: cuda_run.CUfunction = null;
+        var f_qglu: cuda_run.CUfunction = null;
+        cuda_run.check(cuda_run.cuModuleGetFunction(&f_rms, m_rms, "qhn_rms1024"), "f_rms");
+        cuda_run.check(cuda_run.cuModuleGetFunction(&f_gemm, m_gemm, "qhn_gemm_nt"), "f_gemm");
+        cuda_run.check(cuda_run.cuModuleGetFunction(&f_qglu, m_qglu, "qhn_qglu_fwd"), "f_qglu");
+
+        const T: usize = 1024;
+        const D: usize = 1024;
+        const N_el = T * D;
+        const hx = try gpa.alloc(u16, N_el);
+        defer gpa.free(hx);
+        const hwu = try gpa.alloc(u16, D * D);
+        defer gpa.free(hwu);
+        const hwz = try gpa.alloc(u16, D * D);
+        defer gpa.free(hwz);
+        const hwo = try gpa.alloc(u16, D * D);
+        defer gpa.free(hwo);
+        const hout = try gpa.alloc(u16, N_el);
+        defer gpa.free(hout);
+
+        for (0..N_el) |i| {
+            const f: f32 = @floatFromInt((i & 255) + 1);
+            hx[i] = cuda_run.f32ToBf16(@sin(f * 0.13) + 0.2 * @cos(f * 0.29));
+            hwu[i] = cuda_run.f32ToBf16(0.03 * @cos(f * 0.17));
+            hwz[i] = cuda_run.f32ToBf16(0.03 * @sin(f * 0.23));
+            hwo[i] = cuda_run.f32ToBf16(0.03 * @cos(f * 0.31));
+        }
+
+        var dx: cuda_run.CUdeviceptr = 0;
+        var dxn: cuda_run.CUdeviceptr = 0;
+        var dwu: cuda_run.CUdeviceptr = 0;
+        var dwz: cuda_run.CUdeviceptr = 0;
+        var dwo: cuda_run.CUdeviceptr = 0;
+        var du: cuda_run.CUdeviceptr = 0;
+        var dz: cuda_run.CUdeviceptr = 0;
+        var dh: cuda_run.CUdeviceptr = 0;
+        var dout: cuda_run.CUdeviceptr = 0;
+        const nb = N_el * 2;
+        for ([_]*cuda_run.CUdeviceptr{ &dx, &dxn, &dwu, &dwz, &dwo, &du, &dz, &dh, &dout }) |dp| {
+            cuda_run.check(cuda_run.cuMemAlloc_v2(dp, nb), "m6_alloc");
+        }
+        defer for ([_]cuda_run.CUdeviceptr{ dx, dxn, dwu, dwz, dwo, du, dz, dh, dout }) |dp| {
+            _ = cuda_run.cuMemFree_v2(dp);
+        };
+        cuda_run.check(cuda_run.cuMemcpyHtoD_v2(dx, hx.ptr, nb), "cp_x");
+        cuda_run.check(cuda_run.cuMemcpyHtoD_v2(dwu, hwu.ptr, nb), "cp_wu");
+        cuda_run.check(cuda_run.cuMemcpyHtoD_v2(dwz, hwz.ptr, nb), "cp_wz");
+        cuda_run.check(cuda_run.cuMemcpyHtoD_v2(dwo, hwo.ptr, nb), "cp_wo");
+
+        var t_u32: u32 = T;
+        var one_u32: u32 = 1;
+        var nq_u32: u32 = @intCast(N_el / 4);
+        var p_rms = [_]?*anyopaque{ @ptrCast(&dx), @ptrCast(&dxn), @ptrCast(&t_u32) };
+        var p_wu = [_]?*anyopaque{ @ptrCast(&dxn), @ptrCast(&dwu), @ptrCast(&du), @ptrCast(&one_u32) };
+        var p_wz = [_]?*anyopaque{ @ptrCast(&dxn), @ptrCast(&dwz), @ptrCast(&dz), @ptrCast(&one_u32) };
+        var p_qglu = [_]?*anyopaque{ @ptrCast(&du), @ptrCast(&dz), @ptrCast(&dh), @ptrCast(&nq_u32) };
+        var p_wo = [_]?*anyopaque{ @ptrCast(&dh), @ptrCast(&dwo), @ptrCast(&dout), @ptrCast(&one_u32) };
+
+        const gl = ptx.matmulLaunch(&nt_opt, 1).?;
+        const rms_bs = ptx.collectiveBlockDim(&rms1024_opt).?;
+        const block_ms = try cuda_run.runDualStreamGraph(
+            .{ .func = f_rms, .grid_x = T, .block_x = rms_bs, .stream_idx = 0, .params = &p_rms },
+            .{ .func = f_gemm, .grid_x = gl.grid_x, .block_x = gl.block_x, .stream_idx = 0, .params = &p_wu },
+            .{ .func = f_gemm, .grid_x = gl.grid_x, .block_x = gl.block_x, .stream_idx = 1, .params = &p_wz },
+            &.{
+                .{ .func = f_qglu, .grid_x = (nq_u32 + 255) / 256, .block_x = 256, .stream_idx = 0, .params = &p_qglu },
+                .{ .func = f_gemm, .grid_x = gl.grid_x, .block_x = gl.block_x, .stream_idx = 0, .params = &p_wo },
+            },
+            10,
+            50,
+        );
+        cuda_run.check(cuda_run.cuMemcpyDtoH_v2(hout.ptr, dout, nb), "d2h_out");
+
+        // Exact CPU reference parity on row 0 across all 5 fused-graph stages!
+        var xn0: [D]f64 = undefined;
+        var ssq0: f64 = 0.0;
+        for (0..D) |d| {
+            const v: f64 = cuda_run.bf16ToF32(hx[d]);
+            ssq0 += v * v;
+        }
+        const inv0 = 1.0 / @sqrt(ssq0 / @as(f64, D) + 1.0e-6);
+        for (0..D) |d| xn0[d] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(@as(f64, cuda_run.bf16ToF32(hx[d])) * inv0)));
+
+        var uv0: [D]f64 = undefined;
+        var z0: [D]f64 = undefined;
+        for (0..D) |j| {
+            var au: f64 = 0.0;
+            var az: f64 = 0.0;
+            for (0..D) |k| {
+                au += xn0[k] * @as(f64, cuda_run.bf16ToF32(hwu[j * D + k]));
+                az += xn0[k] * @as(f64, cuda_run.bf16ToF32(hwz[j * D + k]));
+            }
+            uv0[j] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(au)));
+            z0[j] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(az)));
+        }
+        var h0: [D]f64 = undefined;
+        for (0..D / 4) |q| {
+            const u = uv0[q * 4 ..][0..4];
+            const z = z0[q * 4 ..][0..4];
+            const s = 0.25 * (1.0 + z[0] / @sqrt(1.0 + z[0] * z[0] + z[1] * z[1] + z[2] * z[2] + z[3] * z[3]));
+            const p = [4]f64{ z[0] * s, z[1] * s, z[2] * s, z[3] * s };
+            const hr = [4]f64{
+                u[0] * p[0] - u[1] * p[1] - u[2] * p[2] - u[3] * p[3],
+                u[0] * p[1] + u[1] * p[0] + u[2] * p[3] - u[3] * p[2],
+                u[0] * p[2] - u[1] * p[3] + u[2] * p[0] + u[3] * p[1],
+                u[0] * p[3] + u[1] * p[2] - u[2] * p[1] + u[3] * p[0],
+            };
+            for (0..4) |k| h0[q * 4 + k] = cuda_run.bf16ToF32(cuda_run.f32ToBf16(@floatCast(hr[k])));
+        }
+        var blk_err: f64 = 0.0;
+        for ([_]usize{ 0, 17, 511, 1023 }) |col| {
+            var ao: f64 = 0.0;
+            for (0..D) |k| ao += h0[k] * @as(f64, cuda_run.bf16ToF32(hwo[col * D + k]));
+            blk_err = @max(blk_err, @abs(@as(f64, cuda_run.bf16ToF32(hout[col])) - ao));
+        }
+        if (blk_err > 2e-2) return error.M6QhnBlockParityFailed;
+
+        const blk_flops = 3.0 * 2.0 * @as(f64, T) * @as(f64, D) * @as(f64, D);
+        const blk_tf = (blk_flops / 1e12) / (block_ms / 1e3);
+        if (verbose) std.debug.print("  [PASS] M6.1 Live RTX 5090 Full QHN Block (5 .sph kernels, s0||s1 CUDA Graph): {d:.3} ms ({d:.1} TFLOP/s eff., err={e:.2})\n", .{
+            block_ms, blk_tf, blk_err,
+        });
+    } else if (verbose) {
+        std.debug.print("  [SKIP] M6.1 Live CUDA Graph QHN block skipped (-Dcuda=false pure CPU build)\n", .{});
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M6a COMPLETE] All categorical, PTX Tensor Core, closure, x86_64 & CUDA Graph gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-5 categorical proofs, autodiff, rewrites, PTX Tensor Cores, closures, and native x86_64" {
+test "milestone 0-6a categorical proofs, autodiff, PTX Tensor Cores, closures, x86_64, and QHN CUDA Graph" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

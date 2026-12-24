@@ -14,6 +14,8 @@ pub const CUmodule = ?*anyopaque;
 pub const CUfunction = ?*anyopaque;
 pub const CUstream = ?*anyopaque;
 pub const CUevent = ?*anyopaque;
+pub const CUgraph = ?*anyopaque;
+pub const CUgraphExec = ?*anyopaque;
 pub const CUdeviceptr = u64;
 
 pub extern "c" fn cuInit(Flags: c_uint) CUresult;
@@ -47,6 +49,96 @@ pub extern "c" fn cuEventDestroy_v2(hEvent: CUevent) CUresult;
 pub extern "c" fn cuEventRecord(hEvent: CUevent, hStream: CUstream) CUresult;
 pub extern "c" fn cuEventSynchronize(hEvent: CUevent) CUresult;
 pub extern "c" fn cuEventElapsedTime(pMilliseconds: *f32, hStart: CUevent, hEnd: CUevent) CUresult;
+pub extern "c" fn cuStreamCreate(phStream: *CUstream, Flags: c_uint) CUresult;
+pub extern "c" fn cuStreamDestroy_v2(hStream: CUstream) CUresult;
+pub extern "c" fn cuStreamSynchronize(hStream: CUstream) CUresult;
+pub extern "c" fn cuStreamWaitEvent(hStream: CUstream, hEvent: CUevent, Flags: c_uint) CUresult;
+pub extern "c" fn cuStreamBeginCapture_v2(hStream: CUstream, mode: c_int) CUresult;
+pub extern "c" fn cuStreamEndCapture(hStream: CUstream, phGraph: *CUgraph) CUresult;
+pub extern "c" fn cuGraphInstantiateWithFlags(phGraphExec: *CUgraphExec, hGraph: CUgraph, flags: u64) CUresult;
+pub extern "c" fn cuGraphLaunch(hGraphExec: CUgraphExec, hStream: CUstream) CUresult;
+pub extern "c" fn cuGraphExecDestroy(hGraphExec: CUgraphExec) CUresult;
+pub extern "c" fn cuGraphDestroy(hGraph: CUgraph) CUresult;
+
+pub fn ensureCtx() void {
+    check(cuInit(0), "cuInit");
+    var dev: CUdevice = 0;
+    check(cuDeviceGet(&dev, 0), "cuDeviceGet");
+    var ctx: CUcontext = null;
+    check(cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+    check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+}
+
+pub const KernelSpec = struct {
+    func: CUfunction,
+    grid_x: u32,
+    block_x: u32,
+    stream_idx: u1, // 0 = s0, 1 = s1 (concurrent dual-stream execution!)
+    params: []?*anyopaque,
+};
+
+/// Executes a multi-kernel DAG on 2 concurrent CUDA streams (`s0 || s1` with event fork/join),
+/// captures it into a native CUDA Graph (`CUgraphExec`), replays it `iters` times, and returns median/mean `ms`.
+pub fn runDualStreamGraph(
+    pre_k: KernelSpec,
+    branch_s0: KernelSpec,
+    branch_s1: KernelSpec,
+    post_ks: []const KernelSpec,
+    warmup: u32,
+    iters: u32,
+) !f64 {
+    ensureCtx();
+    var s0: CUstream = null;
+    var s1: CUstream = null;
+    var ev_fork: CUevent = null;
+    var ev_join: CUevent = null;
+    var ev_t0: CUevent = null;
+    var ev_t1: CUevent = null;
+    check(cuStreamCreate(&s0, 1), "s0");
+    defer _ = cuStreamDestroy_v2(s0);
+    check(cuStreamCreate(&s1, 1), "s1");
+    defer _ = cuStreamDestroy_v2(s1);
+    check(cuEventCreate(&ev_fork, 2), "ev_fork"); // CU_EVENT_DISABLE_TIMING = 2
+    defer _ = cuEventDestroy_v2(ev_fork);
+    check(cuEventCreate(&ev_join, 2), "ev_join");
+    defer _ = cuEventDestroy_v2(ev_join);
+    check(cuEventCreate(&ev_t0, 0), "ev_t0");
+    defer _ = cuEventDestroy_v2(ev_t0);
+    check(cuEventCreate(&ev_t1, 0), "ev_t1");
+    defer _ = cuEventDestroy_v2(ev_t1);
+
+    // Capture concurrent fork-join DAG into a native CUDA Graph on `s0` (CU_STREAM_CAPTURE_MODE_GLOBAL = 0).
+    check(cuStreamBeginCapture_v2(s0, 0), "beginCap");
+    check(cuLaunchKernel(pre_k.func, pre_k.grid_x, 1, 1, pre_k.block_x, 1, 1, 0, s0, pre_k.params.ptr, null), "pre");
+    check(cuEventRecord(ev_fork, s0), "recFork");
+    check(cuStreamWaitEvent(s1, ev_fork, 0), "waitFork");
+    // Concurrent dual-stream Tensor Core projections: `s0 || s1`!
+    check(cuLaunchKernel(branch_s0.func, branch_s0.grid_x, 1, 1, branch_s0.block_x, 1, 1, 0, s0, branch_s0.params.ptr, null), "br0");
+    check(cuLaunchKernel(branch_s1.func, branch_s1.grid_x, 1, 1, branch_s1.block_x, 1, 1, 0, s1, branch_s1.params.ptr, null), "br1");
+    check(cuEventRecord(ev_join, s1), "recJoin");
+    check(cuStreamWaitEvent(s0, ev_join, 0), "waitJoin");
+    for (post_ks) |pk| {
+        check(cuLaunchKernel(pk.func, pk.grid_x, 1, 1, pk.block_x, 1, 1, 0, s0, pk.params.ptr, null), "post");
+    }
+    var graph: CUgraph = null;
+    check(cuStreamEndCapture(s0, &graph), "endCap");
+    defer _ = cuGraphDestroy(graph);
+
+    var gexec: CUgraphExec = null;
+    check(cuGraphInstantiateWithFlags(&gexec, graph, 0), "instGraph");
+    defer _ = cuGraphExecDestroy(gexec);
+
+    for (0..warmup) |_| check(cuGraphLaunch(gexec, s0), "warmGraph");
+    check(cuStreamSynchronize(s0), "syncWarm");
+
+    check(cuEventRecord(ev_t0, s0), "t0");
+    for (0..iters) |_| check(cuGraphLaunch(gexec, s0), "runGraph");
+    check(cuEventRecord(ev_t1, s0), "t1");
+    check(cuEventSynchronize(ev_t1), "syncT1");
+    var ms: f32 = 0.0;
+    check(cuEventElapsedTime(&ms, ev_t0, ev_t1), "elapsedGraph");
+    return @as(f64, ms) / @as(f64, @floatFromInt(iters));
+}
 
 pub fn check(rc: CUresult, label: []const u8) void {
     if (rc != 0) std.debug.panic("CUDA error in {s}: rc={d}", .{ label, rc });
