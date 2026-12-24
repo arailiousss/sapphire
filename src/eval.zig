@@ -28,7 +28,6 @@ pub const Value = union(enum) {
 pub const EvalError = error{
     IndexOutOfBounds,
     DivideByZero,
-    UnsupportedExtern,
     RuntimeTypeError,
     OutOfMemory,
 };
@@ -193,18 +192,30 @@ pub fn evalGraph(
             .scan => |sc| {
                 const sg = &g.sub_graphs.items[sc.step];
                 var state_v = wvals[ins[0]];
-                const xs = store.get(wvals[ins[1]]).array;
-                if (xs.len != sc.steps) return error.RuntimeTypeError;
-                const ys = try gpa.alloc(ValId, sc.steps);
-                errdefer gpa.free(ys);
-                for (0..sc.steps) |t| {
-                    const step_out = try evalGraph(gpa, store, sg, &.{ state_v, xs[t] });
+                const n_in_arr = ins.len - 1;
+                const n_out_arr = outs.len - 1;
+                const in_arrs = try gpa.alloc([]const ValId, n_in_arr);
+                defer gpa.free(in_arrs);
+                for (0..n_in_arr) |i| {
+                    in_arrs[i] = store.get(wvals[ins[1 + i]]).array;
+                    if (in_arrs[i].len != sc.steps) return error.RuntimeTypeError;
+                }
+                const out_arrs = try gpa.alloc([]ValId, n_out_arr);
+                defer gpa.free(out_arrs);
+                for (0..n_out_arr) |j| out_arrs[j] = try gpa.alloc(ValId, sc.steps);
+                const step_in = try gpa.alloc(ValId, ins.len);
+                defer gpa.free(step_in);
+                for (0..sc.steps) |k| {
+                    const t = if (sc.reverse) sc.steps - 1 - k else k;
+                    step_in[0] = state_v;
+                    for (0..n_in_arr) |i| step_in[1 + i] = in_arrs[i][t];
+                    const step_out = try evalGraph(gpa, store, sg, step_in);
                     defer gpa.free(step_out);
                     state_v = step_out[0];
-                    ys[t] = step_out[1];
+                    for (0..n_out_arr) |j| out_arrs[j][t] = step_out[1 + j];
                 }
                 wvals[outs[0]] = state_v;
-                wvals[outs[1]] = try store.put(gpa, .{ .array = ys });
+                for (0..n_out_arr) |j| wvals[outs[1 + j]] = try store.put(gpa, .{ .array = out_arrs[j] });
             },
             .map => |m| {
                 const bg = &g.sub_graphs.items[m.body];
@@ -312,7 +323,6 @@ pub fn evalGraph(
                 store.vals.items[bid].buf = &.{};
                 wvals[outs[0]] = try store.put(gpa, .unit);
             },
-            .extern_op => return error.UnsupportedExtern,
         }
     }
 

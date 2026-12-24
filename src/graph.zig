@@ -58,10 +58,10 @@ pub const Op = union(enum) {
     index, // (T^N, Bits) -> T
     set, // (T^N, Bits, T) -> T^N
 
-    // Choice & Feedback (⊕, Tr_⊕, Counted Scan Tr_⊗)
+    // Choice & Feedback (⊕, Tr_⊕, Counted Bidirectional Multi-Array Scan Tr_⊗)
     branch: struct { left: SubGraphId, right: SubGraphId },
     loop_sum: struct { step: SubGraphId }, // Tr_⊕: step(S) -> B ⊕ S
-    scan: struct { step: SubGraphId, steps: u32 }, // Tr_⊗: step(S, X) -> (S, Y)
+    scan: struct { step: SubGraphId, steps: u32, reverse: bool = false }, // Tr_⊗: step(S, X...) -> (S, Y...)
 
     // Collective Array Functors (Map, Contraction Σ_N ⊣ Diagonal Δ_N in D)
     map: struct { body: SubGraphId, len: u32 },
@@ -83,9 +83,6 @@ pub const Op = union(enum) {
     load_buf, // (b: Buf, idx: Bits) -> (Buf, Bits)
     store_buf, // (b: Buf, idx: Bits, val: Bits) -> Buf
     free_buf, // (b: Buf) -> 1
-
-    // Linear Hardware Edge
-    extern_op: []const u8,
 };
 
 pub const Node = struct {
@@ -421,18 +418,20 @@ pub const Graph = struct {
                 if (!sr.is_pure) is_pure.* = false;
             },
             .scan => |sc| {
-                if (ins.len != 2 or outs.len != 2) return error.ArityMismatch;
+                if (ins.len < 2 or outs.len < 1) return error.ArityMismatch;
                 if (sc.step >= self.sub_graphs.items.len) return error.InvalidSubGraph;
                 const sg = &self.sub_graphs.items[sc.step];
-                if (sg.inputs.items.len != 2 or sg.outputs.items.len != 2) return error.ArityMismatch;
+                if (sg.inputs.items.len != ins.len or sg.outputs.items.len != outs.len) return error.ArityMismatch;
                 const s_ty = wt[ins[0]];
-                const xs_ty = tp.get(wt[ins[1]]);
-                const ys_ty = tp.get(wt[outs[1]]);
-                if (xs_ty != .array or xs_ty.array.len != sc.steps) return error.TypeMismatch;
-                if (ys_ty != .array or ys_ty.array.len != sc.steps) return error.TypeMismatch;
-                if (wt[outs[0]] != s_ty) return error.TypeMismatch;
-                if (sg.wires.items[sg.inputs.items[0]] != s_ty or sg.wires.items[sg.inputs.items[1]] != xs_ty.array.elem) return error.TypeMismatch;
-                if (sg.wires.items[sg.outputs.items[0]] != s_ty or sg.wires.items[sg.outputs.items[1]] != ys_ty.array.elem) return error.TypeMismatch;
+                if (wt[outs[0]] != s_ty or sg.wires.items[sg.inputs.items[0]] != s_ty or sg.wires.items[sg.outputs.items[0]] != s_ty) return error.TypeMismatch;
+                for (ins[1..], 1..) |iw, i| {
+                    const xt = tp.get(wt[iw]);
+                    if (xt != .array or xt.array.len != sc.steps or sg.wires.items[sg.inputs.items[i]] != xt.array.elem) return error.TypeMismatch;
+                }
+                for (outs[1..], 1..) |ow, j| {
+                    const yt = tp.get(wt[ow]);
+                    if (yt != .array or yt.array.len != sc.steps or sg.wires.items[sg.outputs.items[j]] != yt.array.elem) return error.TypeMismatch;
+                }
                 const sr = try sg.validate(gpa, tp);
                 if (!sr.is_differentiable) is_diff.* = false;
                 if (!sr.is_pure) is_pure.* = false;
@@ -557,10 +556,6 @@ pub const Graph = struct {
                 if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
                 const b0 = tp.get(wt[ins[0]]);
                 if (b0 != .cap or b0.cap != .buf or wt[outs[0]] != TypePool.UNIT) return error.TypeMismatch;
-            },
-            .extern_op => {
-                is_diff.* = false;
-                is_pure.* = false;
             },
         }
     }

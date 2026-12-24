@@ -154,51 +154,28 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
             .scan => |sc| {
                 const sg = &fwd.sub_graphs.items[sc.step];
                 const s_ty = fwd.wires.items[ins[0]];
-                const x_arr = tp.get(fwd.wires.items[ins[1]]).array;
-                const y_arr = tp.get(fwd.wires.items[outs[1]]).array;
-                const ys_pair_elem = try tp.tensor(gpa, y_arr.elem, s_ty);
-                const ys_pair_arr = try tp.array(gpa, ys_pair_elem, sc.steps);
+                const hs_ty = try tp.array(gpa, s_ty, sc.steps);
 
-                // Augmented step: (h_t: S, x_t: X) -> (h_{t+1}: S, pair(y_t, h_t): Y ⊗ S)
+                // Augmented multi-output step: (h_t, x_0..x_{m-1}) -> (h_next, y_0..y_{k-1}, h_t) — ZERO shuffle nodes!
                 var step_aug = Graph{};
                 errdefer step_aug.deinit(gpa);
-                const sh = try step_aug.addInput(gpa, s_ty);
-                const sx = try step_aug.addInput(gpa, x_arr.elem);
-                const s_outs = try step_aug.inlineGraph(gpa, sg, &.{ sh, sx });
+                const s_ins = try gpa.alloc(Wire, sg.inputs.items.len);
+                defer gpa.free(s_ins);
+                for (sg.inputs.items, 0..) |sw, i| s_ins[i] = try step_aug.addInput(gpa, sg.wires.items[sw]);
+                const s_outs = try step_aug.inlineGraph(gpa, sg, s_ins);
                 defer gpa.free(s_outs);
-                const y_and_h = try step_aug.emit(gpa, .pair, &.{ s_outs[1], sh }, ys_pair_elem);
-                try step_aug.addOutput(gpa, s_outs[0]);
-                try step_aug.addOutput(gpa, y_and_h);
+                for (s_outs) |ow| try step_aug.addOutput(gpa, ow);
+                try step_aug.addOutput(gpa, s_ins[0]); // save entering state h_t directly as extra output array!
 
                 const aug_id = try out.addSubGraph(gpa, step_aug);
-                const aug_out = try out.emitMulti(gpa, .{ .scan = .{ .step = aug_id, .steps = sc.steps } }, &.{ pmap[ins[0]], pmap[ins[1]] }, &.{ s_ty, ys_pair_arr });
-                const h_final = aug_out[0];
-                const yh_arr_w = aug_out[1];
-
-                // Unpack `(Y ⊗ S)^T` into `ys: Y^T` and `hs: S^T`.
-                const pair_tys = try gpa.alloc(TypeId, sc.steps);
-                defer gpa.free(pair_tys);
-                @memset(pair_tys, ys_pair_elem);
-                const yh_slice = try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{yh_arr_w}, pair_tys);
-                const yh_items = try gpa.dupe(Wire, yh_slice);
-                defer gpa.free(yh_items);
-
-                const y_elems = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(y_elems);
-                const h_elems = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(h_elems);
-                for (0..sc.steps) |t| {
-                    const up = try out.emitMulti(gpa, .unpack, &.{yh_items[t]}, &.{ y_arr.elem, s_ty });
-                    y_elems[t] = up[0];
-                    h_elems[t] = up[1];
-                }
-                const ys_w = try out.emit(gpa, .{ .pack_array = sc.steps }, y_elems, fwd.wires.items[outs[1]]);
-                const hs_ty = try tp.array(gpa, s_ty, sc.steps);
-                const hs_w = try out.emit(gpa, .{ .pack_array = sc.steps }, h_elems, hs_ty);
-
-                pmap[outs[0]] = h_final;
-                pmap[outs[1]] = ys_w;
-                saved_hs[ni] = hs_w;
+                tmp_in.clearRetainingCapacity();
+                tmp_ty.clearRetainingCapacity();
+                for (ins) |iw| try tmp_in.append(gpa, pmap[iw]);
+                for (outs) |ow| try tmp_ty.append(gpa, fwd.wires.items[ow]);
+                try tmp_ty.append(gpa, hs_ty);
+                const aug_out = try out.emitMulti(gpa, .{ .scan = .{ .step = aug_id, .steps = sc.steps, .reverse = sc.reverse } }, tmp_in.items, tmp_ty.items);
+                for (outs, 0..) |ow, j| pmap[ow] = aug_out[j];
+                saved_hs[ni] = aug_out[outs.len];
             },
             .map => |m| {
                 const body_clone = try fwd.sub_graphs.items[m.body].clone(gpa);
@@ -345,79 +322,42 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
             .scan => |sc| {
                 const sg = &fwd.sub_graphs.items[sc.step];
                 const s_ty = fwd.wires.items[ins[0]];
-                const x_ty = tp.get(fwd.wires.items[ins[1]]).array.elem;
-                const y_ty = tp.get(fwd.wires.items[outs[1]]).array.elem;
-                const sx_ty = try tp.tensor(gpa, s_ty, x_ty);
-                const rev_elem_ty = try tp.tensor(gpa, sx_ty, y_ty);
-                const rev_arr_ty = try tp.array(gpa, rev_elem_ty, sc.steps);
 
-                // Recursively differentiate `step: (S, X) -> (S, Y)` into `Lens(step)`!
+                // Recursively differentiate `step: (S, X...) -> (S, Y...)` into `Lens(step)`!
                 var step_lens = try diffGraph(gpa, tp, sg);
                 defer step_lens.deinit(gpa);
 
-                // Build reverse scan step: (dh_next: S, ((h_t, x_t), dy_t)) -> (dh_t: S, dx_t: X)
+                // Single reverse-direction multi-array scan: (dh_next, h_t, x_0.., dy_0..) -> (dh_t, dx_0..)!
                 var step_bwd = Graph{};
                 errdefer step_bwd.deinit(gpa);
                 const b_dh_next = try step_bwd.addInput(gpa, s_ty);
-                const b_pack = try step_bwd.addInput(gpa, rev_elem_ty);
-                const b_u1 = try step_bwd.emitMulti(gpa, .unpack, &.{b_pack}, &.{ sx_ty, y_ty });
-                const b_sx = b_u1[0];
-                const b_dy = b_u1[1];
-                const b_u2 = try step_bwd.emitMulti(gpa, .unpack, &.{b_sx}, &.{ s_ty, x_ty });
-                const b_h = b_u2[0];
-                const b_x = b_u2[1];
-                const lens_outs = try step_bwd.inlineGraph(gpa, &step_lens, &.{ b_h, b_x, b_dh_next, b_dy });
+                const b_h = try step_bwd.addInput(gpa, s_ty);
+                const n_x = ins.len - 1;
+                const n_y = outs.len - 1;
+                const lens_in = try gpa.alloc(Wire, sg.inputs.items.len + sg.outputs.items.len);
+                defer gpa.free(lens_in);
+                lens_in[0] = b_h;
+                for (0..n_x) |i| lens_in[1 + i] = try step_bwd.addInput(gpa, sg.wires.items[sg.inputs.items[1 + i]]);
+                lens_in[sg.inputs.items.len] = b_dh_next;
+                for (0..n_y) |j| lens_in[sg.inputs.items.len + 1 + j] = try step_bwd.addInput(gpa, sg.wires.items[sg.outputs.items[1 + j]]);
+                const lens_outs = try step_bwd.inlineGraph(gpa, &step_lens, lens_in);
                 defer gpa.free(lens_outs);
-                // lens_outs = (h_next, y_t, dh_t, dx_t)
-                try step_bwd.addOutput(gpa, lens_outs[2]);
-                try step_bwd.addOutput(gpa, lens_outs[3]);
-
-                // Unpack saved `hs`, primal `xs`, and incoming `dys` and zip in reverse order `T-1 .. 0`.
-                const hs_w = saved_hs[ni].?;
-                const dh_final = try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, outs[0]);
-                const dys_w = try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, outs[1]);
-
-                const s_tys = try gpa.alloc(TypeId, sc.steps);
-                defer gpa.free(s_tys);
-                @memset(s_tys, s_ty);
-                const x_tys = try gpa.alloc(TypeId, sc.steps);
-                defer gpa.free(x_tys);
-                @memset(x_tys, x_ty);
-                const y_tys = try gpa.alloc(TypeId, sc.steps);
-                defer gpa.free(y_tys);
-                @memset(y_tys, y_ty);
-
-                const h_arr = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{hs_w}, s_tys));
-                defer gpa.free(h_arr);
-                const x_arr = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{pmap[ins[1]]}, x_tys));
-                defer gpa.free(x_arr);
-                const dy_arr = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{dys_w}, y_tys));
-                defer gpa.free(dy_arr);
-
-                const rev_items = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(rev_items);
-                for (0..sc.steps) |k| {
-                    const t = sc.steps - 1 - k;
-                    const p_hx = try out.emit(gpa, .pair, &.{ h_arr[t], x_arr[t] }, sx_ty);
-                    rev_items[k] = try out.emit(gpa, .pair, &.{ p_hx, dy_arr[t] }, rev_elem_ty);
-                }
-                const rev_in_w = try out.emit(gpa, .{ .pack_array = sc.steps }, rev_items, rev_arr_ty);
+                // lens_outs = (h_next, y_0.., dh_t, dx_0..)
+                for (sg.outputs.items.len..lens_outs.len) |k| try step_bwd.addOutput(gpa, lens_outs[k]);
 
                 const bwd_id = try out.addSubGraph(gpa, step_bwd);
-                const bwd_outs = try out.emitMulti(gpa, .{ .scan = .{ .step = bwd_id, .steps = sc.steps } }, &.{ dh_final, rev_in_w }, &.{ s_ty, fwd.wires.items[ins[1]] });
-                const dh0_w = bwd_outs[0];
-                const rev_dxs_w = bwd_outs[1];
+                const dh_final = try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, outs[0]);
+                tmp_in.clearRetainingCapacity();
+                tmp_ty.clearRetainingCapacity();
+                try tmp_in.append(gpa, dh_final);
+                try tmp_in.append(gpa, saved_hs[ni].?);
+                for (ins[1..]) |iw| try tmp_in.append(gpa, pmap[iw]);
+                for (outs[1..]) |ow| try tmp_in.append(gpa, try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, ow));
+                for (ins) |iw| try tmp_ty.append(gpa, fwd.wires.items[iw]);
 
-                // Reverse `rev_dxs` back to forward time order `0 .. T-1`.
-                const rev_dx_elems = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{rev_dxs_w}, x_tys));
-                defer gpa.free(rev_dx_elems);
-                const fwd_dx_elems = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(fwd_dx_elems);
-                for (0..sc.steps) |t| fwd_dx_elems[t] = rev_dx_elems[sc.steps - 1 - t];
-                const dxs_w = try out.emit(gpa, .{ .pack_array = sc.steps }, fwd_dx_elems, fwd.wires.items[ins[1]]);
-
-                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dh0_w);
-                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[1], dxs_w);
+                const bwd_outs = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .scan = .{ .step = bwd_id, .steps = sc.steps, .reverse = !sc.reverse } }, tmp_in.items, tmp_ty.items));
+                defer gpa.free(bwd_outs);
+                for (ins, 0..) |iw, i| try addGrad(&out, gpa, tp, grad, fwd.wires.items, iw, bwd_outs[i]);
             },
             .reduce_add => |len| {
                 const dz = grad[outs[0]].?;
@@ -620,75 +560,56 @@ pub fn jvpGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffEr
             .scan => |sc| {
                 const sg = &fwd.sub_graphs.items[sc.step];
                 const s_ty = fwd.wires.items[ins[0]];
-                const x_ty = tp.get(fwd.wires.items[ins[1]]).array.elem;
-                const y_ty = tp.get(fwd.wires.items[outs[1]]).array.elem;
                 const ss_ty = try tp.tensor(gpa, s_ty, s_ty);
-                const xx_ty = try tp.tensor(gpa, x_ty, x_ty);
-                const yy_ty = try tp.tensor(gpa, y_ty, y_ty);
-                const xx_arr_ty = try tp.array(gpa, xx_ty, sc.steps);
-                const yy_arr_ty = try tp.array(gpa, yy_ty, sc.steps);
 
                 var step_jvp = try jvpGraph(gpa, tp, sg);
                 defer step_jvp.deinit(gpa);
 
-                // Paired step: (pair(h, th), pair(x, tx)) -> (pair(h', th'), pair(y, ty))
+                // Direct multi-array tangent scan: (pair(h, th), x..., tx...) -> (pair(h', th'), y..., ty...)!
                 var step_p = Graph{};
                 errdefer step_p.deinit(gpa);
                 const st_in = try step_p.addInput(gpa, ss_ty);
-                const x_in = try step_p.addInput(gpa, xx_ty);
                 const u_st = try step_p.emitMulti(gpa, .unpack, &.{st_in}, &.{ s_ty, s_ty });
                 const p_h = u_st[0];
                 const t_h = u_st[1];
-                const u_x = try step_p.emitMulti(gpa, .unpack, &.{x_in}, &.{ x_ty, x_ty });
-                const p_x = u_x[0];
-                const t_x = u_x[1];
-                const j_outs = try step_p.inlineGraph(gpa, &step_jvp, &.{ p_h, p_x, t_h, t_x });
+                const n_x = ins.len - 1;
+                const n_y = outs.len - 1;
+                const j_in = try gpa.alloc(Wire, 2 * sg.inputs.items.len);
+                defer gpa.free(j_in);
+                j_in[0] = p_h;
+                for (0..n_x) |i| j_in[1 + i] = try step_p.addInput(gpa, sg.wires.items[sg.inputs.items[1 + i]]);
+                j_in[sg.inputs.items.len] = t_h;
+                for (0..n_x) |i| j_in[sg.inputs.items.len + 1 + i] = try step_p.addInput(gpa, sg.wires.items[sg.inputs.items[1 + i]]);
+                const j_outs = try step_p.inlineGraph(gpa, &step_jvp, j_in);
                 defer gpa.free(j_outs);
-                // j_outs = (h', y, th', ty)
-                const st_next = try step_p.emit(gpa, .pair, &.{ j_outs[0], j_outs[2] }, ss_ty);
-                const y_pair = try step_p.emit(gpa, .pair, &.{ j_outs[1], j_outs[3] }, yy_ty);
+                // j_outs = (h', y_0.., th', ty_0..)
+                const st_next = try step_p.emit(gpa, .pair, &.{ j_outs[0], j_outs[sg.outputs.items.len] }, ss_ty);
                 try step_p.addOutput(gpa, st_next);
-                try step_p.addOutput(gpa, y_pair);
+                for (0..n_y) |j| try step_p.addOutput(gpa, j_outs[1 + j]);
+                for (0..n_y) |j| try step_p.addOutput(gpa, j_outs[sg.outputs.items.len + 1 + j]);
 
-                // Pack `(xs, txs)` into `(X ⊗ X)^steps`.
-                const x_tys = try gpa.alloc(TypeId, sc.steps);
-                defer gpa.free(x_tys);
-                @memset(x_tys, x_ty);
-                const p_xs = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{pmap[ins[1]]}, x_tys));
-                defer gpa.free(p_xs);
-                const t_xs = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{tmap[ins[1]]}, x_tys));
-                defer gpa.free(t_xs);
-                const xx_items = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(xx_items);
-                for (0..sc.steps) |t| xx_items[t] = try out.emit(gpa, .pair, &.{ p_xs[t], t_xs[t] }, xx_ty);
-                const xx_arr_w = try out.emit(gpa, .{ .pack_array = sc.steps }, xx_items, xx_arr_ty);
                 const st0_w = try out.emit(gpa, .pair, &.{ pmap[ins[0]], tmap[ins[0]] }, ss_ty);
-
                 const sp_id = try out.addSubGraph(gpa, step_p);
-                const sc_outs = try out.emitMulti(gpa, .{ .scan = .{ .step = sp_id, .steps = sc.steps } }, &.{ st0_w, xx_arr_w }, &.{ ss_ty, yy_arr_ty });
-                const st_fin = sc_outs[0];
-                const yy_arr_w = sc_outs[1];
+                var sc_in: std.ArrayList(Wire) = .empty;
+                defer sc_in.deinit(gpa);
+                var sc_ty: std.ArrayList(TypeId) = .empty;
+                defer sc_ty.deinit(gpa);
+                try sc_in.append(gpa, st0_w);
+                for (ins[1..]) |iw| try sc_in.append(gpa, pmap[iw]);
+                for (ins[1..]) |iw| try sc_in.append(gpa, tmap[iw]);
+                try sc_ty.append(gpa, ss_ty);
+                for (outs[1..]) |ow| try sc_ty.append(gpa, fwd.wires.items[ow]);
+                for (outs[1..]) |ow| try sc_ty.append(gpa, fwd.wires.items[ow]);
 
-                const u_fin = try out.emitMulti(gpa, .unpack, &.{st_fin}, &.{ s_ty, s_ty });
+                const sc_outs = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .scan = .{ .step = sp_id, .steps = sc.steps, .reverse = sc.reverse } }, sc_in.items, sc_ty.items));
+                defer gpa.free(sc_outs);
+                const u_fin = try out.emitMulti(gpa, .unpack, &.{sc_outs[0]}, &.{ s_ty, s_ty });
                 pmap[outs[0]] = u_fin[0];
                 tmap[outs[0]] = u_fin[1];
-
-                const yy_tys = try gpa.alloc(TypeId, sc.steps);
-                defer gpa.free(yy_tys);
-                @memset(yy_tys, yy_ty);
-                const yy_elems = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = sc.steps }, &.{yy_arr_w}, yy_tys));
-                defer gpa.free(yy_elems);
-                const p_ys = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(p_ys);
-                const t_ys = try gpa.alloc(Wire, sc.steps);
-                defer gpa.free(t_ys);
-                for (0..sc.steps) |t| {
-                    const uy = try out.emitMulti(gpa, .unpack, &.{yy_elems[t]}, &.{ y_ty, y_ty });
-                    p_ys[t] = uy[0];
-                    t_ys[t] = uy[1];
+                for (0..n_y) |j| {
+                    pmap[outs[1 + j]] = sc_outs[1 + j];
+                    tmap[outs[1 + j]] = sc_outs[1 + n_y + j];
                 }
-                pmap[outs[1]] = try out.emit(gpa, .{ .pack_array = sc.steps }, p_ys, fwd.wires.items[outs[1]]);
-                tmap[outs[1]] = try out.emit(gpa, .{ .pack_array = sc.steps }, t_ys, fwd.wires.items[outs[1]]);
             },
             .reduce_add => |len| {
                 pmap[outs[0]] = try out.emit(gpa, .{ .reduce_add = len }, &.{pmap[ins[0]]}, TypePool.REAL);

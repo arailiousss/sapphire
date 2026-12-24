@@ -105,6 +105,11 @@ fn linear_nn(a: Mat[1024, 1024], b: Mat[1024, 1024]) -> Mat[1024, 1024] {
     matmul(a, b)
 }
 
+// Symmetric self-product (`X X^T`): automatically recognized as half-FLOP SYRK on Tensor Cores!
+fn syrk1024(x: Mat[1024, 1024]) -> Mat[1024, 1024] {
+    matmul(x, transpose(x))
+}
+
 // 8. Higher-Order Linear Closures (⊗ ⊣ ⊸) & Benton `!` Promotion (F ⊣ U).
 //    `apply_twice` takes a reusable `!`-boxed linear closure; `quad_ho` β-reduces straight into D!
 fn apply_twice(f: !(R -o R), x: R) -> R {

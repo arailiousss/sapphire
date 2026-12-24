@@ -427,54 +427,89 @@ fn emitGraphBody(
             .scan => |sc| {
                 const sg = &g.sub_graphs.items[sc.step];
                 const s_sz = slotSize(tp, g.wires.items[ins[0]]);
-                const x_sz = slotSize(tp, tp.get(g.wires.items[ins[1]]).array.elem);
-                const y_sz = slotSize(tp, tp.get(g.wires.items[outs[1]]).array.elem);
+                const n_x = ins.len - 1;
+                const n_y = outs.len - 1;
 
                 const st_base = a.allocSlots(s_sz);
                 const st_nxt = a.allocSlots(s_sz);
-                const ys_base = a.allocSlots(@as(usize, sc.steps) * y_sz);
                 wslot[outs[0]] = st_base;
-                wslot[outs[1]] = ys_base;
+
+                const x_szs = try gpa.alloc(usize, n_x);
+                defer gpa.free(x_szs);
+                const x_curs = try gpa.alloc(usize, n_x);
+                defer gpa.free(x_curs);
+                for (0..n_x) |i| {
+                    x_szs[i] = slotSize(tp, tp.get(g.wires.items[ins[1 + i]]).array.elem);
+                    x_curs[i] = a.allocSlots(x_szs[i]);
+                }
+
+                const y_szs = try gpa.alloc(usize, n_y);
+                defer gpa.free(y_szs);
+                const y_curs = try gpa.alloc(usize, n_y);
+                defer gpa.free(y_curs);
+                for (0..n_y) |j| {
+                    y_szs[j] = slotSize(tp, tp.get(g.wires.items[outs[1 + j]]).array.elem);
+                    y_curs[j] = a.allocSlots(y_szs[j]);
+                    wslot[outs[1 + j]] = a.allocSlots(@as(usize, sc.steps) * y_szs[j]);
+                }
+
+                const step_ins = try gpa.alloc(usize, ins.len);
+                defer gpa.free(step_ins);
+                step_ins[0] = st_base;
+                for (0..n_x) |i| step_ins[1 + i] = x_curs[i];
+
+                const step_outs = try gpa.alloc(usize, outs.len);
+                defer gpa.free(step_outs);
+                step_outs[0] = st_nxt;
+                for (0..n_y) |j| step_outs[1 + j] = y_curs[j];
 
                 try a.copySlots(st_base, wslot[ins[0]], s_sz);
-                // Native counted loop using stack-saved step index & inline step body.
-                const x_cur = a.allocSlots(x_sz);
-                const y_cur = a.allocSlots(y_sz);
                 const idx_slot = a.allocSlots(1);
-                try a.movRaxImm64(0);
+                try a.movRaxImm64(if (sc.reverse) sc.steps - 1 else 0);
                 try a.stRaxSlot(idx_slot);
                 const lp_top = a.code.items.len;
 
-                // Load x[t] into x_cur using r9 = idx * x_sz
-                try a.movRaxImm64(x_sz);
-                try a.ldRcxSlot(idx_slot);
-                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1 }); // imul rax, rcx
-                try a.emit(&.{ 0x49, 0x89, 0xC1 }); // mov r9, rax
-                for (0..x_sz) |k| {
-                    try a.ldRaxIndexedR9(wslot[ins[1]] + k);
-                    try a.stRaxSlot(x_cur + k);
+                for (0..n_x) |i| {
+                    try a.movRaxImm64(x_szs[i]);
+                    try a.ldRcxSlot(idx_slot);
+                    try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1, 0x49, 0x89, 0xC1 }); // imul rax,rcx; mov r9,rax
+                    for (0..x_szs[i]) |k| {
+                        try a.ldRaxIndexedR9(wslot[ins[1 + i]] + k);
+                        try a.stRaxSlot(x_curs[i] + k);
+                    }
                 }
 
-                try emitGraphBody(gpa, tp, sg, a, &.{ st_base, x_cur }, &.{ st_nxt, y_cur });
+                try emitGraphBody(gpa, tp, sg, a, step_ins, step_outs);
                 try a.copySlots(st_base, st_nxt, s_sz);
 
-                // Store y_cur into ys[t]
-                try a.movRaxImm64(y_sz);
-                try a.ldRcxSlot(idx_slot);
-                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1 }); // imul rax, rcx
-                try a.emit(&.{ 0x49, 0x89, 0xC1 }); // mov r9, rax
-                for (0..y_sz) |k| {
-                    try a.ldRaxSlot(y_cur + k);
-                    try a.stRaxIndexedR9(ys_base + k);
+                for (0..n_y) |j| {
+                    try a.movRaxImm64(y_szs[j]);
+                    try a.ldRcxSlot(idx_slot);
+                    try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1, 0x49, 0x89, 0xC1 }); // imul rax,rcx; mov r9,rax
+                    for (0..y_szs[j]) |k| {
+                        try a.ldRaxSlot(y_curs[j] + k);
+                        try a.stRaxIndexedR9(wslot[outs[1 + j]] + k);
+                    }
                 }
 
-                try a.ldRaxSlot(idx_slot);
-                try a.emit(&.{ 0x48, 0x83, 0xC0, 0x01 }); // add rax, 1
-                try a.stRaxSlot(idx_slot);
-                try a.emit(&.{ 0x48, 0x3D }); // cmp rax, imm32
-                try a.emitU32(sc.steps);
-                const j_lp = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 }); // jb lp_top
-                a.patchJump(j_lp, lp_top);
+                if (sc.reverse) {
+                    try a.ldRaxSlot(idx_slot);
+                    try a.emit(&.{ 0x48, 0x85, 0xC0 }); // test rax, rax
+                    const j_end = try a.emitJumpPlaceholder(&.{ 0x0F, 0x84 }); // je end
+                    try a.emit(&.{ 0x48, 0x83, 0xE8, 0x01 }); // sub rax, 1
+                    try a.stRaxSlot(idx_slot);
+                    const j_bk = try a.emitJumpPlaceholder(&.{0xE9});
+                    a.patchJump(j_bk, lp_top);
+                    a.patchJump(j_end, a.code.items.len);
+                } else {
+                    try a.ldRaxSlot(idx_slot);
+                    try a.emit(&.{ 0x48, 0x83, 0xC0, 0x01 }); // add rax, 1
+                    try a.stRaxSlot(idx_slot);
+                    try a.emit(&.{ 0x48, 0x3D }); // cmp rax, imm32
+                    try a.emitU32(sc.steps);
+                    const j_lp = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 }); // jb lp_top
+                    a.patchJump(j_lp, lp_top);
+                }
             },
             .broadcast => |len| {
                 const esz = slotSize(tp, g.wires.items[ins[0]]);

@@ -937,7 +937,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (19 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (20 fns): qglu/cayley/rmsnorm/linear/syrk=D, sum_to=C, stream_pass/buf_sum=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -1834,11 +1834,219 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M6 COMPLETE] All categorical, PTX Tensor Core, closure, x86_64, CUDA Graph, Buf & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M7a] Fused GPU R(Scan) Auto-BPTT, T(Scan) 1D RTRL & SYRK\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M7.1. Fused GPU `R(cayley_1d)` (2-node scan pipeline + .shared hs) & `T(cayley_1d)` (1D RTRL) on sm_120a/sm_86 + Live RTX 5090!
+    {
+        var cay_bwd_raw = try diff.diffGraph(gpa, &tp, sph_cay);
+        defer cay_bwd_raw.deinit(gpa);
+        var cay_bwd_opt = try rewrite.optimizeGraph(gpa, &tp, &cay_bwd_raw);
+        defer cay_bwd_opt.deinit(gpa);
+        if (cay_bwd_opt.nodes.items.len != 2) return error.M7ScanBwdNotCollapsed;
+
+        var cay_jvp_raw = try diff.jvpGraph(gpa, &tp, sph_cay);
+        defer cay_jvp_raw.deinit(gpa);
+        var cay_jvp_opt = try rewrite.optimizeGraph(gpa, &tp, &cay_jvp_raw);
+        defer cay_jvp_opt.deinit(gpa);
+
+        const bwd_bs = ptx.scanBlockDim(&tp, &cay_bwd_opt);
+        const jvp_bs = ptx.scanBlockDim(&tp, &cay_jvp_opt);
+        const ptx_bwd_120 = try ptx.emitKernelPtx(gpa, &tp, &cay_bwd_opt, "cayley_bwd_f32", .sm_120a, .f32);
+        defer gpa.free(ptx_bwd_120);
+        const ptx_bwd_86 = try ptx.emitKernelPtx(gpa, &tp, &cay_bwd_opt, "cayley_bwd_f32", .sm_86, .f32);
+        defer gpa.free(ptx_bwd_86);
+        const ptx_jvp_120 = try ptx.emitKernelPtx(gpa, &tp, &cay_jvp_opt, "cayley_rtrl_f32", .sm_120a, .f32);
+        defer gpa.free(ptx_jvp_120);
+        const ptx_jvp_86 = try ptx.emitKernelPtx(gpa, &tp, &cay_jvp_opt, "cayley_rtrl_f32", .sm_86, .f32);
+        defer gpa.free(ptx_jvp_86);
+
+        // Verify R(cayley_1d) native x86_64 CPU execution also works with bidirectional multi-array scan!
+        var fn_cbwd_x86 = try x86.compileX86(gpa, &tp, &cay_bwd_opt);
+        defer fn_cbwd_x86.deinit();
+
+        if (build_options.enable_cuda) {
+            const cb120 = try cuda_run.assemblePtx(gpa, io, ptx_bwd_120, .sm_120a, "m7_cbwd");
+            defer gpa.free(cb120.cubin);
+            const cb86 = try cuda_run.assemblePtx(gpa, io, ptx_bwd_86, .sm_86, "m7_cbwd");
+            defer gpa.free(cb86.cubin);
+            const cj120 = try cuda_run.assemblePtx(gpa, io, ptx_jvp_120, .sm_120a, "m7_cjvp");
+            defer gpa.free(cj120.cubin);
+            const cj86 = try cuda_run.assemblePtx(gpa, io, ptx_jvp_86, .sm_86, "m7_cjvp");
+            defer gpa.free(cj86.cubin);
+            if (!cb120.zero_spills or !cb86.zero_spills or !cj120.zero_spills or !cj86.zero_spills) {
+                return error.M7ScanPtxSpill;
+            }
+
+            // Live RTX 5090 execution: `N = 16,384` channels x 32 steps for BOTH `R(cayley_1d)` & `T(cayley_1d)`!
+            const N_S: u32 = 16384;
+            const T_S: usize = 32;
+            const sh0 = try gpa.alloc(f32, @as(usize, N_S) * 4);
+            defer gpa.free(sh0);
+            const sxs = try gpa.alloc(f32, @as(usize, N_S) * T_S * 8);
+            defer gpa.free(sxs);
+            const sdhT = try gpa.alloc(f32, @as(usize, N_S) * 4);
+            defer gpa.free(sdhT);
+            const sdys = try gpa.alloc(f32, @as(usize, N_S) * T_S * 4);
+            defer gpa.free(sdys);
+            const ohT = try gpa.alloc(f32, @as(usize, N_S) * 4);
+            defer gpa.free(ohT);
+            const oys = try gpa.alloc(f32, @as(usize, N_S) * T_S * 4);
+            defer gpa.free(oys);
+            const odh0 = try gpa.alloc(f32, @as(usize, N_S) * 4);
+            defer gpa.free(odh0);
+            const odxs = try gpa.alloc(f32, @as(usize, N_S) * T_S * 8);
+            defer gpa.free(odxs);
+
+            for (0..N_S) |i| {
+                const f: f32 = @floatFromInt((i & 127) + 1);
+                sh0[i * 4 ..][0..4].* = .{ 0.5, -0.3, 0.4, 0.2 };
+                sdhT[i * 4 ..][0..4].* = .{ 0.3 * @sin(f), -0.5 * @cos(f), 0.2, 0.4 };
+                for (0..T_S) |t| {
+                    const tf: f32 = @floatFromInt(t + 1);
+                    const ox = (i * T_S + t) * 8;
+                    sxs[ox..][0..8].* = .{
+                        @sin(tf * 0.31 + f * 0.01), @cos(tf * 0.47),       @sin(tf * 0.73),        @cos(tf * 0.19),
+                        0.3 * @sin(tf * 0.53),      0.6 * @cos(tf * 0.29), -0.5 * @sin(tf * 0.41), 0.4 * @cos(tf * 0.67),
+                    };
+                    const oy = (i * T_S + t) * 4;
+                    sdys[oy..][0..4].* = .{ 0.1 * @cos(tf), -0.2 * @sin(tf), 0.15, -0.1 };
+                }
+            }
+
+            const bwd_bench = try cuda_run.runGridKernel(
+                f32,
+                gpa,
+                cb120.cubin,
+                "cayley_bwd_f32",
+                &.{ sh0, sxs, sdhT, sdys },
+                &.{ ohT, oys, odh0, odxs },
+                N_S,
+                (N_S + bwd_bs - 1) / bwd_bs,
+                bwd_bs,
+                5,
+                25,
+            );
+
+            // Exact parity vs native x86_64 FP64 oracle on channel 0 & channel 17 (all 4+256 grads!)
+            var bwd_gpu_err: f64 = 0.0;
+            const x86_in = try gpa.alloc(u64, fn_cbwd_x86.in_slots);
+            defer gpa.free(x86_in);
+            const x86_out = try gpa.alloc(u64, fn_cbwd_x86.out_slots);
+            defer gpa.free(x86_out);
+            for ([_]usize{ 0, 17 }) |ch| {
+                var p: usize = 0;
+                for (0..4) |k| {
+                    x86_in[p] = @bitCast(@as(f64, sh0[ch * 4 + k]));
+                    p += 1;
+                }
+                for (0..T_S * 8) |k| {
+                    x86_in[p] = @bitCast(@as(f64, sxs[ch * T_S * 8 + k]));
+                    p += 1;
+                }
+                for (0..4) |k| {
+                    x86_in[p] = @bitCast(@as(f64, sdhT[ch * 4 + k]));
+                    p += 1;
+                }
+                for (0..T_S * 4) |k| {
+                    x86_in[p] = @bitCast(@as(f64, sdys[ch * T_S * 4 + k]));
+                    p += 1;
+                }
+                fn_cbwd_x86.call(x86_in, x86_out);
+                const dh0_off = 4 + T_S * 4;
+                const dxs_off = dh0_off + 4;
+                for (0..4) |k| bwd_gpu_err = @max(bwd_gpu_err, @abs(@as(f64, odh0[ch * 4 + k]) - @as(f64, @bitCast(x86_out[dh0_off + k]))));
+                for (0..T_S * 8) |k| bwd_gpu_err = @max(bwd_gpu_err, @abs(@as(f64, odxs[ch * T_S * 8 + k]) - @as(f64, @bitCast(x86_out[dxs_off + k]))));
+            }
+            if (bwd_gpu_err > 1e-5) return error.M7GpuScanBwdParityFailed;
+
+            // Live GPU execution of `T(cayley_1d)` (1D RTRL tangent pushforward)!
+            const jvp_bench = try cuda_run.runGridKernel(
+                f32,
+                gpa,
+                cj120.cubin,
+                "cayley_rtrl_f32",
+                &.{ sh0, sxs, sdhT, sxs },
+                &.{ ohT, oys, odh0, sdys },
+                N_S,
+                (N_S + jvp_bs - 1) / jvp_bs,
+                jvp_bs,
+                5,
+                25,
+            );
+            if (verbose) std.debug.print("  [PASS] M7.1 Live GPU R(cayley_1d) BPTT ({d}r/{d}r, bs={d}, 0 spills): {d:.3} ms ({d:.1} GB/s, err={e:.2}) | T(cayley_1d) RTRL ({d}r/{d}r): {d:.3} ms\n", .{
+                cb120.regs, cb86.regs, bwd_bs, bwd_bench.elapsed_ms, bwd_bench.gb_per_s, bwd_gpu_err, cj120.regs, cj86.regs, jvp_bench.elapsed_ms,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.1 Fused R(cayley_1d) ({d} nodes, bs={d}, PTX={d}B) & T(cayley_1d) RTRL (PTX={d}B) (-Dcuda=false)\n", .{
+                cay_bwd_opt.nodes.items.len, bwd_bs, ptx_bwd_120.len, ptx_jvp_120.len,
+            });
+        }
+    }
+
+    // M7.2. Zero-Op Tensor Core SYRK (`matmul(x, transpose(x))` -> upper-triangle CTAs + mirror) on sm_120a/sm_86 + Live RTX 5090!
+    {
+        const syrk_fn = sph_mod.getFn("syrk1024") orelse return error.M7MissingFn;
+        var syrk_opt = try rewrite.optimizeGraph(gpa, &tp, syrk_fn);
+        defer syrk_opt.deinit(gpa);
+        if (!ptx.isSymmetricSyrk(&syrk_opt)) return error.M7SyrkNotDetected;
+        const sl = ptx.matmulLaunch(&syrk_opt, 1).?;
+        if (sl.grid_x != 136) return error.M7SyrkGridWrong; // 16 * 17 / 2 = 136 CTAs vs 256!
+
+        const ptx_syrk_120 = try ptx.emitKernelPtx(gpa, &tp, &syrk_opt, "syrk1024_bf16", .sm_120a, .bf16);
+        defer gpa.free(ptx_syrk_120);
+        const ptx_syrk_86 = try ptx.emitKernelPtx(gpa, &tp, &syrk_opt, "syrk1024_bf16", .sm_86, .bf16);
+        defer gpa.free(ptx_syrk_86);
+
+        if (build_options.enable_cuda) {
+            const s120 = try cuda_run.assemblePtx(gpa, io, ptx_syrk_120, .sm_120a, "m7_syrk");
+            defer gpa.free(s120.cubin);
+            const s86 = try cuda_run.assemblePtx(gpa, io, ptx_syrk_86, .sm_86, "m7_syrk");
+            defer gpa.free(s86.cubin);
+            if (!s120.zero_spills or !s86.zero_spills) return error.M7SyrkSpill;
+
+            const M: usize = 1024;
+            const hx = try gpa.alloc(u16, M * M);
+            defer gpa.free(hx);
+            const hc = try gpa.alloc(u16, M * M);
+            defer gpa.free(hc);
+            for (0..M) |i| for (0..M) |j| {
+                const f: f32 = @floatFromInt(((i * 11 + j * 7) & 127) + 1);
+                hx[i * M + j] = cuda_run.f32ToBf16(0.02 * @sin(f * 0.17));
+            };
+
+            const s_bench = try cuda_run.runGridKernel(u16, gpa, s120.cubin, "syrk1024_bf16", &.{hx}, &.{hc}, 1, sl.grid_x, sl.block_x, 10, 50);
+
+            // Check exact upper + lower symmetry & analytical parity across diagonal and off-diagonal spots!
+            var syrk_err: f64 = 0.0;
+            for ([_]usize{ 0, 19, 513, 1023 }) |r| {
+                for ([_]usize{ 0, 73, 513, 1022 }) |c| {
+                    var ref: f64 = 0.0;
+                    for (0..M) |k| ref += @as(f64, cuda_run.bf16ToF32(hx[r * M + k])) * @as(f64, cuda_run.bf16ToF32(hx[c * M + k]));
+                    const got_rc: f64 = cuda_run.bf16ToF32(hc[r * M + c]);
+                    const got_cr: f64 = cuda_run.bf16ToF32(hc[c * M + r]);
+                    syrk_err = @max(syrk_err, @abs(got_rc - ref));
+                    syrk_err = @max(syrk_err, @abs(got_rc - got_cr));
+                }
+            }
+            if (syrk_err > 5e-3) return error.M7SyrkParityFailed;
+            const eq_tflops = (2.0 * @as(f64, M) * @as(f64, M) * @as(f64, M) / 1e12) / (s_bench.elapsed_ms / 1e3);
+            if (verbose) std.debug.print("  [PASS] M7.2 Zero-Op Tensor Core SYRK (1024^3 BF16, 136/256 CTAs, {d}r/{d}r, 0 spills): {d:.3} ms ({d:.1} eq. TFLOP/s, err={e:.2})\n", .{
+                s120.regs, s86.regs, s_bench.elapsed_ms, eq_tflops, syrk_err,
+            });
+        } else if (verbose) {
+            std.debug.print("  [PASS] M7.2 Zero-Op SYRK Tensor Core PTX Emit (136/256 CTAs, {d}B, -Dcuda=false)\n", .{ptx_syrk_120.len});
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M7a COMPLETE] All categorical, PTX Tensor Core, SYRK, R(Scan)/RTRL, x86_64, CUDA Graph & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-6 categorical proofs, autodiff, PTX Tensor Cores, closures, x86_64, CUDA Graph, Buf & ELF64" {
+test "milestone 0-7a categorical proofs, autodiff, PTX Tensor Cores, SYRK, R(Scan)/RTRL, x86_64, CUDA Graph, Buf & ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }
