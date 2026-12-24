@@ -170,6 +170,8 @@ pub fn main(init: std.process.Init) !void {
                 do_ptx = true;
             } else if (std.mem.eql(u8, arg, "--bf16")) {
                 io_prec = .bf16;
+            } else if (std.mem.eql(u8, arg, "--fp8")) {
+                io_prec = .fp8;
             } else if (std.mem.eql(u8, arg, "--arch")) {
                 const a = args_it.next() orelse return error.MissingArch;
                 if (std.mem.eql(u8, a, "sm_120a")) arch = .sm_120a else if (std.mem.eql(u8, a, "sm_86")) arch = .sm_86 else return error.UnknownArch;
@@ -224,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
             });
         }
     } else {
-        std.debug.print("Usage: sapphire [verify | run <file.sph> <fn> [args...] | build-elf <file.sph> <fn> -o <out> | compile <file.sph> [fn] [--diff|--jvp] [--opt] [--ptx] [--bf16] [--arch sm_120a|sm_86]]\n", .{});
+        std.debug.print("Usage: sapphire [verify | run <file.sph> <fn> [args...] | build-elf <file.sph> <fn> -o <out> | compile <file.sph> [fn] [--diff|--jvp] [--opt] [--ptx] [--bf16|--fp8] [--arch sm_120a|sm_86]]\n", .{});
         return error.UnknownCommand;
     }
 }

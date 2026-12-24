@@ -3592,6 +3592,98 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
                     c120[4].regs, r86[4], err_gemm, c120[5].regs, r86[5], err_syrk, c120[6].regs, r86[6], err_ce, c120[7].regs, r86[7], err_emb, c120[8].regs, r86[8], err_wy,
                 });
             }
+
+            // M10.3. Pure-Sapphire S3 Native Blackwell FP8 (`e4m3`, `m16n8k32`, `64x64x64`, 10 KiB smem) Tensor Core
+            //        GEMM (NT & NN with 4x4 `prmt.b32` transpose) + Zero-Op SYRK live RTX 5090 parity & throughput!
+            {
+                const fp8_specs = [_]struct { spec: []const u8, name: [:0]const u8, tag: []const u8 }{
+                    .{ .spec = "f81:linear_nt", .name = "linear_nt", .tag = "fp8_nt" },
+                    .{ .spec = "f81:linear_nn", .name = "linear_nn", .tag = "fp8_nn" },
+                    .{ .spec = "f81:syrk1024", .name = "syrk1024", .tag = "fp8_syrk" },
+                };
+                var fc120: [fp8_specs.len]cuda_run.PtxasResult = undefined;
+                var fc_loaded: usize = 0;
+                defer for (0..fc_loaded) |k| gpa.free(fc120[k].cubin);
+
+                for (fp8_specs, 0..) |fsp, idx| {
+                    const p_path = try std.fmt.allocPrint(gpa, "/tmp/sapphire_m10_{s}.ptx", .{fsp.tag});
+                    defer gpa.free(p_path);
+                    defer std.Io.Dir.cwd().deleteFile(io, p_path) catch {};
+
+                    const rr = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/qhn_core.sph", p_path, fsp.spec } });
+                    defer gpa.free(rr.stdout);
+                    defer gpa.free(rr.stderr);
+
+                    const p_src = try std.Io.Dir.cwd().readFileAlloc(io, p_path, gpa, .limited(512 * 1024));
+                    defer gpa.free(p_src);
+                    if (std.mem.indexOf(u8, p_src, "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32") == null) return error.M10Fp8MissingMma;
+                    fc120[idx] = try cuda_run.assemblePtx(gpa, io, p_src, .sm_120a, fsp.tag);
+                    fc_loaded = idx + 1;
+                    if (!fc120[idx].zero_spills) return error.M10Fp8PtxSpill;
+                }
+
+                // Verify Stage 0 rejects `.fp8` on Ampere (`sm_86`) cleanly.
+                const lin_nt_g = sph_mod.getFn("linear_nt") orelse return error.M10MissingFn;
+                var lin_nt_opt = try rewrite.optimizeGraph(gpa, &tp, lin_nt_g);
+                defer lin_nt_opt.deinit(gpa);
+                if (ptx.emitKernelPtx(gpa, &tp, &lin_nt_opt, "linear_nt", .sm_86, .fp8) != error.UnsupportedOpInPtx) {
+                    return error.M10Fp8Sm86NotRejected;
+                }
+
+                // Live RTX 5090 1024^3 FP8 NT, NN, & SYRK execution + exact FP64 -> e4m3 parity!
+                const M: usize = 1024;
+                const ha = try gpa.alloc(u8, M * M);
+                defer gpa.free(ha);
+                const hb = try gpa.alloc(u8, M * M);
+                defer gpa.free(hb);
+                const hc_nt = try gpa.alloc(u8, M * M);
+                defer gpa.free(hc_nt);
+                const hc_nn = try gpa.alloc(u8, M * M);
+                defer gpa.free(hc_nn);
+                const hc_sy = try gpa.alloc(u8, M * M);
+                defer gpa.free(hc_sy);
+                for (0..M) |i| for (0..M) |j| {
+                    const f: f32 = @floatFromInt(((i * 11 + j * 7) & 63) + 1);
+                    ha[i * M + j] = cuda_run.f32ToE4m3(0.05 * @sin(f * 0.19));
+                    hb[i * M + j] = cuda_run.f32ToE4m3(0.05 * @cos(f * 0.23));
+                };
+
+                const b_nt = try cuda_run.runGridKernel(u8, gpa, fc120[0].cubin, "linear_nt", &.{ ha, hb }, &.{hc_nt}, 1, 256, 128, 10, 50);
+                const b_nn = try cuda_run.runGridKernel(u8, gpa, fc120[1].cubin, "linear_nn", &.{ ha, hb }, &.{hc_nn}, 1, 256, 128, 10, 50);
+                const b_sy = try cuda_run.runGridKernel(u8, gpa, fc120[2].cubin, "syrk1024", &.{ha}, &.{hc_sy}, 1, 136, 128, 10, 50);
+
+                var err_fnt: f64 = 0.0;
+                var err_fnn: f64 = 0.0;
+                var err_fsy: f64 = 0.0;
+                for ([_]usize{ 0, 19, 513, 1023 }) |r| for ([_]usize{ 0, 73, 513, 1022 }) |c| {
+                    var ref_nt: f64 = 0.0;
+                    var ref_nn: f64 = 0.0;
+                    var ref_sy: f64 = 0.0;
+                    for (0..M) |k| {
+                        const av: f64 = cuda_run.e4m3ToF32(ha[r * M + k]);
+                        ref_nt += av * @as(f64, cuda_run.e4m3ToF32(hb[c * M + k]));
+                        ref_nn += av * @as(f64, cuda_run.e4m3ToF32(hb[k * M + c]));
+                        ref_sy += av * @as(f64, cuda_run.e4m3ToF32(ha[c * M + k]));
+                    }
+                    const exp_nt: f64 = cuda_run.e4m3ToF32(cuda_run.f32ToE4m3(@floatCast(ref_nt)));
+                    const exp_nn: f64 = cuda_run.e4m3ToF32(cuda_run.f32ToE4m3(@floatCast(ref_nn)));
+                    const exp_sy: f64 = cuda_run.e4m3ToF32(cuda_run.f32ToE4m3(@floatCast(ref_sy)));
+                    err_fnt = @max(err_fnt, @abs(@as(f64, cuda_run.e4m3ToF32(hc_nt[r * M + c])) - exp_nt));
+                    err_fnn = @max(err_fnn, @abs(@as(f64, cuda_run.e4m3ToF32(hc_nn[r * M + c])) - exp_nn));
+                    const got_rc: f64 = cuda_run.e4m3ToF32(hc_sy[r * M + c]);
+                    const got_cr: f64 = cuda_run.e4m3ToF32(hc_sy[c * M + r]);
+                    err_fsy = @max(err_fsy, @abs(got_rc - exp_sy));
+                    err_fsy = @max(err_fsy, @abs(got_rc - got_cr));
+                };
+                if (err_fnt > 1e-2 or err_fnn > 1e-2 or err_fsy > 1e-2) return error.M10GpuFp8ParityFailed;
+
+                const flops = 2.0 * @as(f64, M) * @as(f64, M) * @as(f64, M);
+                if (verbose) std.debug.print("  [PASS] M10.3 Live RTX 5090 S3 FP8 e4m3 m16n8k32 (0 spills, 1024^3): NT={d}r {d:.1} TF/s({e:.1}) | NN={d}r {d:.1} TF/s({e:.1}) | SYRK={d}r {d:.1} TF/s({e:.1})\n", .{
+                    fc120[0].regs, (flops / 1e12) / (b_nt.elapsed_ms / 1e3), err_fnt,
+                    fc120[1].regs, (flops / 1e12) / (b_nn.elapsed_ms / 1e3), err_fnn,
+                    fc120[2].regs, (flops / 1e12) / (b_sy.elapsed_ms / 1e3), err_fsy,
+                });
+            }
         } else if (verbose) {
             std.debug.print("  [SKIP] M10.2 Live RTX 5090 execution skipped (-Dcuda=false pure CPU build)\n", .{});
         }

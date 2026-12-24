@@ -39,11 +39,13 @@ pub const PtxTarget = enum {
 pub const IoPrecision = enum {
     f32,
     bf16,
+    fp8,
 
     pub fn elemBytes(self: IoPrecision) usize {
         return switch (self) {
             .f32 => 4,
             .bf16 => 2,
+            .fp8 => 1,
         };
     }
 };
@@ -149,6 +151,40 @@ fn emitVecLoad(b: *PtxBody, gpa: std.mem.Allocator, ptr_reg: u32, byte_off: usiz
                 try b.emitFmt(gpa, "    mov.b32 %f{d}, %r{d};\n", .{ regs[i], t0 });
             }
         },
+        .fp8 => {
+            while (i + 4 <= regs.len) : (i += 4) {
+                const p0 = b.allocR();
+                const t0 = b.allocR();
+                const t1 = b.allocR();
+                try b.emitFmt(gpa, "    ld.global.u32 %r{d}, [%rd{d}+{d}];\n", .{ p0, ptr_reg, byte_off + i });
+                try b.emitFmt(gpa, "    mov.b32 {{%rs0, %rs1}}, %r{d};\n", .{p0});
+                try b.emitFmt(gpa, "    cvt.rn.f16x2.e4m3x2 %r{d}, %rs0;\n", .{t0});
+                try b.emitFmt(gpa, "    mov.b32 {{%rs2, %rs3}}, %r{d};\n", .{t0});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs2;\n", .{regs[i]});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs3;\n", .{regs[i + 1]});
+                try b.emitFmt(gpa, "    cvt.rn.f16x2.e4m3x2 %r{d}, %rs1;\n", .{t1});
+                try b.emitFmt(gpa, "    mov.b32 {{%rs2, %rs3}}, %r{d};\n", .{t1});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs2;\n", .{regs[i + 2]});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs3;\n", .{regs[i + 3]});
+            }
+            while (i + 2 <= regs.len) : (i += 2) {
+                const t0 = b.allocR();
+                try b.emitFmt(gpa, "    ld.global.b16 %rs0, [%rd{d}+{d}];\n", .{ ptr_reg, byte_off + i });
+                try b.emitFmt(gpa, "    cvt.rn.f16x2.e4m3x2 %r{d}, %rs0;\n", .{t0});
+                try b.emitFmt(gpa, "    mov.b32 {{%rs1, %rs2}}, %r{d};\n", .{t0});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs1;\n", .{regs[i]});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs2;\n", .{regs[i + 1]});
+            }
+            while (i < regs.len) : (i += 1) {
+                const t0 = b.allocR();
+                const t1 = b.allocR();
+                try b.emitFmt(gpa, "    ld.global.u8 %r{d}, [%rd{d}+{d}];\n", .{ t0, ptr_reg, byte_off + i });
+                try b.emitFmt(gpa, "    cvt.u16.u32 %rs0, %r{d};\n", .{t0});
+                try b.emitFmt(gpa, "    cvt.rn.f16x2.e4m3x2 %r{d}, %rs0;\n", .{t1});
+                try b.emitFmt(gpa, "    mov.b32 {{%rs1, %rs2}}, %r{d};\n", .{t1});
+                try b.emitFmt(gpa, "    cvt.f32.f16 %f{d}, %rs1;\n", .{regs[i]});
+            }
+        },
     }
 }
 
@@ -190,6 +226,25 @@ fn emitVecStore(b: *PtxBody, gpa: std.mem.Allocator, ptr_reg: u32, byte_off: usi
                 const p0 = b.allocR();
                 try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ p0, regs[i], regs[i] });
                 try b.emitFmt(gpa, "    st.global.u16 [%rd{d}+{d}], %r{d};\n", .{ ptr_reg, byte_off + i * 2, p0 });
+            }
+        },
+        .fp8 => {
+            while (i + 4 <= regs.len) : (i += 4) {
+                const p0 = b.allocR();
+                try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ regs[i + 1], regs[i] });
+                try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs1, %f{d}, %f{d};\n", .{ regs[i + 3], regs[i + 2] });
+                try b.emitFmt(gpa, "    mov.b32 %r{d}, {{%rs0, %rs1}};\n", .{p0});
+                try b.emitFmt(gpa, "    st.global.u32 [%rd{d}+{d}], %r{d};\n", .{ ptr_reg, byte_off + i, p0 });
+            }
+            while (i + 2 <= regs.len) : (i += 2) {
+                try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ regs[i + 1], regs[i] });
+                try b.emitFmt(gpa, "    st.global.b16 [%rd{d}+{d}], %rs0;\n", .{ ptr_reg, byte_off + i });
+            }
+            while (i < regs.len) : (i += 1) {
+                const p0 = b.allocR();
+                try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ regs[i], regs[i] });
+                try b.emitFmt(gpa, "    cvt.u32.u16 %r{d}, %rs0;\n", .{p0});
+                try b.emitFmt(gpa, "    st.global.u8 [%rd{d}+{d}], %r{d};\n", .{ ptr_reg, byte_off + i, p0 });
             }
         },
     }
@@ -604,6 +659,93 @@ fn emitTileLoadToSmem(
     }
 }
 
+/// Loads a `64x64` FP8 (`e4m3`) tile into K-contiguous `smem[64][80]` (16B-aligned, 5120B).
+/// When `k_is_inner` (`[MN, K]`): 2x coalesced 128-bit `ld.global.v4.u32` -> `st.shared.v4.u32`.
+/// When `!k_is_inner` (`[K, MN]`): 2x coalesced `4x4` byte micro-blocks transposed in registers via `prmt.b32`.
+fn emitTileLoadFp8ToSmem(
+    b: *PtxBody,
+    gpa: std.mem.Allocator,
+    rd_base: u32,
+    r_mn0: u32,
+    r_ko: u32,
+    mn_dim: u32,
+    k_dim: u32,
+    k_is_inner: bool,
+    smem_byte_off: u32,
+    r_sbase: u32,
+) !void {
+    if (k_is_inner) {
+        const r_rsub = b.allocR();
+        const r_csub = b.allocR();
+        try b.emitFmt(gpa, "    shr.u32 %r{d}, %r2, 2;\n", .{r_rsub});
+        try b.emitFmt(gpa, "    and.b32 %r{d}, %r2, 3;\n", .{r_csub});
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 4;\n", .{ r_csub, r_csub });
+        for (0..2) |h| {
+            const r_rl = b.allocR();
+            const r_gr = b.allocR();
+            const r_gc = b.allocR();
+            const rd_off = b.allocRd();
+            const rd_g = b.allocRd();
+            const r_sm = b.allocR();
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_rl, r_rsub, h * 32 });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gr, r_mn0, r_rl });
+            if ((mn_dim % 64) != 0) try b.emitFmt(gpa, "    min.u32 %r{d}, %r{d}, {d};\n", .{ r_gr, r_gr, mn_dim - 1 });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gc, r_ko, r_csub });
+            try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_gr, r_gr, k_dim, r_gc });
+            try b.emitFmt(gpa, "    cvt.u64.u32 %rd{d}, %r{d};\n", .{ rd_off, r_gr });
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_g, rd_base, rd_off });
+
+            const p = [4]u32{ b.allocR(), b.allocR(), b.allocR(), b.allocR() };
+            try b.emitFmt(gpa, "    ld.global.v4.u32 {{%r{d}, %r{d}, %r{d}, %r{d}}}, [%rd{d}+0];\n", .{ p[0], p[1], p[2], p[3], rd_g });
+            try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, 80, %r{d};\n", .{ r_sm, r_rl, r_csub });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sm, r_sm, r_sbase });
+            try b.emitFmt(gpa, "    st.shared.v4.u32 [%r{d}+{d}], {{%r{d}, %r{d}, %r{d}, %r{d}}};\n", .{ r_sm, smem_byte_off, p[0], p[1], p[2], p[3] });
+        }
+    } else {
+        const r_k4 = b.allocR();
+        const r_m4 = b.allocR();
+        try b.emitFmt(gpa, "    shr.u32 %r{d}, %r2, 4;\n", .{r_k4});
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 2;\n", .{ r_k4, r_k4 });
+        try b.emitFmt(gpa, "    and.b32 %r{d}, %r2, 15;\n", .{r_m4});
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 2;\n", .{ r_m4, r_m4 });
+        for (0..2) |h| {
+            const r_kl = b.allocR();
+            const r_gk = b.allocR();
+            const r_gm = b.allocR();
+            const rd_off = b.allocRd();
+            const rd_g = b.allocRd();
+            const r_sm = b.allocR();
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_kl, r_k4, h * 32 });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gk, r_ko, r_kl });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_gm, r_mn0, r_m4 });
+            if ((mn_dim % 64) != 0) try b.emitFmt(gpa, "    min.u32 %r{d}, %r{d}, {d};\n", .{ r_gm, r_gm, mn_dim - 4 });
+            try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, {d}, %r{d};\n", .{ r_gk, r_gk, mn_dim, r_gm });
+            try b.emitFmt(gpa, "    cvt.u64.u32 %rd{d}, %r{d};\n", .{ rd_off, r_gk });
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_g, rd_base, rd_off });
+
+            const p = [4]u32{ b.allocR(), b.allocR(), b.allocR(), b.allocR() };
+            const t = [4]u32{ b.allocR(), b.allocR(), b.allocR(), b.allocR() };
+            for (0..4) |row| {
+                try b.emitFmt(gpa, "    ld.global.u32 %r{d}, [%rd{d}+{d}];\n", .{ p[row], rd_g, row * @as(usize, mn_dim) });
+            }
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x5140;\n", .{ t[0], p[0], p[1] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x7362;\n", .{ t[1], p[0], p[1] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x5140;\n", .{ t[2], p[2], p[3] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x7362;\n", .{ t[3], p[2], p[3] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x5410;\n", .{ p[0], t[0], t[2] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x7632;\n", .{ p[1], t[0], t[2] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x5410;\n", .{ p[2], t[1], t[3] });
+            try b.emitFmt(gpa, "    prmt.b32 %r{d}, %r{d}, %r{d}, 0x7632;\n", .{ p[3], t[1], t[3] });
+
+            try b.emitFmt(gpa, "    mad.lo.u32 %r{d}, %r{d}, 80, %r{d};\n", .{ r_sm, r_m4, r_kl });
+            try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_sm, r_sm, r_sbase });
+            for (0..4) |row| {
+                try b.emitFmt(gpa, "    st.shared.u32 [%r{d}+{d}], %r{d};\n", .{ r_sm, smem_byte_off + @as(u32, @intCast(row)) * 80, p[row] });
+            }
+        }
+    }
+}
+
 /// Emits a 64x64x32 tiled Tensor Core `mma.sync.aligned.m16n8k16` + `ldmatrix.sync.aligned.m8n8.x4` GEMM kernel
 /// (4 warps = 128 threads, 10 KiB smem, 128-bit coalesced global/shared I/O for ALL 4 layouts, 0 spills sm_120a & sm_86!).
 /// Supports zero-op `SYRK` (`is_syrk`), fused residual epilogue `C = A·B + res_scale * D` (`has_residual`).
@@ -616,6 +758,10 @@ fn emitMatmulTensorCoreBody(
     res_scale: ?f64,
 ) PtxError!void {
     const eb = prec.elemBytes();
+    const is_fp8 = (prec == .fp8);
+    const a_k_smem = !mm.trans_a or is_fp8;
+    const b_k_smem = mm.trans_b or is_fp8;
+    const bk: u32 = if (is_fp8) 64 else 32;
     const tiles_n = mm.n / 64;
     const tiles_mn = if (is_syrk) tiles_n * (tiles_n + 1) / 2 else ((mm.m + 63) / 64) * tiles_n;
 
@@ -725,8 +871,8 @@ fn emitMatmulTensorCoreBody(
     try b.emitFmt(gpa, "    shr.u32 %r{d}, %r{d}, 3;\n", .{ r_lmid, r_lane });
     try b.emitFmt(gpa, "    and.b32 %r{d}, %r{d}, 1;\n", .{ r_lmid, r_lmid });
 
-    if (!mm.trans_a) {
-        // A in smem[64][40] (80B): row = wm + (lane & 15), col_bytes = (lane >> 4) * 16
+    if (a_k_smem) {
+        // A in smem[64][80B] (K-contiguous): row = wm + (lane & 15), col_bytes = (lane >> 4) * 16
         const r_ra = b.allocR();
         const r_ca = b.allocR();
         try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ra, r_wm, r_l15 });
@@ -746,8 +892,8 @@ fn emitMatmulTensorCoreBody(
         try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_ldm_a, r_ldm_a, r_sbase });
     }
 
-    if (mm.trans_b) {
-        // B in smem[64][40] (80B) at +5120: n = wn + (lane & 7) + (lane >> 4)*8, k_bytes = ((lane>>3)&1) * 16
+    if (b_k_smem) {
+        // B in smem[64][80B] (K-contiguous) at +5120: n = wn + (lane & 7) + (lane >> 4)*8, k_bytes = ((lane>>3)&1) * 16
         const r_nb = b.allocR();
         const r_kb = b.allocR();
         try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 3;\n", .{ r_nb, r_lhi });
@@ -783,11 +929,16 @@ fn emitMatmulTensorCoreBody(
     try b.emitFmt(gpa, "    mov.u32 %r{d}, 0;\n", .{r_ko});
     try b.emitFmt(gpa, "K_LOOP:\n", .{});
 
-    try emitTileLoadToSmem(b, gpa, rd_a, r_m0, r_ko, mm.m, mm.k, !mm.trans_a, 0, r_sbase, prec);
-    try emitTileLoadToSmem(b, gpa, rd_b, r_n0, r_ko, mm.n, mm.k, mm.trans_b, 5120, r_sbase, prec);
+    if (is_fp8) {
+        try emitTileLoadFp8ToSmem(b, gpa, rd_a, r_m0, r_ko, mm.m, mm.k, !mm.trans_a, 0, r_sbase);
+        try emitTileLoadFp8ToSmem(b, gpa, rd_b, r_n0, r_ko, mm.n, mm.k, mm.trans_b, 5120, r_sbase);
+    } else {
+        try emitTileLoadToSmem(b, gpa, rd_a, r_m0, r_ko, mm.m, mm.k, !mm.trans_a, 0, r_sbase, prec);
+        try emitTileLoadToSmem(b, gpa, rd_b, r_n0, r_ko, mm.n, mm.k, mm.trans_b, 5120, r_sbase, prec);
+    }
     try b.emitFmt(gpa, "    bar.sync 0;\n", .{});
 
-    // Two k-steps of 16 (`kk = 0, 16`) using 4 hardware `ldmatrix.x4` loads + 16 Tensor Core `mma.sync` ops!
+    // Two k-steps (32B each: k=16 BF16 or k=32 FP8) using 4 hardware `ldmatrix.x4` loads + 16 Tensor Core `mma.sync` ops!
     var a_reg: [2][4]u32 = undefined;
     var b_reg: [4][2]u32 = undefined;
     for (0..2) |mi| for (0..4) |q| {
@@ -797,13 +948,17 @@ fn emitMatmulTensorCoreBody(
         b_reg[ni][q] = b.allocR();
     };
 
-    const a_op: []const u8 = if (!mm.trans_a) "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16";
-    const b_op: []const u8 = if (mm.trans_b) "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16";
+    const a_op: []const u8 = if (a_k_smem) "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16";
+    const b_op: []const u8 = if (b_k_smem) "ldmatrix.sync.aligned.m8n8.x4.shared.b16" else "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16";
+    const mma_op: []const u8 = if (is_fp8)
+        "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"
+    else
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32";
     const r_addr = b.allocR();
 
     for ([_]u32{ 0, 16 }) |kk| {
         for (0..2) |mi| {
-            const off_a: u32 = if (!mm.trans_a)
+            const off_a: u32 = if (a_k_smem)
                 @as(u32, @intCast(mi)) * 16 * 80 + kk * 2
             else
                 kk * 144 + @as(u32, @intCast(mi)) * 16 * 2;
@@ -813,7 +968,7 @@ fn emitMatmulTensorCoreBody(
             });
         }
         for (0..2) |ni2| {
-            const off_b: u32 = 5120 + (if (mm.trans_b)
+            const off_b: u32 = 5120 + (if (b_k_smem)
                 @as(u32, @intCast(ni2)) * 16 * 80 + kk * 2
             else
                 kk * 144 + @as(u32, @intCast(ni2)) * 16 * 2);
@@ -827,15 +982,15 @@ fn emitMatmulTensorCoreBody(
                 const d = acc[mi][ni];
                 const af = a_reg[mi];
                 const bf = b_reg[ni];
-                try b.emitFmt(gpa, "    mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {{%f{d}, %f{d}, %f{d}, %f{d}}}, {{%r{d}, %r{d}, %r{d}, %r{d}}}, {{%r{d}, %r{d}}}, {{%f{d}, %f{d}, %f{d}, %f{d}}};\n", .{
-                    d[0], d[1], d[2], d[3], af[0], af[1], af[2], af[3], bf[0], bf[1], d[0], d[1], d[2], d[3],
+                try b.emitFmt(gpa, "    {s} {{%f{d}, %f{d}, %f{d}, %f{d}}}, {{%r{d}, %r{d}, %r{d}, %r{d}}}, {{%r{d}, %r{d}}}, {{%f{d}, %f{d}, %f{d}, %f{d}}};\n", .{
+                    mma_op, d[0], d[1], d[2], d[3], af[0], af[1], af[2], af[3], bf[0], bf[1], d[0], d[1], d[2], d[3],
                 });
             }
         }
     }
 
     try b.emitFmt(gpa, "    bar.sync 0;\n", .{});
-    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, 32;\n", .{ r_ko, r_ko });
+    try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, {d};\n", .{ r_ko, r_ko, bk });
     try b.emitFmt(gpa, "    setp.lt.u32 %p{d}, %r{d}, {d};\n", .{ p_k, r_ko, mm.k });
     try b.emitFmt(gpa, "    @%p{d} bra K_LOOP;\n", .{p_k});
 
@@ -903,7 +1058,12 @@ fn emitMatmulTensorCoreBody(
                     }
                 }
             }
-            if (prec == .bf16) {
+            if (prec == .fp8) {
+                try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ d[1], d[0] });
+                try b.emitFmt(gpa, "    st.global.b16 [%rd{d}+{d}], %rs0;\n", .{ rd_p0, col_byte_off });
+                try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ d[3], d[2] });
+                try b.emitFmt(gpa, "    st.global.b16 [%rd{d}+{d}], %rs0;\n", .{ rd_p1, col_byte_off });
+            } else if (prec == .bf16) {
                 try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ r_pack, d[1], d[0] });
                 try b.emitFmt(gpa, "    st.global.u32 [%rd{d}+{d}], %r{d};\n", .{ rd_p0, col_byte_off, r_pack });
                 try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ r_pack, d[3], d[2] });
@@ -936,7 +1096,18 @@ fn emitMatmulTensorCoreBody(
                 try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r{d}, {d};\n", .{ rd_mt, r_idx, eb });
                 try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_m0, rd_c, rd_mt });
                 try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, {d};\n", .{ rd_m1, rd_m0, row_stride_bytes });
-                if (prec == .bf16) {
+                if (prec == .fp8) {
+                    try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ d[1], d[0] });
+                    try b.emitFmt(gpa, "    cvt.u32.u16 %r{d}, %rs0;\n", .{r_pack});
+                    try b.emitFmt(gpa, "    st.global.u8 [%rd{d}+0], %r{d};\n", .{ rd_m0, r_pack });
+                    try b.emitFmt(gpa, "    shr.u32 %r{d}, %r{d}, 8;\n", .{ r_pack, r_pack });
+                    try b.emitFmt(gpa, "    st.global.u8 [%rd{d}+0], %r{d};\n", .{ rd_m1, r_pack });
+                    try b.emitFmt(gpa, "    cvt.rn.satfinite.e4m3x2.f32 %rs0, %f{d}, %f{d};\n", .{ d[3], d[2] });
+                    try b.emitFmt(gpa, "    cvt.u32.u16 %r{d}, %rs0;\n", .{r_pack});
+                    try b.emitFmt(gpa, "    st.global.u8 [%rd{d}+8], %r{d};\n", .{ rd_m0, r_pack });
+                    try b.emitFmt(gpa, "    shr.u32 %r{d}, %r{d}, 8;\n", .{ r_pack, r_pack });
+                    try b.emitFmt(gpa, "    st.global.u8 [%rd{d}+8], %r{d};\n", .{ rd_m1, r_pack });
+                } else if (prec == .bf16) {
                     try b.emitFmt(gpa, "    cvt.rn.bf16x2.f32 %r{d}, %f{d}, %f{d};\n", .{ r_pack, d[1], d[0] });
                     try b.emitFmt(gpa, "    mov.b32 {{%rs0, %rs1}}, %r{d};\n", .{r_pack});
                     try b.emitFmt(gpa, "    st.global.b16 [%rd{d}+0], %rs0;\n", .{rd_m0});
@@ -1790,6 +1961,7 @@ pub fn emitKernelPtx(
     target: PtxTarget,
     io_prec: IoPrecision,
 ) PtxError![]u8 {
+    if (io_prec == .fp8 and target != .sm_120a) return error.UnsupportedOpInPtx;
     const rep = try g.validate(gpa, tp);
     if (!rep.is_differentiable) return error.NotDifferentiable;
     const eb = io_prec.elemBytes();
@@ -1807,7 +1979,8 @@ pub fn emitKernelPtx(
 
     if (is_top_matmul) {
         const mm = g.nodes.items[0].op.matmul;
-        if ((mm.m % 32) != 0 or (mm.n % 64) != 0 or (mm.k % 32) != 0) return error.UnsupportedOpInPtx;
+        const k_align: u32 = if (io_prec == .fp8) 64 else 32;
+        if ((mm.m % 32) != 0 or (mm.n % 64) != 0 or (mm.k % k_align) != 0) return error.UnsupportedOpInPtx;
         smem_bytes = 10240;
         try emitMatmulTensorCoreBody(gpa, &body, mm, io_prec, is_syrk, null);
     } else if (is_top_tri) {
@@ -1893,7 +2066,7 @@ pub fn emitKernelPtx(
         try ptx.print(gpa, "    .shared .align 16 .b8 smem[{d}];\n", .{smem_bytes});
     }
     try ptx.print(gpa, "    .reg .pred %p<{d}>;\n", .{@max(@as(u32, 2), body.next_p)});
-    if (is_syrk and io_prec == .bf16) try ptx.print(gpa, "    .reg .b16 %rs<4>;\n", .{});
+    if ((is_syrk and io_prec == .bf16) or io_prec == .fp8) try ptx.print(gpa, "    .reg .b16 %rs<4>;\n", .{});
     try ptx.print(gpa, "    .reg .b32 %r<{d}>;\n", .{body.next_r});
     try ptx.print(gpa, "    .reg .u64 %rd<{d}>;\n", .{body.next_rd});
     try ptx.print(gpa, "    .reg .f32 %f<{d}>;\n\n", .{@max(@as(u32, 1), body.next_f)});
@@ -1913,7 +2086,9 @@ pub fn emitMatmulFusedPtx(
     target: PtxTarget,
     io_prec: IoPrecision,
 ) PtxError![]u8 {
-    if ((mm.m % 32) != 0 or (mm.n % 64) != 0 or (mm.k % 32) != 0) return error.UnsupportedOpInPtx;
+    if (io_prec == .fp8 and target != .sm_120a) return error.UnsupportedOpInPtx;
+    const k_align: u32 = if (io_prec == .fp8) 64 else 32;
+    if ((mm.m % 32) != 0 or (mm.n % 64) != 0 or (mm.k % k_align) != 0) return error.UnsupportedOpInPtx;
     var body = PtxBody{};
     defer body.deinit(gpa);
     try emitMatmulTensorCoreBody(gpa, &body, mm, io_prec, is_syrk, res_scale);
@@ -1929,7 +2104,7 @@ pub fn emitMatmulFusedPtx(
     try ptx.print(gpa, "    .param .u64 out_0,\n    .param .u32 N\n)\n{{\n", .{});
     try ptx.print(gpa, "    .shared .align 16 .b8 smem[10240];\n", .{});
     try ptx.print(gpa, "    .reg .pred %p<{d}>;\n", .{@max(@as(u32, 2), body.next_p)});
-    if (is_syrk and io_prec == .bf16) try ptx.print(gpa, "    .reg .b16 %rs<4>;\n", .{});
+    if ((is_syrk and io_prec == .bf16) or io_prec == .fp8) try ptx.print(gpa, "    .reg .b16 %rs<4>;\n", .{});
     try ptx.print(gpa, "    .reg .b32 %r<{d}>;\n", .{body.next_r});
     try ptx.print(gpa, "    .reg .u64 %rd<{d}>;\n", .{body.next_rd});
     try ptx.print(gpa, "    .reg .f32 %f<{d}>;\n\n", .{@max(@as(u32, 1), body.next_f)});

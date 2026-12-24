@@ -219,6 +219,39 @@ pub fn bf16ToF32(b: u16) f32 {
     return @bitCast(@as(u32, b) << 16);
 }
 
+/// Exact IEEE/OCP FP8 E4M3FN (`e4m3`, bias=7, max=448.0, NaN=0x7F/0xFF) -> FP32.
+pub fn e4m3ToF32(b: u8) f32 {
+    const sign: f32 = if ((b & 0x80) != 0) -1.0 else 1.0;
+    const exp: i32 = @intCast((b >> 3) & 0xF);
+    const mant: u32 = b & 0x7;
+    if (exp == 15 and mant == 7) return std.math.nan(f32);
+    if (exp == 0) return sign * @as(f32, @floatFromInt(mant)) * (1.0 / 512.0);
+    const scale = std.math.ldexp(@as(f32, 1.0), exp - 7);
+    return sign * (1.0 + @as(f32, @floatFromInt(mant)) * 0.125) * scale;
+}
+
+/// Exact round-to-nearest-even saturating FP32 -> IEEE/OCP FP8 E4M3FN (`cvt.rn.satfinite.e4m3x2.f32`).
+pub fn f32ToE4m3(x: f32) u8 {
+    const bits: u32 = @bitCast(x);
+    const sign: u8 = @truncate((bits >> 24) & 0x80);
+    if (std.math.isNan(x)) return sign | 0x7F;
+    const ax: f32 = @abs(x);
+    if (ax >= 448.0) return sign | 0x7E;
+    // Exact nearest-even lookup over the 127 non-negative finite E4M3FN codes (0x00..0x7E).
+    var best_code: u8 = 0;
+    var best_dist: f32 = ax;
+    var code: u8 = 1;
+    while (code <= 0x7E) : (code += 1) {
+        const v = e4m3ToF32(code);
+        const d = @abs(ax - v);
+        if (d < best_dist or (d == best_dist and (code & 1) == 0)) {
+            best_dist = d;
+            best_code = code;
+        }
+    }
+    return sign | best_code;
+}
+
 pub const RunTiming = struct {
     elapsed_ms: f64,
     gb_per_s: f64,

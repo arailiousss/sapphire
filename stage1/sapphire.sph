@@ -9,7 +9,7 @@
 //       Compiles `.sph` differentiable AI kernel -> Graph IR -> AD (R/T) -> Rewriter
 //       -> raw zero-spill NVIDIA PTX!
 //         <mode>: 'f' = forward, 'd' = reverse AD (R), 'j' = forward tangent/RTRL (T)
-//         <prec>: 'f' = FP32,    'b' = BF16 (Tensor Core / vectorized)
+//         <prec>: 'f' = FP32,    'b' = BF16, '8' = FP8 e4m3 (Blackwell sm_120a Tensor Core)
 //         <arch>: '1' = sm_120a (Blackwell), '8' = sm_86 (Ampere)
 
 import "core.sph"
@@ -53,11 +53,11 @@ fn main(in_path: Buf, in_len: Bits, out_path: Buf, _out_len: Bits, mode_buf: Buf
             compile_to_elf64(st3, out_path)
         },
         right(_) => {
-            // Mode spec: `<mode><prec><arch>:<fn>` (e.g. `db1:qglu`, `fb1:linear_nt`, `jf1:cayley_1d`)
+            // Mode spec: `<mode><prec><arch>:<fn>` (e.g. `db1:qglu`, `fb1:linear_nt`, `f81:linear_nt`, `jf1:cayley_1d`)
             (mb0, c0) = load_u8(mode_buf, 0)
             (mb1, c1) = load_u8(mb0, 1)
             (mb2, c2) = load_u8(mb1, 2)
-            prec_bf16 = match c1 == 'b' { left(_) => 1, right(_) => 0 }
+            prec_mode = match c1 == 'b' { left(_) => 1, right(_) => match c1 == '8' { left(_) => 2, right(_) => 0 } }
             arch_sm86 = match c2 == '8' { left(_) => 1, right(_) => 0 }
 
             st5 = loop(pass1_step, st3)
@@ -85,7 +85,7 @@ fn main(in_path: Buf, in_len: Bits, out_path: Buf, _out_len: Bits, mode_buf: Buf
                             fbase = 34000 + fid * 16
                             (st12, fo) = load_buf(st11, fbase)
                             (st13, fl) = load_buf(st12, fbase + 1)
-                            emit_kernel_ptx_to_file(st13, g2, fo, fl, arch_sm86, prec_bf16, out_path)
+                            emit_kernel_ptx_to_file(st13, g2, fo, fl, arch_sm86, prec_mode, out_path)
                         },
                         right(_) => {
                             _ = free_buf(out_path)
