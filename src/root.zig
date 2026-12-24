@@ -2814,13 +2814,93 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         if (verbose) std.debug.print("  [PASS] M8.3 Source Diagnostics (line:col + ^ caret): parse span 2:9 & Theorem 1 leak span 2:1 verified\n", .{});
     }
 
+    // M8.4. Named `struct` (= ⊗), Tagged 3-variant `enum` (= ⊕) & Multi-File `import` (0 new IR ops!):
+    //       Smooth struct auto-differentiates in D; linear struct obeys Theorem 1; 3-variant enum runs on Eval_CPU & x86_64!
+    {
+        const lib_path = "/tmp/sapphire_m8_lib.sph";
+        const app_path = "/tmp/sapphire_m8_app.sph";
+        const lib_src =
+            \\struct Vec2 { x: R, y: R }
+            \\enum Tok { Eof: 1, Num: Bits, Plus: 1 }
+            \\fn norm2(v: Vec2) -> R { v.x * v.x + v.y * v.y }
+            \\fn tok_val(t: Tok) -> Bits {
+            \\    match t {
+            \\        Eof(_) => 0,
+            \\        Num(n) => n * 2,
+            \\        Plus(_) => 99
+            \\    }
+            \\}
+        ;
+        const app_src =
+            \\import "sapphire_m8_lib.sph"
+            \\fn scaled_norm(a: R, b: R) -> R {
+            \\    v = Vec2 { y: b, x: a }
+            \\    norm2(v)
+            \\}
+            \\fn enum_sum(k: Bits) -> Bits {
+            \\    a = tok_val(Tok::Eof())
+            \\    b = tok_val(Tok::Num(k))
+            \\    c = tok_val(Tok::Plus())
+            \\    a + b + c
+            \\}
+        ;
+        {
+            const f1 = try std.Io.Dir.cwd().createFile(io, lib_path, .{});
+            defer f1.close(io);
+            try f1.writeStreamingAll(io, lib_src);
+            const f2 = try std.Io.Dir.cwd().createFile(io, app_path, .{});
+            defer f2.close(io);
+            try f2.writeStreamingAll(io, app_src);
+        }
+        defer std.Io.Dir.cwd().deleteFile(io, lib_path) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, app_path) catch {};
+
+        var m_app = try parser.parseFileDiag(gpa, io, &tp, app_path, app_src, null);
+        defer m_app.deinit(gpa);
+
+        // 1. Smooth `Vec2` struct auto-differentiates cleanly in D: d/da (a^2 + b^2) = 2a = 6.0, d/db = 2b = 8.0!
+        const sn = m_app.getFn("scaled_norm") orelse return error.M8MissingFn;
+        var sn_bwd = try diff.diffGraph(gpa, &tp, sn);
+        defer sn_bwd.deinit(gpa);
+        var store = Store{};
+        defer store.deinit(gpa);
+        const so = try eval.evalGraph(gpa, &store, &sn_bwd, &.{
+            try store.put(gpa, .{ .real = 3.0 }),
+            try store.put(gpa, .{ .real = 4.0 }),
+            try store.put(gpa, .{ .real = 1.0 }),
+        });
+        defer gpa.free(so);
+        if (@abs(store.get(so[0]).real - 25.0) > 1e-14 or
+            @abs(store.get(so[1]).real - 6.0) > 1e-14 or
+            @abs(store.get(so[2]).real - 8.0) > 1e-14) return error.M8StructDiffFailed;
+
+        // 2. 3-variant `enum Tok` match executes identically on Eval_CPU AND native x86_64: 0 + 2*21 + 99 = 141!
+        const es = m_app.getFn("enum_sum") orelse return error.M8MissingFn;
+        const eo = try eval.evalGraph(gpa, &store, es, &.{try store.put(gpa, .{ .bits = 21 })});
+        defer gpa.free(eo);
+        if (store.get(eo[0]).bits != 141) return error.M8EnumEvalFailed;
+        var fn_es = try x86.compileX86(gpa, &tp, es);
+        defer fn_es.deinit();
+        const ein = [1]u64{21};
+        var eout = [1]u64{0};
+        fn_es.call(&ein, &eout);
+        if (eout[0] != 141) return error.M8EnumX86Failed;
+
+        // 3. Linear struct holding `Buf` cannot be dropped via `.field` projection (Theorem 1 enforced for free!).
+        var lin_s = try parser.parseModule(gpa, &tp, "struct Handle { b: Buf, tag: Bits }\nfn drop_buf(n: Bits) -> Bits { h = Handle { b: alloc_buf(2), tag: n }\n h.tag }");
+        defer lin_s.deinit(gpa);
+        if (lin_s.getFn("drop_buf").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M8LinearStructLeakAccepted;
+
+        if (verbose) std.debug.print("  [PASS] M8.4 Multi-File import + struct (⊗) + 3-variant enum (⊕): R(Vec2)=(25,6,8), enum_sum(21)=141 (x86_64), linear struct drop rejected\n", .{});
+    }
+
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M8b COMPLETE] All categorical, GPU QHN, x86_64, linear File/Buf, Diagnostics & ELF64 gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M0-M8c COMPLETE] All categorical, GPU QHN, x86_64, File/Buf, Diagnostics, import/struct/enum & ELF64 gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-8b complete categorical proofs, QHN GPU DAG, linear File/Buf, Diagnostics & static ELF64" {
+test "milestone 0-8c complete categorical proofs, QHN GPU DAG, File/Buf, Diagnostics, import/struct/enum & ELF64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

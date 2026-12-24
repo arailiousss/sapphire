@@ -38,6 +38,9 @@ pub const TokenKind = enum {
     float_lit,
     str_lit,
     char_lit,
+    kw_import,
+    kw_struct,
+    kw_enum,
     kw_fn,
     kw_match,
     kw_left,
@@ -59,6 +62,8 @@ pub const TokenKind = enum {
     rbrace,
     comma,
     colon,
+    colon_colon, // ::
+    dot, // .
     eq,
     eq_eq, // ==
     arrow, // ->
@@ -154,6 +159,11 @@ pub fn tokenizeDiag(gpa: std.mem.Allocator, src: []const u8, diag: ?*Diagnostic)
             i += 2;
             continue;
         }
+        if (c == ':' and i + 1 < src.len and src[i + 1] == ':') {
+            try out.append(gpa, .{ .kind = .colon_colon, .text = src[i .. i + 2], .line = line, .col = col });
+            i += 2;
+            continue;
+        }
         if (c == '"') {
             const start = i + 1;
             i += 1;
@@ -189,6 +199,7 @@ pub fn tokenizeDiag(gpa: std.mem.Allocator, src: []const u8, diag: ?*Diagnostic)
             '}' => .rbrace,
             ',' => .comma,
             ':' => .colon,
+            '.' => .dot,
             '=' => .eq,
             '|' => .pipe,
             '!' => .bang,
@@ -226,7 +237,13 @@ pub fn tokenizeDiag(gpa: std.mem.Allocator, src: []const u8, diag: ?*Diagnostic)
             const start = i;
             while (i < src.len and isIdentCont(src[i])) : (i += 1) {}
             const txt = src[start..i];
-            const kind: TokenKind = if (std.mem.eql(u8, txt, "fn"))
+            const kind: TokenKind = if (std.mem.eql(u8, txt, "import"))
+                .kw_import
+            else if (std.mem.eql(u8, txt, "struct"))
+                .kw_struct
+            else if (std.mem.eql(u8, txt, "enum"))
+                .kw_enum
+            else if (std.mem.eql(u8, txt, "fn"))
                 .kw_fn
             else if (std.mem.eql(u8, txt, "match"))
                 .kw_match
@@ -272,6 +289,29 @@ fn isIdentCont(c: u8) bool {
     return isIdentStart(c) or (c >= '0' and c <= '9');
 }
 
+pub const FieldDef = struct {
+    name: []const u8,
+    ty: TypeId,
+};
+
+pub const StructDef = struct {
+    name: []const u8,
+    fields: []FieldDef,
+    ty: TypeId,
+};
+
+pub const VariantDef = struct {
+    name: []const u8,
+    ty: TypeId,
+};
+
+pub const EnumDef = struct {
+    name: []const u8,
+    variants: []VariantDef,
+    ty: TypeId,
+    tail_tys: []TypeId,
+};
+
 pub const FnEntry = struct {
     name: []const u8,
     line: u32 = 1,
@@ -280,6 +320,8 @@ pub const FnEntry = struct {
 
 pub const Module = struct {
     fns: std.ArrayList(FnEntry) = .empty,
+    structs: std.ArrayList(StructDef) = .empty,
+    enums: std.ArrayList(EnumDef) = .empty,
 
     pub fn deinit(self: *Module, gpa: std.mem.Allocator) void {
         for (self.fns.items) |*f| {
@@ -287,6 +329,19 @@ pub const Module = struct {
             f.graph.deinit(gpa);
         }
         self.fns.deinit(gpa);
+        for (self.structs.items) |s| {
+            gpa.free(s.name);
+            for (s.fields) |fl| gpa.free(fl.name);
+            gpa.free(s.fields);
+        }
+        self.structs.deinit(gpa);
+        for (self.enums.items) |e| {
+            gpa.free(e.name);
+            for (e.variants) |v| gpa.free(v.name);
+            gpa.free(e.variants);
+            gpa.free(e.tail_tys);
+        }
+        self.enums.deinit(gpa);
     }
 
     pub fn getFn(self: *const Module, name: []const u8) ?*const Graph {
@@ -299,6 +354,37 @@ pub const Module = struct {
     pub fn getFnEntry(self: *const Module, name: []const u8) ?*const FnEntry {
         for (self.fns.items) |*f| {
             if (std.mem.eql(u8, f.name, name)) return f;
+        }
+        return null;
+    }
+
+    pub fn getStruct(self: *const Module, name: []const u8) ?*const StructDef {
+        for (self.structs.items) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s;
+        }
+        return null;
+    }
+
+    pub fn getStructByTypeAndField(self: *const Module, ty: TypeId, field: []const u8) ?struct { s: *const StructDef, idx: usize } {
+        for (self.structs.items) |*s| {
+            if (s.ty != ty) continue;
+            for (s.fields, 0..) |fl, idx| {
+                if (std.mem.eql(u8, fl.name, field)) return .{ .s = s, .idx = idx };
+            }
+        }
+        return null;
+    }
+
+    pub fn getEnum(self: *const Module, name: []const u8) ?*const EnumDef {
+        for (self.enums.items) |*e| {
+            if (std.mem.eql(u8, e.name, name)) return e;
+        }
+        return null;
+    }
+
+    pub fn getEnumByType(self: *const Module, ty: TypeId) ?*const EnumDef {
+        for (self.enums.items) |*e| {
+            if (e.ty == ty) return e;
         }
         return null;
     }
@@ -409,6 +495,8 @@ const Parser = struct {
                 if (std.mem.eql(u8, t.text, "File")) return self.tp.cap(self.gpa, .file);
                 if (std.mem.eql(u8, t.text, "Allocator")) return self.tp.cap(self.gpa, .allocator);
                 if (std.mem.eql(u8, t.text, "Buf")) return self.tp.cap(self.gpa, .buf);
+                if (self.mod.getStruct(t.text)) |sd| return sd.ty;
+                if (self.mod.getEnum(t.text)) |ed| return ed.ty;
                 return error.ExpectedType;
             },
             .lparen => {
@@ -435,6 +523,70 @@ const Parser = struct {
             },
             else => return error.ExpectedType,
         }
+    }
+
+    fn parseStructDef(self: *Parser) ParseError!void {
+        _ = try self.expect(.kw_struct);
+        const name_tok = try self.expect(.ident);
+        _ = try self.expect(.lbrace);
+        var fields: std.ArrayList(FieldDef) = .empty;
+        errdefer {
+            for (fields.items) |fl| self.gpa.free(fl.name);
+            fields.deinit(self.gpa);
+        }
+        while (self.peek().kind != .rbrace) {
+            const fnm = try self.expect(.ident);
+            _ = try self.expect(.colon);
+            const fty = try self.parseType();
+            try fields.append(self.gpa, .{ .name = try self.gpa.dupe(u8, fnm.text), .ty = fty });
+            if (self.peek().kind == .comma) _ = self.advance();
+        }
+        _ = try self.expect(.rbrace);
+        if (fields.items.len == 0) return error.ArityMismatch;
+        var acc = fields.items[fields.items.len - 1].ty;
+        var k = fields.items.len - 1;
+        while (k > 0) {
+            k -= 1;
+            acc = try self.tp.tensor(self.gpa, fields.items[k].ty, acc);
+        }
+        const nm_dup = try self.gpa.dupe(u8, name_tok.text);
+        errdefer self.gpa.free(nm_dup);
+        const f_sl = try fields.toOwnedSlice(self.gpa);
+        try self.mod.structs.append(self.gpa, .{ .name = nm_dup, .fields = f_sl, .ty = acc });
+    }
+
+    fn parseEnumDef(self: *Parser) ParseError!void {
+        _ = try self.expect(.kw_enum);
+        const name_tok = try self.expect(.ident);
+        _ = try self.expect(.lbrace);
+        var vars: std.ArrayList(VariantDef) = .empty;
+        errdefer {
+            for (vars.items) |v| self.gpa.free(v.name);
+            vars.deinit(self.gpa);
+        }
+        while (self.peek().kind != .rbrace) {
+            const vnm = try self.expect(.ident);
+            const vty = if (self.peek().kind == .colon) blk: {
+                _ = self.advance();
+                break :blk try self.parseType();
+            } else TypePool.UNIT;
+            try vars.append(self.gpa, .{ .name = try self.gpa.dupe(u8, vnm.text), .ty = vty });
+            if (self.peek().kind == .comma) _ = self.advance();
+        }
+        _ = try self.expect(.rbrace);
+        if (vars.items.len < 2) return error.ArityMismatch;
+        const tails = try self.gpa.alloc(TypeId, vars.items.len);
+        errdefer self.gpa.free(tails);
+        tails[vars.items.len - 1] = vars.items[vars.items.len - 1].ty;
+        var k = vars.items.len - 1;
+        while (k > 0) {
+            k -= 1;
+            tails[k] = try self.tp.sum(self.gpa, vars.items[k].ty, tails[k + 1]);
+        }
+        const nm_dup = try self.gpa.dupe(u8, name_tok.text);
+        errdefer self.gpa.free(nm_dup);
+        const v_sl = try vars.toOwnedSlice(self.gpa);
+        try self.mod.enums.append(self.gpa, .{ .name = nm_dup, .variants = v_sl, .ty = tails[0], .tail_tys = tails });
     }
 
     fn parseFn(self: *Parser) ParseError!void {
@@ -761,13 +913,28 @@ const Parser = struct {
 
     fn parsePostfix(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
         var cur = try self.parsePrimary(g, env, expected_ty);
-        while (self.peek().kind == .lparen and self.peek().line == self.toks[self.pos - 1].line) {
-            const ft = self.tp.get(g.wires.items[cur]);
-            if (ft != .lin_fn) return error.TypeMismatch;
-            _ = self.advance();
-            const arg = try self.parseExprSingle(g, env, ft.lin_fn.dom);
-            _ = try self.expect(.rparen);
-            cur = try g.emit(self.gpa, .apply, &.{ cur, arg }, ft.lin_fn.cod);
+        while (true) {
+            if (self.peek().kind == .dot) {
+                _ = self.advance();
+                const fld = try self.expect(.ident);
+                const hit = self.mod.getStructByTypeAndField(g.wires.items[cur], fld.text) orelse return error.UnknownIdent;
+                const n_f = hit.s.fields.len;
+                for (0..hit.idx) |_| {
+                    const pt = self.tp.get(g.wires.items[cur]).tensor;
+                    cur = try g.emit(self.gpa, .snd, &.{cur}, pt.b);
+                }
+                if (hit.idx + 1 < n_f) {
+                    const pt = self.tp.get(g.wires.items[cur]).tensor;
+                    cur = try g.emit(self.gpa, .fst, &.{cur}, pt.a);
+                }
+            } else if (self.peek().kind == .lparen and self.peek().line == self.toks[self.pos - 1].line) {
+                const ft = self.tp.get(g.wires.items[cur]);
+                if (ft != .lin_fn) return error.TypeMismatch;
+                _ = self.advance();
+                const arg = try self.parseExprSingle(g, env, ft.lin_fn.dom);
+                _ = try self.expect(.rparen);
+                cur = try g.emit(self.gpa, .apply, &.{ cur, arg }, ft.lin_fn.cod);
+            } else break;
         }
         return cur;
     }
@@ -925,6 +1092,70 @@ const Parser = struct {
             },
             .ident => {
                 const tok = self.advance();
+                // Named struct construction: `Name { field: expr, ... }` -> right-nested tensor `pair`s!
+                if (self.peek().kind == .lbrace) {
+                    if (self.mod.getStruct(tok.text)) |sd| {
+                        _ = self.advance();
+                        const vals = try self.gpa.alloc(?Wire, sd.fields.len);
+                        defer self.gpa.free(vals);
+                        @memset(vals, null);
+                        while (self.peek().kind != .rbrace) {
+                            const fnm = try self.expect(.ident);
+                            _ = try self.expect(.colon);
+                            var fidx: ?usize = null;
+                            for (sd.fields, 0..) |fl, idx| if (std.mem.eql(u8, fl.name, fnm.text)) {
+                                fidx = idx;
+                                break;
+                            };
+                            const fi = fidx orelse return error.UnknownIdent;
+                            vals[fi] = try self.parseExprSingle(g, env, sd.fields[fi].ty);
+                            if (self.peek().kind == .comma) _ = self.advance();
+                        }
+                        _ = try self.expect(.rbrace);
+                        for (vals) |v| if (v == null) return error.ArityMismatch;
+                        var acc = vals[sd.fields.len - 1].?;
+                        var k = sd.fields.len - 1;
+                        while (k > 0) {
+                            k -= 1;
+                            const pt = try self.tp.tensor(self.gpa, g.wires.items[vals[k].?], g.wires.items[acc]);
+                            acc = try g.emit(self.gpa, .pair, &.{ vals[k].?, acc }, pt);
+                        }
+                        return acc;
+                    }
+                }
+                // Tagged enum construction: `EnumName::Variant(payload)` -> right-nested coproduct `inl`/`inr`!
+                if (self.peek().kind == .colon_colon) {
+                    const ed = self.mod.getEnum(tok.text) orelse return error.ExpectedType;
+                    _ = self.advance();
+                    const vtok = try self.expect(.ident);
+                    var vidx: ?usize = null;
+                    for (ed.variants, 0..) |v, idx| if (std.mem.eql(u8, v.name, vtok.text)) {
+                        vidx = idx;
+                        break;
+                    };
+                    const vi = vidx orelse return error.UnknownIdent;
+                    const pay_w = if (self.peek().kind == .lparen) blk: {
+                        _ = self.advance();
+                        if (self.peek().kind == .rparen) {
+                            _ = self.advance();
+                            break :blk try g.emit(self.gpa, .const_unit, &.{}, TypePool.UNIT);
+                        }
+                        const pw = try self.parseExprSingle(g, env, ed.variants[vi].ty);
+                        _ = try self.expect(.rparen);
+                        break :blk pw;
+                    } else try g.emit(self.gpa, .const_unit, &.{}, TypePool.UNIT);
+                    if (g.wires.items[pay_w] != ed.variants[vi].ty) return error.TypeMismatch;
+                    var acc = pay_w;
+                    if (vi + 1 < ed.variants.len) {
+                        acc = try g.emit(self.gpa, .{ .inl = ed.tail_tys[vi + 1] }, &.{acc}, ed.tail_tys[vi]);
+                    }
+                    var k = vi;
+                    while (k > 0) {
+                        k -= 1;
+                        acc = try g.emit(self.gpa, .{ .inr = ed.variants[k].ty }, &.{acc}, ed.tail_tys[k]);
+                    }
+                    return acc;
+                }
                 if (self.peek().kind == .lparen and self.peek().line == tok.line) {
                     if (std.mem.eql(u8, tok.text, "write_str")) {
                         // Pure syntax sugar: `write_str(buf, off, "hello\n")` -> chain of `store_u8`s (0 new IR ops!).
@@ -1115,10 +1346,12 @@ const Parser = struct {
                     .lbrace => depth += 1,
                     .rbrace => depth -= 1,
                     .ident => {
-                        const is_arm_pat = k >= 2 and self.toks[k - 1].kind == .lparen and
-                            (self.toks[k - 2].kind == .kw_left or self.toks[k - 2].kind == .kw_right);
-                        const is_call = k + 1 < self.toks.len and self.toks[k + 1].kind == .lparen;
-                        if (!is_arm_pat and !is_call) {
+                        const is_arm_pat = (k >= 2 and self.toks[k - 1].kind == .lparen and
+                            (self.toks[k - 2].kind == .kw_left or self.toks[k - 2].kind == .kw_right or
+                                (k >= 3 and self.toks[k - 2].kind == .ident and (self.toks[k - 3].kind == .lbrace or self.toks[k - 3].kind == .comma))));
+                        const is_call = k + 1 < self.toks.len and (self.toks[k + 1].kind == .lparen or self.toks[k + 1].kind == .colon_colon or self.toks[k + 1].kind == .lbrace);
+                        const is_field = k >= 1 and self.toks[k - 1].kind == .dot;
+                        if (!is_arm_pat and !is_call and !is_field) {
                             if (lookupBinding(env, self.toks[k].text)) |ow| {
                                 if (lookupBinding(&cap_binds, self.toks[k].text) == null) {
                                     try cap_binds.append(self.gpa, .{ .name = self.toks[k].text, .wire = ow });
@@ -1129,6 +1362,74 @@ const Parser = struct {
                     else => {},
                 }
             }
+        }
+
+        // Named Enum match: `match e { V0(x) => ..., V1(y) => ..., ... }` -> right-nested `.branch`!
+        if (self.peek().kind == .ident) {
+            const ed = self.mod.getEnumByType(g.wires.items[cond_w]) orelse return error.TypeMismatch;
+            const n_v = ed.variants.len;
+            const arm_gs = try self.gpa.alloc(?Graph, n_v);
+            defer {
+                for (arm_gs) |*ag| if (ag.*) |*g_item| g_item.deinit(self.gpa);
+                self.gpa.free(arm_gs);
+            }
+            @memset(arm_gs, null);
+            var out_ty: ?TypeId = expected_ty;
+
+            while (self.peek().kind != .rbrace) {
+                const vtok = try self.expect(.ident);
+                var vidx: ?usize = null;
+                for (ed.variants, 0..) |v, idx| if (std.mem.eql(u8, v.name, vtok.text)) {
+                    vidx = idx;
+                    break;
+                };
+                const vi = vidx orelse return error.UnknownIdent;
+                var pat_name: []const u8 = "_";
+                if (self.peek().kind == .lparen) {
+                    _ = self.advance();
+                    if (self.peek().kind != .rparen) pat_name = (try self.expect(.ident)).text;
+                    _ = try self.expect(.rparen);
+                }
+                _ = try self.expect(.fat_arrow);
+                var ag = Graph{};
+                errdefer ag.deinit(self.gpa);
+                const ow = try self.parseBranchArm(&ag, ed.variants[vi].ty, pat_name, g, cap_binds.items, out_ty);
+                if (out_ty) |ot| {
+                    if (ag.wires.items[ow] != ot) return error.TypeMismatch;
+                } else out_ty = ag.wires.items[ow];
+                arm_gs[vi] = ag;
+                if (self.peek().kind == .comma) _ = self.advance();
+            }
+            _ = try self.expect(.rbrace);
+            for (arm_gs) |ag| if (ag == null) return error.ArityMismatch;
+
+            // Fold variants from right to left into right-nested binary `.branch` nodes!
+            var right_g = arm_gs[n_v - 1].?;
+            arm_gs[n_v - 1] = null;
+            var k = n_v - 2;
+            while (k > 0) : (k -= 1) {
+                var wrap = Graph{};
+                errdefer wrap.deinit(self.gpa);
+                const w_cond = try wrap.addInput(self.gpa, ed.tail_tys[k]);
+                var w_ins: std.ArrayList(Wire) = .empty;
+                defer w_ins.deinit(self.gpa);
+                try w_ins.append(self.gpa, w_cond);
+                for (cap_binds.items) |cb| try w_ins.append(self.gpa, try wrap.addInput(self.gpa, g.wires.items[cb.wire]));
+                const lid = try wrap.addSubGraph(self.gpa, arm_gs[k].?);
+                arm_gs[k] = null;
+                const rid = try wrap.addSubGraph(self.gpa, right_g);
+                const w_out = try wrap.emit(self.gpa, .{ .branch = .{ .left = lid, .right = rid } }, w_ins.items, out_ty.?);
+                try wrap.addOutput(self.gpa, w_out);
+                right_g = wrap;
+            }
+            const l_id = try g.addSubGraph(self.gpa, arm_gs[0].?);
+            arm_gs[0] = null;
+            const r_id = try g.addSubGraph(self.gpa, right_g);
+            var br_ins: std.ArrayList(Wire) = .empty;
+            defer br_ins.deinit(self.gpa);
+            try br_ins.append(self.gpa, cond_w);
+            for (cap_binds.items) |cb| try br_ins.append(self.gpa, cb.wire);
+            return g.emit(self.gpa, .{ .branch = .{ .left = l_id, .right = r_id } }, br_ins.items, out_ty.?);
         }
 
         // Parse `left(x) => expr` and `right(y) => expr`
@@ -1360,22 +1661,59 @@ pub fn parseModule(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8) Parse
     return parseModuleDiag(gpa, tp, src, null);
 }
 
-/// Parses `.sph` source and populates `diag` with exact `line:col` + human explanation on error!
-pub fn parseModuleDiag(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8, diag: ?*Diagnostic) ParseError!Module {
+/// Parses `.sph` source into `mod`, supporting top-level `struct`, `enum`, `fn` (and `import` when `io`/`base_dir` provided).
+fn parseIntoModule(
+    gpa: std.mem.Allocator,
+    io_opt: ?std.Io,
+    base_dir: ?[]const u8,
+    imported: ?*std.ArrayList([]u8),
+    tp: *TypePool,
+    mod: *Module,
+    src: []const u8,
+    diag: ?*Diagnostic,
+) !void {
     const toks = try tokenizeDiag(gpa, src, diag);
     defer gpa.free(toks);
-
-    var mod = Module{};
-    errdefer mod.deinit(gpa);
 
     var p = Parser{
         .gpa = gpa,
         .tp = tp,
-        .mod = &mod,
+        .mod = mod,
         .toks = toks,
     };
     while (p.peek().kind != .eof) {
-        p.parseFn() catch |err| {
+        if (p.peek().kind == .kw_import) {
+            _ = p.advance();
+            const stok = try p.expect(.str_lit);
+            const io = io_opt orelse return error.UnexpectedToken;
+            const imp_path = if (base_dir) |bd|
+                try std.fmt.allocPrint(gpa, "{s}/{s}", .{ bd, stok.text })
+            else
+                try gpa.dupe(u8, stok.text);
+            defer gpa.free(imp_path);
+
+            var already = false;
+            if (imported) |imp_list| {
+                for (imp_list.items) |ep| if (std.mem.eql(u8, ep, imp_path)) {
+                    already = true;
+                    break;
+                };
+                if (!already) try imp_list.append(gpa, try gpa.dupe(u8, imp_path));
+            }
+            if (!already) {
+                const sub_src = try std.Io.Dir.cwd().readFileAlloc(io, imp_path, gpa, .limited(4 * 1024 * 1024));
+                defer gpa.free(sub_src);
+                const sub_dir = std.fs.path.dirname(imp_path);
+                try parseIntoModule(gpa, io, sub_dir, imported, tp, mod, sub_src, diag);
+            }
+            continue;
+        }
+        const item_res = switch (p.peek().kind) {
+            .kw_struct => p.parseStructDef(),
+            .kw_enum => p.parseEnumDef(),
+            else => p.parseFn(),
+        };
+        item_res catch |err| {
             if (diag) |d| {
                 const tk = if (p.pos > 0 and (err == error.UnknownIdent or err == error.UnknownFunction or err == error.DuplicateBinding))
                     p.toks[p.pos - 1]
@@ -1402,6 +1740,48 @@ pub fn parseModuleDiag(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8, d
             return err;
         };
     }
+}
+
+/// Parses `.sph` source string and populates `diag` with exact `line:col` + explanation on error.
+pub fn parseModuleDiag(gpa: std.mem.Allocator, tp: *TypePool, src: []const u8, diag: ?*Diagnostic) ParseError!Module {
+    var mod = Module{};
+    errdefer mod.deinit(gpa);
+    parseIntoModule(gpa, null, null, null, tp, &mod, src, diag) catch |err| switch (err) {
+        error.UnexpectedChar,
+        error.UnexpectedToken,
+        error.ExpectedIdent,
+        error.ExpectedType,
+        error.ExpectedNumber,
+        error.DuplicateBinding,
+        error.UnknownIdent,
+        error.UnknownFunction,
+        error.ArityMismatch,
+        error.TypeMismatch,
+        error.AmbiguousSumType,
+        error.OutOfMemory,
+        error.WireOutOfBounds,
+        error.WireUseBeforeDef,
+        error.LinearUseViolation,
+        error.LinearLeakViolation,
+        error.InvalidSubGraph,
+        => |pe| return pe,
+        else => return error.UnexpectedToken,
+    };
+    return mod;
+}
+
+/// Parses a `.sph` file from disk, resolving relative `import "other.sph"` statements recursively!
+pub fn parseFileDiag(gpa: std.mem.Allocator, io: std.Io, tp: *TypePool, path: []const u8, src: []const u8, diag: ?*Diagnostic) !Module {
+    var mod = Module{};
+    errdefer mod.deinit(gpa);
+    var imported: std.ArrayList([]u8) = .empty;
+    defer {
+        for (imported.items) |ip| gpa.free(ip);
+        imported.deinit(gpa);
+    }
+    try imported.append(gpa, try gpa.dupe(u8, path));
+    const base_dir = std.fs.path.dirname(path);
+    try parseIntoModule(gpa, io, base_dir, &imported, tp, &mod, src, diag);
     return mod;
 }
 

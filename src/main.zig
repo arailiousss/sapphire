@@ -1,9 +1,9 @@
 const std = @import("std");
 const sapphire = @import("sapphire");
 
-fn loadModuleOrReport(gpa: std.mem.Allocator, tp: *sapphire.TypePool, path: []const u8, src: []const u8) !sapphire.parser.Module {
+fn loadModuleOrReport(gpa: std.mem.Allocator, io: std.Io, tp: *sapphire.TypePool, path: []const u8, src: []const u8) !sapphire.parser.Module {
     var diag = sapphire.parser.Diagnostic{};
-    return sapphire.parser.parseModuleDiag(gpa, tp, src, &diag) catch |err| {
+    return sapphire.parser.parseFileDiag(gpa, io, tp, path, src, &diag) catch |err| {
         if (sapphire.parser.formatDiagnostic(gpa, path, src, diag)) |msg| {
             defer gpa.free(msg);
             std.debug.print("{s}", .{msg});
@@ -43,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(src);
         var tp = try sapphire.TypePool.init(gpa);
         defer tp.deinit(gpa);
-        var mod = try loadModuleOrReport(gpa, &tp, path, src);
+        var mod = try loadModuleOrReport(gpa, io, &tp, path, src);
         defer mod.deinit(gpa);
         const entry = mod.getFnEntry(fn_name) orelse return error.UnknownFunction;
         _ = try validateOrReport(entry, gpa, &tp, path, src);
@@ -119,7 +119,7 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(src);
         var tp = try sapphire.TypePool.init(gpa);
         defer tp.deinit(gpa);
-        var mod = try loadModuleOrReport(gpa, &tp, path, src);
+        var mod = try loadModuleOrReport(gpa, io, &tp, path, src);
         defer mod.deinit(gpa);
         const entry = mod.getFnEntry(fn_name) orelse return error.UnknownFunction;
         _ = try validateOrReport(entry, gpa, &tp, path, src);
@@ -164,7 +164,7 @@ pub fn main(init: std.process.Init) !void {
         defer gpa.free(src);
         var tp = try sapphire.TypePool.init(gpa);
         defer tp.deinit(gpa);
-        var mod = try loadModuleOrReport(gpa, &tp, path, src);
+        var mod = try loadModuleOrReport(gpa, io, &tp, path, src);
         defer mod.deinit(gpa);
 
         if (fn_name == null) {
