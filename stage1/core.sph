@@ -11,7 +11,7 @@
 //    16: arg_sp      17: ty_sp       18: name_sp     19: imp_cnt
 //    20: imp_str_len 21: dir_len     22..31: Graph IR / Diff / PTX header
 //    47..55: rodata(47..49), inline_depth(50), var_base(51), wl(52..53), elgot_exit_sp(54), next_reg(55)
-//    56..61: TC fused residual epilogue(has_res, is_one, rd_d, f_rscale, rd_d0, rd_d1)
+//    56..62: TC fused residual epilogue(56..61), cuda_patch_cnt(62)
 //   word 1024..33791      : Type Table (4096 x 8w: kind, slots, is_lin, a, b, flat, add)
 //   word 34000..66767     : Fn Table (2048 x 16w: noff, nlen, btok, coff, nin, in0, nout, out0, isz, osz, pn0, g_id)
 //   word 67000..99767     : Fn Type Pool (32768 x 1w)
@@ -28,6 +28,7 @@
 //   word 900000..908191   : Deduplicated .rodata String Index (4096 x 2w: off, len)
 //   word 910000..912047   : Demand-Driven Reachable Fn Worklist (2048 x 1w: fid)
 //   word 912048..914095   : Elgot Continuation Exit Patch Stack (2048 x 1w: jmp_off)
+//   word 914096..914999   : CUDA GOT Patch Table (450 x 2w: patch_off, sym_idx 0..12)
 //   word 915000..932919   : GPU DAG Compiler Scratch (FUSED/WALIAS/WUSES/PROD/STAGES/WBUF)
 //   word 933000..998535   : RIP-Relative .rodata Patch Table (32768 x 2w: patch_off, ro_off)
 //   byte 7176192..7184383 : IMP_STR_BYTES (8 KiB)
@@ -331,8 +332,8 @@ fn alloc_slots(st: Buf, n: Bits) -> (Buf, Bits) {
 }
 
 // -----------------------------------------------------------------------------
-// Unified Type Pool (0=Unit, 1=Bits, 2=Bool, 3=Buf, 4=File, 5=R, 6=Zero)
-//   kinds: 0=Unit, 1=Bits, 2=Zero, 3=Buf, 4=File, 5=Pair, 6=Sum, 7=Real, 8=Array
+// Unified Type Pool (0=Unit, 1=Bits, 2=Bool, 3=Buf, 4=File, 5=R, 6=Zero, 7=GpuCtx, 8=Vram, 9=GpuMod)
+//   kinds: 0=Unit, 1=Bits, 2=Zero, 3=Buf, 4=File, 5=Pair, 6=Sum, 7=Real, 8=Array, 9=GpuCtx, 10=Vram, 11=GpuMod
 // -----------------------------------------------------------------------------
 
 fn set_type_rec(st: Buf, tid: Bits, kind: Bits, slots: Bits, is_lin: Bits, a: Bits, b: Bits, flat: Bits, is_add: Bits) -> Buf {
@@ -354,7 +355,10 @@ fn init_types(st: Buf) -> Buf {
     st5 = set_type_rec(st4, 4, 4, 1, 1, 0, 0, 1, 0)
     st6 = set_type_rec(st5, 5, 7, 1, 0, 0, 0, 1, 1)
     st7 = set_type_rec(st6, 6, 2, 0, 0, 0, 0, 0, 0)
-    store_buf(st7, 8, 7)
+    st8 = set_type_rec(st7, 7, 9, 1, 1, 0, 0, 1, 0)
+    st9 = set_type_rec(st8, 8, 10, 1, 1, 0, 0, 1, 0)
+    st10 = set_type_rec(st9, 9, 11, 1, 1, 0, 0, 1, 0)
+    store_buf(st10, 8, 10)
 }
 
 fn ty_kind(st: Buf, tid: Bits) -> (Buf, Bits) { rd(st, 1024 + tid * 8) }

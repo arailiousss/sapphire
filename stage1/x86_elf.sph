@@ -163,7 +163,13 @@ fn reg_ext(r: Bits) -> Bits {
 }
 
 fn is_gpr_scalar_ty(ty: Bits) -> Bits {
-    match 0 < ty { left(_) => match ty < 5 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+    match 0 < ty {
+        left(_) => match ty < 5 {
+            left(_) => 1,
+            right(_) => match 6 < ty { left(_) => match ty < 10 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+        },
+        right(_) => 0
+    }
 }
 
 fn is_gpr_tuple_ty(st: Buf, ty: Bits) -> (Buf, Bits) {
@@ -801,7 +807,13 @@ fn parse_atom_type(st: Buf) -> (Buf, Bits) {
                                                     left(_) => (st6, 4),
                                                     right(_) => {
                                                         (st7, b4) = eq_at4(st6, off, 'Q', 'u', 'a', 't')
-                                                        match b4 == 1 { left(_) => intern_array(st7, 5, 4), right(_) => (set_err(st7, 31), 1) }
+                                                        match b4 == 1 {
+                                                            left(_) => intern_array(st7, 5, 4),
+                                                            right(_) => {
+                                                                (st8, b5) = eq_at4(st7, off, 'V', 'r', 'a', 'm')
+                                                                match b5 == 1 { left(_) => (st8, 8), right(_) => (set_err(st8, 31), 1) }
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -809,9 +821,22 @@ fn parse_atom_type(st: Buf) -> (Buf, Bits) {
                                     }
                                 }
                             },
-                            right(_) => match len == 9 {
-                                left(_) => (st3, 3),
-                                right(_) => (set_err(st3, 32), 1)
+                            right(_) => match len == 6 {
+                                left(_) => {
+                                    (st4, g1) = eq_at3(st3, off, 'G', 'p', 'u')
+                                    (st5, g2) = eq_at3(st4, off + 3, 'C', 't', 'x')
+                                    match g1 * g2 == 1 {
+                                        left(_) => (st5, 7),
+                                        right(_) => {
+                                            (st6, g3) = eq_at3(st5, off + 3, 'M', 'o', 'd')
+                                            match g1 * g3 == 1 { left(_) => (st6, 9), right(_) => (set_err(st6, 32), 1) }
+                                        }
+                                    }
+                                },
+                                right(_) => match len == 9 {
+                                    left(_) => (st3, 3),
+                                    right(_) => (set_err(st3, 32), 1)
+                                }
                             }
                         }
                     }
@@ -1170,7 +1195,33 @@ fn classify_builtin(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
                                                 right(_) => {
                                                     (st7, g) = eq_at4(st6, off, 'e', 'm', 'i', 't')
                                                     (st8, h) = eq_at4(st7, off + 4, '_', 's', 't', 'r')
-                                                    match g * h == 1 { left(_) => (st8, 22), right(_) => (st8, 0) }
+                                                    match g * h == 1 {
+                                                        left(_) => (st8, 22),
+                                                        right(_) => {
+                                                            (st9, p1) = eq_at4(st8, off, 'g', 'p', 'u', '_')
+                                                            (st10, p2) = eq_at4(st9, off + 4, 'o', 'p', 'e', 'n')
+                                                            match p1 * p2 == 1 {
+                                                                left(_) => (st10, 23),
+                                                                right(_) => {
+                                                                    (st11, p3) = eq_at4(st10, off + 4, 's', 'y', 'n', 'c')
+                                                                    match p1 * p3 == 1 {
+                                                                        left(_) => (st11, 25),
+                                                                        right(_) => {
+                                                                            (st12, v1) = eq_at5(st11, off, 'v', 'r', 'a', 'm', '_')
+                                                                            (st13, v2) = eq_at3(st12, off + 5, 'h', '2', 'd')
+                                                                            match v1 * v2 == 1 {
+                                                                                left(_) => (st13, 28),
+                                                                                right(_) => {
+                                                                                    (st14, v3) = eq_at3(st13, off + 5, 'd', '2', 'h')
+                                                                                    match v1 * v3 == 1 { left(_) => (st14, 29), right(_) => (st14, 0) }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -1211,7 +1262,21 @@ fn classify_builtin(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
                                                                             right(_) => {
                                                                                 (st12, w1) = eq_at5(st11, off, 'w', 'r', 'i', 't', 'e')
                                                                                 (st13, w2) = eq_at4(st12, off + 5, '_', 's', 't', 'r')
-                                                                                match w1 * w2 == 1 { left(_) => (st13, 21), right(_) => (st13, 0) }
+                                                                                match w1 * w2 == 1 {
+                                                                                    left(_) => (st13, 21),
+                                                                                    right(_) => {
+                                                                                        (st14, g1) = eq_at4(st13, off, 'g', 'p', 'u', '_')
+                                                                                        (st15, g2) = eq_at5(st14, off + 4, 'c', 'l', 'o', 's', 'e')
+                                                                                        match g1 * g2 == 1 {
+                                                                                            left(_) => (st15, 24),
+                                                                                            right(_) => {
+                                                                                                (st16, v1) = eq_at5(st15, off, 'v', 'r', 'a', 'm', '_')
+                                                                                                (st17, v2) = eq_at4(st16, off + 5, 'f', 'r', 'e', 'e')
+                                                                                                match v1 * v2 == 1 { left(_) => (st17, 27), right(_) => (st17, 0) }
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
                                                                             }
                                                                         }
                                                                     }
@@ -1234,7 +1299,21 @@ fn classify_builtin(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
                                         right(_) => {
                                             (st3, c) = eq_at5(st2, off, 'c', 'l', 'o', 's', 'e')
                                             (st4, d) = eq_at5(st3, off + 5, '_', 'f', 'i', 'l', 'e')
-                                            match c * d == 1 { left(_) => (st4, 14), right(_) => (st4, 0) }
+                                            match c * d == 1 {
+                                                left(_) => (st4, 14),
+                                                right(_) => {
+                                                    (st5, v1) = eq_at5(st4, off, 'v', 'r', 'a', 'm', '_')
+                                                    (st6, v2) = eq_at5(st5, off + 5, 'a', 'l', 'l', 'o', 'c')
+                                                    match v1 * v2 == 1 {
+                                                        left(_) => (st6, 26),
+                                                        right(_) => {
+                                                            (st7, g1) = eq_at5(st6, off, 'g', 'p', 'u', '_', 'l')
+                                                            (st8, g2) = eq_at5(st7, off + 5, 'a', 'u', 'n', 'c', 'h')
+                                                            match g1 * g2 == 1 { left(_) => (st8, 33), right(_) => (st8, 0) }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 },
@@ -1243,9 +1322,32 @@ fn classify_builtin(st: Buf, off: Bits, len: Bits) -> (Buf, Bits) {
                                         (st1, a) = eq_at4(st, off, 'w', 'r', 'i', 't')
                                         (st2, b) = eq_at4(st1, off + 4, 'e', '_', 's', 't')
                                         (st3, c) = eq_at4(st2, off + 8, 'd', 'o', 'u', 't')
-                                        match a * b * c == 1 { left(_) => (st3, 13), right(_) => (st3, 0) }
+                                        match a * b * c == 1 {
+                                            left(_) => (st3, 13),
+                                            right(_) => {
+                                                (st4, g1) = eq_at4(st3, off, 'g', 'p', 'u', '_')
+                                                (st5, g2) = eq_at4(st4, off + 4, 'l', 'o', 'a', 'd')
+                                                (st6, g3) = eq_at4(st5, off + 8, '_', 'm', 'o', 'd')
+                                                match g1 * g2 * g3 == 1 {
+                                                    left(_) => (st6, 30),
+                                                    right(_) => {
+                                                        (st7, r2) = eq_at4(st6, off + 4, 'a', 'r', 'g', '_')
+                                                        (st8, r3) = eq_at4(st7, off + 8, 'v', 'r', 'a', 'm')
+                                                        match g1 * r2 * r3 == 1 { left(_) => (st8, 32), right(_) => (st8, 0) }
+                                                    }
+                                                }
+                                            }
+                                        }
                                     },
-                                    right(_) => (st, 0)
+                                    right(_) => match len == 14 {
+                                        left(_) => {
+                                            (st1, a) = eq_at5(st, off, 'g', 'p', 'u', '_', 'u')
+                                            (st2, b) = eq_at5(st1, off + 5, 'n', 'l', 'o', 'a', 'd')
+                                            (st3, c) = eq_at4(st2, off + 10, '_', 'm', 'o', 'd')
+                                            match a * b * c == 1 { left(_) => (st3, 31), right(_) => (st3, 0) }
+                                        },
+                                        right(_) => (st, 0)
+                                    }
                                 }
                             }
                         }
@@ -1342,11 +1444,241 @@ fn emit_fp_builtin(st: Buf, bid: Bits, a0: Bits) -> Buf {
     }
 }
 
+// Linear CUDA Driver API (`libcuda.so.1` GOT calls, 16-byte SysV ABI aligned, 0 libc/ld/LLVM)
+fn emit_cuda_call(st: Buf, sym_idx: Bits) -> Buf {
+    s1 = emit2(st, 255, 21)
+    (s2, poff) = load_buf(s1, 3)
+    s3 = emit_u32(s2, 0)
+    (s4, cpc) = load_buf(s3, 62)
+    s5 = store_buf(s4, 914096 + cpc * 2, poff)
+    s6 = store_buf(s5, 914096 + cpc * 2 + 1, sym_idx)
+    store_buf(s6, 62, cpc + 1)
+}
+
+fn emit_cuda_enter32(st: Buf) -> Buf {
+    // mov r11, rsp; and rsp, -16; sub rsp, 32; mov [rsp+24], r11
+    s1 = emit3(st, 73, 137, 227)
+    s2 = emit4(s1, 72, 131, 228, 240)
+    s3 = emit4(s2, 72, 131, 236, 32)
+    emit_u8(emit4(s3, 76, 137, 92, 36), 24)
+}
+
+fn emit_cuda_leave32(st: Buf) -> Buf {
+    // mov rsp, [rsp+24]
+    emit_u8(emit4(st, 72, 139, 100, 36), 24)
+}
+
+fn emit_gpu_launch_body(st: Buf, arg_base: Bits) -> Buf {
+    (s0, a0) = load_buf(st, 864000 + arg_base * 2)
+    (s1, a1) = load_buf(s0, 864000 + (arg_base + 1) * 2)
+    (s2, a2) = load_buf(s1, 864000 + (arg_base + 2) * 2)
+    (s3, a3) = load_buf(s2, 864000 + (arg_base + 3) * 2)
+    (s4, a4) = load_buf(s3, 864000 + (arg_base + 4) * 2)
+    (s5, a5) = load_buf(s4, 864000 + (arg_base + 5) * 2)
+    (s6, a6) = load_buf(s5, 864000 + (arg_base + 6) * 2)
+
+    // Load all 6 launch operands before aligning rsp (ld_rax_slot touches only rax!)
+    c0 = emit3(ld_rax_slot(s6, a1), 72, 137, 198)
+    c1 = emit3(ld_rax_slot(c0, a2), 72, 137, 194)
+    c2 = emit3(ld_rax_slot(c1, a3), 72, 137, 193)
+    c3 = emit3(ld_rax_slot(c2, a4), 73, 137, 192)
+    c4 = emit3(ld_rax_slot(c3, a5), 73, 137, 193)
+    c5 = emit3(ld_rax_slot(c4, a6), 73, 137, 194)
+
+    // mov r11, rsp; and rsp, -16; sub rsp, 240; spill old_rsp/gx/bx/args/n_args
+    c6 = emit3(c5, 73, 137, 227)
+    c7 = emit4(c6, 72, 131, 228, 240)
+    c8 = emit_u32(emit3(c7, 72, 129, 236), 240)
+    c9 = emit_u32(emit4(c8, 76, 137, 156, 36), 232)
+    c10 = emit_u32(emit4(c9, 72, 137, 140, 36), 224)
+    c11 = emit_u32(emit4(c10, 76, 137, 132, 36), 216)
+    c12 = emit_u32(emit4(c11, 76, 137, 140, 36), 208)
+    c13 = emit_u32(emit4(c12, 76, 137, 148, 36), 200)
+
+    // cuModuleGetFunction(&func=[rsp+192], mod=rsi, name=rdx)
+    c14 = emit_u32(emit4(c13, 72, 141, 188, 36), 192)
+    c15 = emit_cuda_call(c14, 11)
+
+    // Build void* ptrs[0..n_args-1] at [rsp+64..] pointing to args[i]
+    c16 = emit_u32(emit4(c15, 72, 139, 132, 36), 208)
+    c17 = emit_u32(emit4(c16, 72, 139, 140, 36), 200)
+    c18 = emit_u8(emit4(c17, 72, 141, 84, 36), 64)
+    c19 = emit4(c18, 72, 133, 201, 116)
+    c20 = emit4(c19, 16, 72, 137, 2)
+    c21 = emit4(c20, 72, 131, 192, 8)
+    c22 = emit4(c21, 72, 131, 194, 8)
+    c23 = emit4(c22, 72, 255, 201, 235)
+    c24 = emit_u8(c23, 235)
+
+    // Stack args for cuLaunchKernel: blockDimZ=1, smem=0, stream=0, params=&ptrs[0], extra=0
+    c25 = emit_u32(emit4(c24, 72, 199, 4, 36), 1)
+    c26 = emit_u32(emit_u8(emit4(c25, 72, 199, 68, 36), 8), 0)
+    c27 = emit_u32(emit_u8(emit4(c26, 72, 199, 68, 36), 16), 0)
+    c28 = emit_u8(emit4(c27, 72, 141, 68, 36), 64)
+    c29 = emit_u8(emit4(c28, 72, 137, 68, 36), 24)
+    c30 = emit_u32(emit_u8(emit4(c29, 72, 199, 68, 36), 32), 0)
+
+    // Reg args: rdi=func, rsi=gx, edx=1, ecx=1, r8=bx, r9d=1; call cuLaunchKernel
+    c31 = emit_u32(emit4(c30, 72, 139, 188, 36), 192)
+    c32 = emit_u32(emit4(c31, 72, 139, 180, 36), 224)
+    c33 = emit_u32(emit_u8(c32, 186), 1)
+    c34 = emit_u32(emit_u8(c33, 185), 1)
+    c35 = emit_u32(emit4(c34, 76, 139, 132, 36), 216)
+    c36 = emit_u32(emit2(c35, 65, 185), 1)
+    c37 = emit_cuda_call(c36, 12)
+
+    // Restore original rsp and return (ctx, mod, name, args)
+    c38 = emit_u32(emit4(c37, 72, 139, 164, 36), 232)
+    r0 = store_buf(c38, 860000, a0)
+    r1 = store_buf(r0, 860001, 7)
+    r2 = store_buf(r1, 860002, a1)
+    r3 = store_buf(r2, 860003, 9)
+    r4 = store_buf(r3, 860004, a2)
+    r5 = store_buf(r4, 860005, 3)
+    r6 = store_buf(r5, 860006, a5)
+    r7 = store_buf(r6, 860007, 3)
+    store_buf(r7, 15, 4)
+}
+
+fn emit_gpu_builtin(st: Buf, bid: Bits, arg_base: Bits) -> Buf {
+    (st1, a0) = load_buf(st, 864000 + arg_base * 2)
+    (st2, a1) = load_buf(st1, 864000 + (arg_base + 1) * 2)
+    (st3, a2) = load_buf(st2, 864000 + (arg_base + 2) * 2)
+    match bid == 23 {
+        left(_) => {
+            // gpu_open(dev_idx) -> GpuCtx
+            (s0, dst) = alloc_gpr_slot(st3)
+            s1 = emit_cuda_enter32(ld_rax_slot(s0, a0))
+            s2 = emit_u8(emit4(s1, 72, 137, 68, 36), 16)
+            s3 = emit_cuda_call(emit2(s2, 49, 255), 0)
+            s4 = emit_u8(emit4(s3, 72, 141, 124, 36), 8)
+            s5 = emit_u8(emit4(s4, 72, 139, 116, 36), 16)
+            s6 = emit_cuda_call(s5, 1)
+            s7 = emit3(s6, 72, 137, 231)
+            s8 = emit2(s7, 49, 246)
+            s9 = emit4(s8, 139, 84, 36, 8)
+            s10 = emit_cuda_call(s9, 2)
+            s11 = emit_cuda_leave32(emit4(s10, 72, 139, 4, 36))
+            s12 = st_rax_slot(s11, dst)
+            s13 = store_buf(s12, 860000, dst)
+            s14 = store_buf(s13, 860001, 7)
+            store_buf(s14, 15, 1)
+        },
+        right(_) => match bid == 24 {
+            left(_) => {
+                // gpu_close(ctx) -> Bits (CUresult)
+                (s0, dst) = alloc_gpr_slot(st3)
+                s1 = emit3(ld_rax_slot(s0, a0), 72, 137, 199)
+                s2 = emit_cuda_call(emit_cuda_enter32(s1), 3)
+                s3 = emit_cuda_leave32(emit2(s2, 137, 192))
+                s4 = st_rax_slot(s3, dst)
+                s5 = store_buf(s4, 860000, dst)
+                s6 = store_buf(s5, 860001, 1)
+                store_buf(s6, 15, 1)
+            },
+            right(_) => match bid == 25 {
+                left(_) => {
+                    // gpu_sync(ctx) -> GpuCtx
+                    s1 = emit_cuda_leave32(emit_cuda_call(emit_cuda_enter32(st3), 4))
+                    s2 = store_buf(s1, 860000, a0)
+                    s3 = store_buf(s2, 860001, 7)
+                    store_buf(s3, 15, 1)
+                },
+                right(_) => match bid == 26 {
+                    left(_) => {
+                        // vram_alloc(ctx, nbytes) -> (GpuCtx, Vram)
+                        (s0, dst) = alloc_gpr_slot(st3)
+                        s1 = emit3(ld_rax_slot(s0, a1), 72, 137, 198)
+                        s2 = emit3(emit_cuda_enter32(s1), 72, 137, 231)
+                        s3 = emit_cuda_call(s2, 5)
+                        s4 = emit_cuda_leave32(emit4(s3, 72, 139, 4, 36))
+                        s5 = st_rax_slot(s4, dst)
+                        s6 = store_buf(s5, 860000, a0)
+                        s7 = store_buf(s6, 860001, 7)
+                        s8 = store_buf(s7, 860002, dst)
+                        s9 = store_buf(s8, 860003, 8)
+                        store_buf(s9, 15, 2)
+                    },
+                    right(_) => match bid == 27 {
+                        left(_) => {
+                            // vram_free(ctx, v) -> GpuCtx
+                            s1 = emit3(ld_rax_slot(st3, a1), 72, 137, 199)
+                            s2 = emit_cuda_leave32(emit_cuda_call(emit_cuda_enter32(s1), 6))
+                            s3 = store_buf(s2, 860000, a0)
+                            s4 = store_buf(s3, 860001, 7)
+                            store_buf(s4, 15, 1)
+                        },
+                        right(_) => match bid < 30 {
+                            left(_) => {
+                                // 28=vram_h2d(v, src, nbytes), 29=vram_d2h(v, dst, nbytes)
+                                is_d2h = match bid == 29 { left(_) => 1, right(_) => 0 }
+                                s1 = match is_d2h == 1 {
+                                    left(_) => emit3(ld_rax_slot(emit3(ld_rax_slot(st3, a1), 72, 137, 199), a0), 72, 137, 198),
+                                    right(_) => emit3(ld_rax_slot(emit3(ld_rax_slot(st3, a0), 72, 137, 199), a1), 72, 137, 198)
+                                }
+                                s2 = emit3(ld_rax_slot(s1, a2), 72, 137, 194)
+                                s3 = emit_cuda_leave32(emit_cuda_call(emit_cuda_enter32(s2), 7 + is_d2h))
+                                s4 = store_buf(s3, 860000, a0)
+                                s5 = store_buf(s4, 860001, 8)
+                                s6 = store_buf(s5, 860002, a1)
+                                s7 = store_buf(s6, 860003, 3)
+                                store_buf(s7, 15, 2)
+                            },
+                            right(_) => match bid == 30 {
+                                left(_) => {
+                                    // gpu_load_mod(ctx, cubin) -> (GpuCtx, GpuMod, Buf)
+                                    (s0, dst) = alloc_gpr_slot(st3)
+                                    s1 = emit3(ld_rax_slot(s0, a1), 72, 137, 198)
+                                    s2 = emit3(emit_cuda_enter32(s1), 72, 137, 231)
+                                    s3 = emit_cuda_call(s2, 9)
+                                    s4 = emit_cuda_leave32(emit4(s3, 72, 139, 4, 36))
+                                    s5 = st_rax_slot(s4, dst)
+                                    s6 = store_buf(s5, 860000, a0)
+                                    s7 = store_buf(s6, 860001, 7)
+                                    s8 = store_buf(s7, 860002, dst)
+                                    s9 = store_buf(s8, 860003, 9)
+                                    s10 = store_buf(s9, 860004, a1)
+                                    s11 = store_buf(s10, 860005, 3)
+                                    store_buf(s11, 15, 3)
+                                },
+                                right(_) => match bid == 31 {
+                                    left(_) => {
+                                        // gpu_unload_mod(ctx, mod) -> GpuCtx
+                                        s1 = emit3(ld_rax_slot(st3, a1), 72, 137, 199)
+                                        s2 = emit_cuda_leave32(emit_cuda_call(emit_cuda_enter32(s1), 10))
+                                        s3 = store_buf(s2, 860000, a0)
+                                        s4 = store_buf(s3, 860001, 7)
+                                        store_buf(s4, 15, 1)
+                                    },
+                                    right(_) => match bid == 32 {
+                                        left(_) => {
+                                            // gpu_arg_vram(args, idx, v) -> (Buf, Vram)
+                                            s1 = emit_store_buf(st3, a0, a1, a2, 0)
+                                            s2 = store_buf(s1, 860000, a0)
+                                            s3 = store_buf(s2, 860001, 3)
+                                            s4 = store_buf(s3, 860002, a2)
+                                            s5 = store_buf(s4, 860003, 8)
+                                            store_buf(s5, 15, 2)
+                                        },
+                                        right(_) => emit_gpu_launch_body(st3, arg_base)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn emit_builtin_call(st: Buf, bid: Bits, arg_base: Bits) -> Buf {
     (st1, a0) = load_buf(st, 864000 + arg_base * 2)
     (st2, a1) = load_buf(st1, 864000 + (arg_base + 1) * 2)
     (st3, a2) = load_buf(st2, 864000 + (arg_base + 2) * 2)
-    match 14 < bid {
+    match 22 < bid {
+        left(_) => emit_gpu_builtin(st3, bid, arg_base),
+        right(_) => match 14 < bid {
         left(_) => emit_fp_builtin(st3, bid, a0),
         right(_) => match bid == 1 {
             left(_) => {
@@ -1461,11 +1793,13 @@ fn emit_builtin_call(st: Buf, bid: Bits, arg_base: Bits) -> Buf {
             }
         }
     }
+    }
 }
 
 fn compile_call_multi(st: Buf, noff: Bits, nlen: Bits) -> Buf {
     (st0, bid0) = classify_builtin(st, noff, nlen)
-    match 20 < bid0 {
+    is_str_s = match bid0 == 21 { left(_) => 1, right(_) => match bid0 == 22 { left(_) => 1, right(_) => 0 } }
+    match is_str_s == 1 {
         left(_) => compile_str_sugar(st0, match bid0 == 22 { left(_) => 1, right(_) => 0 }),
         right(_) => match bid0 == 5 {
             left(_) => {
@@ -2460,7 +2794,13 @@ fn compile_expr_multi(st: Buf, exp_ty: Bits) -> Buf {
                          match bid == 11 { left(_) => 1, right(_) =>
                          match bid == 12 { left(_) => 1, right(_) =>
                          match bid == 13 { left(_) => 1, right(_) =>
-                         match bid == 22 { left(_) => 1, right(_) => 0 }}}}}}}
+                         match bid == 22 { left(_) => 1, right(_) =>
+                         match bid == 26 { left(_) => 1, right(_) =>
+                         match bid == 28 { left(_) => 1, right(_) =>
+                         match bid == 29 { left(_) => 1, right(_) =>
+                         match bid == 30 { left(_) => 1, right(_) =>
+                         match bid == 32 { left(_) => 1, right(_) =>
+                         match bid == 33 { left(_) => 1, right(_) => 0 }}}}}}}}}}}}}
             (st8, is_multi_u) = match is_multi_b == 1 {
                 left(_) => (st7, 1),
                 right(_) => match bid == 0 {
@@ -2926,9 +3266,9 @@ fn emit_dec_arg_stub(ob: Buf, pos: Bits) -> (Buf, Bits) {
     out4(o17, p14, 72, 137, 4, 36)
 }
 
-fn emit_start_stub(ob: Buf, mode: Bits) -> (Buf, Bits, Bits) {
-    // Starts at ELF offset 120 (`0x400078`): mov rbp, rsp; sub rsp, 96 (in[0..47], out[48], fmt[64..95])
-    (o1, p1) = out3(ob, 120, 72, 137, 229)
+fn emit_start_stub(ob: Buf, start_off: Bits, mode: Bits) -> (Buf, Bits, Bits) {
+    // Starts at ELF offset `start_off`: mov rbp, rsp; sub rsp, 96 (in[0..47], out[48], fmt[64..95])
+    (o1, p1) = out3(ob, start_off, 72, 137, 229)
     (o2, p2) = out4(o1, p1, 72, 131, 236, 96)
     (o3, p3) = match mode == 3 {
         left(_) => {
@@ -2984,9 +3324,148 @@ fn emit_start_stub(ob: Buf, mode: Bits) -> (Buf, Bits, Bits) {
     (o30, p30) = out2(o29, p29, 15, 5)
     (o31, p31) = out3(o30, p30, 72, 49, 255)
     (o32, p32) = out3(o31, p31, 72, 199, 192)
-    (o33, p33) = out_u32(o32, p32, 60)
+    (o33, p33) = out_u32(o32, p32, 231)
     (o34, p34) = out2(o33, p33, 15, 5)
     (o34, call_patch, p34)
+}
+
+fn out_phdr(ob: Buf, pos: Bits, p_type: Bits, p_flags: Bits, p_off: Bits, p_vaddr: Bits, p_fsz: Bits, p_msz: Bits, p_align: Bits) -> (Buf, Bits) {
+    (o1, p1) = out_u32(ob, pos, p_type)
+    (o2, p2) = out_u32(o1, p1, p_flags)
+    (o3, p3) = out_u64(o2, p2, p_off)
+    (o4, p4) = out_u64(o3, p3, p_vaddr)
+    (o5, p5) = out_u64(o4, p4, p_vaddr)
+    (o6, p6) = out_u64(o5, p5, p_fsz)
+    (o7, p7) = out_u64(o6, p6, p_msz)
+    out_u64(o7, p7, p_align)
+}
+
+fn out_dynsym_entry(ob: Buf, sym_idx: Bits, st_name: Bits) -> Buf {
+    off = 504 + sym_idx * 24
+    (o1, p1) = out_u32(ob, off, st_name)
+    (o2, p2) = out_u8(o1, p1, 18)
+    (o3, p3) = out_u8(o2, p2, 0)
+    (o4, p4) = out_u16(o3, p3, 0)
+    (o5, p5) = out_u64(o4, p4, 0)
+    (o6, _) = out_u64(o5, p5, 0)
+    o6
+}
+
+fn out_dyn_tag(ob: Buf, pos: Bits, tag: Bits, val: Bits) -> (Buf, Bits) {
+    (o1, p1) = out_u64(ob, pos, tag)
+    out_u64(o1, p1, val)
+}
+
+fn emit_rela_step(s: (Buf, Bits, Bits)) -> Buf | (Buf, Bits, Bits) {
+    (ob, i, got_vaddr) = s
+    match i < 13 {
+        left(_) => {
+            off = 1048 + i * 24
+            (o1, p1) = out_u64(ob, off, got_vaddr + i * 8)
+            (o2, p2) = out_u64(o1, p1, shl(i + 1, 32) + 6)
+            (o3, _) = out_u64(o2, p2, 0)
+            inr((o3, i + 1, got_vaddr))
+        },
+        right(_) => inl(ob)
+    }
+}
+
+fn patch_cuda_got_step(s: (Buf, Buf, Bits, Bits, Bits, Bits)) -> (Buf, Buf) | (Buf, Buf, Bits, Bits, Bits, Bits) {
+    (st, ob, i, cpc, code_start, got_off) = s
+    match i < cpc {
+        left(_) => {
+            (s1, poff) = load_buf(st, 914096 + i * 2)
+            (s2, sym) = load_buf(s1, 914096 + i * 2 + 1)
+            ob1 = out_patch_rel32(ob, code_start + poff, got_off + sym * 8)
+            inr((s2, ob1, i + 1, cpc, code_start, got_off))
+        },
+        right(_) => inl((st, ob))
+    }
+}
+
+fn emit_dyn_cuda_elf(ob: Buf, rx_end: Bits, rw_off: Bits) -> Buf {
+    // 6-PHDR Minimal Dynamic ELF64 (`DT_NEEDED "libcuda.so.1"`, 0 libc, 0 PLT, eager GLOB_DAT)
+    // Layout: [0..63] Ehdr, [64..399] 6xPhdr, [400..431] .interp, [432..503] .hash,
+    //         [504..839] .dynsym, [840..1047] .dynstr, [1048..1359] .rela.dyn, [1360..rx_end) _start+.text+.rodata,
+    //         [rw_off..rw_off+191] .dynamic, [rw_off+192..rw_off+295] .got
+    vb = 4194304
+    rw_v = vb + rw_off
+    got_v = rw_v + 192
+    (o1, p1) = out4(ob, 0, 127, 'E', 'L', 'F')
+    (o2, p2) = out4(o1, p1, 2, 1, 1, 0)
+    (o3, p3) = out_u64(o2, p2, 0)
+    (o4, p4) = out_u16(o3, p3, 2)
+    (o5, p5) = out_u16(o4, p4, 62)
+    (o6, p6) = out_u32(o5, p5, 1)
+    (o7, p7) = out_u64(o6, p6, vb + 1360)
+    (o8, p8) = out_u64(o7, p7, 64)
+    (o9, p9) = out_u64(o8, p8, 0)
+    (o10, p10) = out_u32(o9, p9, 0)
+    (o11, p11) = out_u16(o10, p10, 64)
+    (o12, p12) = out_u16(o11, p11, 56)
+    (o13, p13) = out_u16(o12, p12, 6)
+    (o14, p14) = out_u16(o13, p13, 0)
+    (o15, p15) = out_u16(o14, p14, 0)
+    (o16, p16) = out_u16(o15, p15, 0)
+    (o17, p17) = out_phdr(o16, p16, 6, 4, 64, vb + 64, 336, 336, 8)
+    (o18, p18) = out_phdr(o17, p17, 3, 4, 400, vb + 400, 28, 28, 1)
+    (o19, p19) = out_phdr(o18, p18, 1, 5, 0, vb, rx_end, rx_end, 4096)
+    (o20, p20) = out_phdr(o19, p19, 1, 6, rw_off, rw_v, 296, 296, 4096)
+    (o21, p21) = out_phdr(o20, p20, 2, 6, rw_off, rw_v, 192, 192, 8)
+    (o22, _) = out_phdr(o21, p21, 1685382481, 6, 0, 0, 0, 0, 16)
+
+    // .interp at 400..427 (27 chars + NUL) & .hash at 432..499 (nbucket=1, nchain=14)
+    (i1, _) = emit_str(o22, 400, "/lib64/ld-linux-x86-64.so.2")
+    (h1, hp1) = out_u32(i1, 432, 1)
+    (h2, _) = out_u32(h1, hp1, 14)
+
+    // .dynstr at 840..1047 + .dynsym at 504..839 (exact self-consistent offsets!)
+    (s0, sp0) = emit_str(h2, 841, "libcuda.so.1")
+    sp1 = sp0 + 1
+    (s1, sp1e) = emit_str(out_dynsym_entry(s0, 1, sp1 - 840), sp1, "cuInit")
+    sp2 = sp1e + 1
+    (s2, sp2e) = emit_str(out_dynsym_entry(s1, 2, sp2 - 840), sp2, "cuDeviceGet")
+    sp3 = sp2e + 1
+    (s3, sp3e) = emit_str(out_dynsym_entry(s2, 3, sp3 - 840), sp3, "cuCtxCreate_v2")
+    sp4 = sp3e + 1
+    (s4, sp4e) = emit_str(out_dynsym_entry(s3, 4, sp4 - 840), sp4, "cuCtxDestroy_v2")
+    sp5 = sp4e + 1
+    (s5, sp5e) = emit_str(out_dynsym_entry(s4, 5, sp5 - 840), sp5, "cuCtxSynchronize")
+    sp6 = sp5e + 1
+    (s6, sp6e) = emit_str(out_dynsym_entry(s5, 6, sp6 - 840), sp6, "cuMemAlloc_v2")
+    sp7 = sp6e + 1
+    (s7, sp7e) = emit_str(out_dynsym_entry(s6, 7, sp7 - 840), sp7, "cuMemFree_v2")
+    sp8 = sp7e + 1
+    (s8, sp8e) = emit_str(out_dynsym_entry(s7, 8, sp8 - 840), sp8, "cuMemcpyHtoD_v2")
+    sp9 = sp8e + 1
+    (s9, sp9e) = emit_str(out_dynsym_entry(s8, 9, sp9 - 840), sp9, "cuMemcpyDtoH_v2")
+    sp10 = sp9e + 1
+    (s10, sp10e) = emit_str(out_dynsym_entry(s9, 10, sp10 - 840), sp10, "cuModuleLoadData")
+    sp11 = sp10e + 1
+    (s11, sp11e) = emit_str(out_dynsym_entry(s10, 11, sp11 - 840), sp11, "cuModuleUnload")
+    sp12 = sp11e + 1
+    (s12, sp12e) = emit_str(out_dynsym_entry(s11, 12, sp12 - 840), sp12, "cuModuleGetFunction")
+    sp13 = sp12e + 1
+    (s13, sp13e) = emit_str(out_dynsym_entry(s12, 13, sp13 - 840), sp13, "cuLaunchKernel")
+    strsz = sp13e + 1 - 840
+
+    // .rela.dyn at 1048..1359 (13 x R_X86_64_GLOB_DAT -> .got)
+    r0 = loop(emit_rela_step, (s13, 0, got_v))
+
+    // .dynamic at rw_off..rw_off+191 (12 x Elf64_Dyn)
+    (d1, dp1) = out_dyn_tag(r0, rw_off, 1, 1)
+    (d2, dp2) = out_dyn_tag(d1, dp1, 4, vb + 432)
+    (d3, dp3) = out_dyn_tag(d2, dp2, 5, vb + 840)
+    (d4, dp4) = out_dyn_tag(d3, dp3, 6, vb + 504)
+    (d5, dp5) = out_dyn_tag(d4, dp4, 10, strsz)
+    (d6, dp6) = out_dyn_tag(d5, dp5, 11, 24)
+    (d7, dp7) = out_dyn_tag(d6, dp6, 7, vb + 1048)
+    (d8, dp8) = out_dyn_tag(d7, dp7, 8, 312)
+    (d9, dp9) = out_dyn_tag(d8, dp8, 9, 24)
+    (d10, dp10) = out_dyn_tag(d9, dp9, 24, 0)
+    (d11, dp11) = out_dyn_tag(d10, dp10, 30, 8)
+    (d12, _) = out_dyn_tag(d11, dp11, 0, 0)
+    d12
 }
 
 fn emit_elf_hdr(ob: Buf, total_size: Bits) -> Buf {
@@ -3062,20 +3541,29 @@ fn compile_to_elf64(st: Buf, out_path: Buf) -> (Buf, Bits) {
 
     match err == 0 {
         left(_) => {
+            (st10b, cpc) = load_buf(st10, 62)
+            start_off = match 0 < cpc { left(_) => 1360, right(_) => 120 }
             ob0 = alloc_buf(524288)
-            (ob1, cpatch, code_start) = emit_start_stub(ob0, mode)
-            (st11, ob2) = loop(copy_buf_bytes_step, (st10, ob1, 10485760, code_start, 0, clen))
+            (ob1, cpatch, code_start) = emit_start_stub(ob0, start_off, mode)
+            (st11, ob2) = loop(copy_buf_bytes_step, (st10b, ob1, 10485760, code_start, 0, clen))
             (st12, ob2b) = loop(copy_buf_bytes_step, (st11, ob2, 7995392, code_start + clen, 0, ro_len))
             ob3 = out_patch_rel32(ob2b, cpatch, code_start + entry_coff)
-            total_sz = code_start + clen + ro_len
-            ob4 = emit_elf_hdr(ob3, total_sz)
+            rx_end = code_start + clen + ro_len
+            (st13, ob4, total_sz) = match 0 < cpc {
+                left(_) => {
+                    rw_off = ((rx_end + 4095) / 4096) * 4096
+                    (u1, ob_p) = loop(patch_cuda_got_step, (st12, ob3, 0, cpc, code_start, rw_off + 192))
+                    (u1, emit_dyn_cuda_elf(ob_p, rx_end, rw_off), rw_off + 296)
+                },
+                right(_) => (st12, emit_elf_hdr(ob3, rx_end), rx_end)
+            }
 
             (out_p1, fout) = open_file(out_path, 577)
             _ = free_buf(out_p1)
             (fout1, ob5, _) = write_file(fout, ob4, total_sz)
             _ = close_file(fout1)
             _ = free_buf(ob5)
-            (st12, total_sz)
+            (st13, total_sz)
         },
         right(_) => {
             _ = free_buf(out_path)

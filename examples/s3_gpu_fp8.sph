@@ -1,0 +1,96 @@
+// =============================================================================
+// Sapphire Pure Self-Hosted Blackwell FP8 Tensor Core Runner (0 Zig, 0 libc!)
+// =============================================================================
+// Compiled directly by pure-Sapphire S3 into a standalone ~4.4 KiB dynamic ELF64
+// (`DT_NEEDED "libcuda.so.1"`, 0 libc, 0 ld, 0 LLVM) enforcing Theorem 1 linear
+// no-cloning & leak-freedom on `GpuCtx`, `Vram`, `GpuMod`, `File`, and `Buf`!
+//
+// Usage: ./s3_gpu_fp8 <path_to_linear_nt_fp8.cubin>
+// Runs 1024x1024x1024 Blackwell FP8 `e4m3` (`m16n8k32`) Tensor Core GEMM on GPU:
+//   A[r, even] = 0.25 (0x28), A[r, odd] = 0.125 (0x20)
+//   B[0, k]    = 0.50 (0x30), B[c>0, k] = 1.00  (0x38)
+//   => C[r, 0] = 96.0 (0x6C = 108), C[r, c>0] = 192.0 (0x74 = 116)
+//   => Exact byte sum across all 1,048,576 outputs = 121626624!
+
+fn fill_words_step(s: (Buf, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, Bits) {
+    (b, i, end_i, val) = s
+    match i < end_i {
+        left(_) => inr((store_buf(b, i, val), i + 1, end_i, val)),
+        right(_) => inl(b)
+    }
+}
+
+fn sum_u8_step(s: (Buf, Bits, Bits, Bits)) -> (Buf, Bits) | (Buf, Bits, Bits, Bits) {
+    (b, i, end_i, acc) = s
+    match i < end_i {
+        left(_) => {
+            (b1, v) = load_u8(b, i)
+            inr((b1, i + 1, end_i, acc + v))
+        },
+        right(_) => inl((b, acc))
+    }
+}
+
+fn main(cubin_path: Buf, _path_len: Bits) -> Bits {
+    // 1. Read Sapphire-emitted Blackwell FP8 .cubin via linear OS `File` + `Buf`
+    (p1, f0) = open_file(cubin_path, 0)
+    _ = free_buf(p1)
+    cb0 = alloc_buf(16384)
+    (f1, cb1, _nread) = read_file(f0, cb0, 131072)
+    _ = close_file(f1)
+
+    // 2. Open linear GPU context & load Sapphire-emitted FP8 cubin module
+    ctx0 = gpu_open(0)
+    (ctx1, mod0, cb2) = gpu_load_mod(ctx0, cb1)
+    _ = free_buf(cb2)
+
+    // 3. Allocate 1024x1024 FP8 (1 MiB) linear host `Buf`s & linear `Vram` tokens
+    ha0 = alloc_buf(131072)
+    ha1 = loop(fill_words_step, (ha0, 0, 131072, 2317137364992401448))
+    hb0 = alloc_buf(131072)
+    hb1 = loop(fill_words_step, (hb0, 0, 128, 3472328296227680304))
+    hb2 = loop(fill_words_step, (hb1, 128, 131072, 4051049678932293688))
+    hc0 = alloc_buf(131072)
+
+    (ctx2, va0) = vram_alloc(ctx1, 1048576)
+    (ctx3, vb0) = vram_alloc(ctx2, 1048576)
+    (ctx4, vc0) = vram_alloc(ctx3, 1048576)
+
+    // 4. H2D copy -> bind linear `Vram` args -> launch Blackwell FP8 TC GEMM -> sync -> D2H
+    (va1, ha2) = vram_h2d(va0, ha1, 1048576)
+    (vb1, hb3) = vram_h2d(vb0, hb2, 1048576)
+    _ = free_buf(ha2)
+    _ = free_buf(hb3)
+
+    args0 = alloc_buf(16)
+    (args1, va2) = gpu_arg_vram(args0, 0, va1)
+    (args2, vb2) = gpu_arg_vram(args1, 1, vb1)
+    (args3, vc1) = gpu_arg_vram(args2, 2, vc0)
+    args4 = store_buf(args3, 3, 1)
+
+    kname0 = alloc_buf(4)
+    kname1 = write_str(kname0, 0, "linear_nt\0")
+
+    (ctx5, mod1, kname2, args5) = gpu_launch(ctx4, mod0, kname1, 256, 128, args4, 4)
+    ctx6 = gpu_sync(ctx5)
+    _ = free_buf(kname2)
+    _ = free_buf(args5)
+
+    (vc2, hc1) = vram_d2h(vc1, hc0, 1048576)
+
+    // 5. Theorem 1 exact linear teardown: EVERY Vram, GpuMod, and GpuCtx freed exactly once!
+    ctx7 = vram_free(ctx6, vc2)
+    ctx8 = vram_free(ctx7, vb2)
+    ctx9 = vram_free(ctx8, va2)
+    ctx10 = gpu_unload_mod(ctx9, mod1)
+    rc = gpu_close(ctx10)
+
+    // 6. Verify all 1,048,576 FP8 Tensor Core outputs directly in Sapphire
+    (hc2, c00) = load_u8(hc1, 0)
+    (hc3, c11) = load_u8(hc2, 1025)
+    (hc4, total) = loop(sum_u8_step, (hc3, 0, 1048576, 0))
+    _ = free_buf(hc4)
+
+    ok0 = match rc == 0 { left(_) => match c00 == 108 { left(_) => match c11 == 116 { left(_) => 1, right(_) => 0 }, right(_) => 0 }, right(_) => 0 }
+    match ok0 == 1 { left(_) => total, right(_) => 0 }
+}

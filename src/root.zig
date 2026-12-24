@@ -3946,6 +3946,91 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
                 std.debug.print("  [PASS] M10.4 Pure-Sapphire S3 Multi-Kernel GPU DAG Emit (6/6 manifests + sm_86 FP8 reject, -Dcuda=false)\n", .{});
             }
         }
+
+        // M10.5. 100% Pure-Sapphire Linear CUDA Capability Tokens in L (`GpuCtx`/`Vram`/`GpuMod`) +
+        //        Zero-libc Minimal `DT_NEEDED "libcuda.so.1"` ELF64 Direct RTX 5090 Execution!
+        {
+            // 1. Verify Theorem 1 compile-time linearity rejection on all 3 GPU capability types!
+            const gpu_neg = [_]struct { src: []const u8, expect: []const u8 }{
+                .{ .src = "fn main(_n: Bits) -> Bits { _c = gpu_open(0)\n 0 }\n", .expect = "990014" },
+                .{ .src = "fn main(_n: Bits) -> Bits { c = gpu_open(0)\n a = gpu_close(c)\n b = gpu_close(c)\n a + b }\n", .expect = "990013" },
+                .{ .src = "fn main(_n: Bits) -> Bits { c0 = gpu_open(0)\n (c1, _v) = vram_alloc(c0, 64)\n gpu_close(c1) }\n", .expect = "990014" },
+                .{ .src = "fn main(_n: Bits) -> Bits { c0 = gpu_open(0)\n (c1, v) = vram_alloc(c0, 64)\n c2 = vram_free(c1, v)\n c3 = vram_free(c2, v)\n gpu_close(c3) }\n", .expect = "990013" },
+                .{ .src = "fn main(_n: Bits) -> Bits { c0 = gpu_open(0)\n b0 = alloc_buf(4)\n (c1, _m, b1) = gpu_load_mod(c0, b0)\n _ = free_buf(b1)\n gpu_close(c1) }\n", .expect = "990014" },
+                .{ .src = "fn main(_n: Bits) -> Bits { c0 = gpu_open(0)\n b0 = alloc_buf(4)\n (c1, m, b1) = gpu_load_mod(c0, b0)\n _ = free_buf(b1)\n c2 = gpu_unload_mod(c1, m)\n c3 = gpu_unload_mod(c2, m)\n gpu_close(c3) }\n", .expect = "990013" },
+            };
+            for (gpu_neg, 0..) |gn, gi| {
+                const sp = try std.fmt.allocPrint(gpa, "/tmp/sapphire_m10_gneg_{d}.sph", .{gi});
+                defer gpa.free(sp);
+                const bp = try std.fmt.allocPrint(gpa, "/tmp/sapphire_m10_gneg_{d}.bin", .{gi});
+                defer gpa.free(bp);
+                defer std.Io.Dir.cwd().deleteFile(io, sp) catch {};
+                defer std.Io.Dir.cwd().deleteFile(io, bp) catch {};
+                {
+                    const f = try std.Io.Dir.cwd().createFile(io, sp, .{});
+                    defer f.close(io);
+                    try f.writeStreamingAll(io, gn.src);
+                }
+                const rr = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, sp, bp } });
+                defer gpa.free(rr.stdout);
+                defer gpa.free(rr.stderr);
+                if (!std.mem.eql(u8, std.mem.trim(u8, rr.stdout, " \t\r\n"), gn.expect)) return error.M10GpuLinearityNotRejected;
+            }
+
+            // 2. Compile `examples/s3_gpu_fp8.sph` with 100% pure-Sapphire S3 into minimal dynamic ELF64!
+            const gpu_bin = "/tmp/sapphire_m10_s3_gpu_fp8";
+            defer std.Io.Dir.cwd().deleteFile(io, gpu_bin) catch {};
+            const r_gb = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/s3_gpu_fp8.sph", gpu_bin } });
+            defer gpa.free(r_gb.stdout);
+            defer gpa.free(r_gb.stderr);
+            const gb_bytes = try std.Io.Dir.cwd().readFileAlloc(io, gpu_bin, gpa, .limited(256 * 1024));
+            defer gpa.free(gb_bytes);
+            if (gb_bytes.len < 4096 or gb_bytes[56] != 6) return error.M10GpuElfBadHeader;
+            if (std.mem.indexOf(u8, gb_bytes, "/lib64/ld-linux-x86-64.so.2") == null) return error.M10GpuElfMissingInterp;
+            if (std.mem.indexOf(u8, gb_bytes, "libcuda.so.1") == null) return error.M10GpuElfMissingLibcuda;
+            if (std.mem.indexOf(u8, gb_bytes, "libc.so") != null) return error.M10GpuElfUnexpectedLibc;
+
+            if (build_options.enable_cuda) {
+                // 3. Emit Blackwell FP8 `linear_nt` cubin with S3 -> ptxas, then run pure-Sapphire ELF64 LIVE on RTX 5090!
+                const p_fp8 = "/tmp/sapphire_m10_s3_run_fp8.ptx";
+                const c_fp8 = "/tmp/sapphire_m10_s3_run_fp8.cubin";
+                defer std.Io.Dir.cwd().deleteFile(io, p_fp8) catch {};
+                defer std.Io.Dir.cwd().deleteFile(io, c_fp8) catch {};
+                const rp = try std.process.run(gpa, io, .{ .argv = &.{ s3_bin, "examples/qhn_core.sph", p_fp8, "f81:linear_nt" } });
+                defer gpa.free(rp.stdout);
+                defer gpa.free(rp.stderr);
+                const p_src = try std.Io.Dir.cwd().readFileAlloc(io, p_fp8, gpa, .limited(512 * 1024));
+                defer gpa.free(p_src);
+                const as_fp8 = try cuda_run.assemblePtx(gpa, io, p_src, .sm_120a, "m10_s3_direct_fp8");
+                defer gpa.free(as_fp8.cubin);
+                if (!as_fp8.zero_spills) return error.M10GpuDirectPtxSpill;
+                {
+                    const f = try std.Io.Dir.cwd().createFile(io, c_fp8, .{});
+                    defer f.close(io);
+                    try f.writeStreamingAll(io, as_fp8.cubin);
+                }
+
+                const ch = try std.process.run(gpa, io, .{ .argv = &.{ "chmod", "+x", gpu_bin } });
+                defer gpa.free(ch.stdout);
+                defer gpa.free(ch.stderr);
+
+                const run_gpu = try std.process.run(gpa, io, .{ .argv = &.{ gpu_bin, c_fp8 } });
+                defer gpa.free(run_gpu.stdout);
+                defer gpa.free(run_gpu.stderr);
+                switch (run_gpu.term) {
+                    .exited => |code| if (code != 0) return error.M10GpuDirectRunFailed,
+                    else => return error.M10GpuDirectRunFailed,
+                }
+                const gpu_out = std.mem.trim(u8, run_gpu.stdout, " \t\r\n");
+                if (!std.mem.eql(u8, gpu_out, "121626624")) return error.M10GpuDirectParityFailed;
+
+                if (verbose) std.debug.print("  [PASS] M10.5 Live RTX 5090 100% Pure-Sapphire Linear CUDA ELF64 ({d}B, DT_NEEDED libcuda.so.1, 0 Zig/libc/ld/LLVM):\n         1024^3 FP8 m16n8k32 GEMM sum={s} (bit-exact!), 6/6 Thm1 GpuCtx/Vram/GpuMod leak/clone rejected\n", .{
+                    gb_bytes.len, gpu_out,
+                });
+            } else if (verbose) {
+                std.debug.print("  [PASS] M10.5 Pure-Sapphire Linear CUDA ELF64 ({d}B, DT_NEEDED libcuda.so.1, 0 libc, 6/6 Thm1 rejected, -Dcuda=false)\n", .{gb_bytes.len});
+            }
+        }
     }
 
     if (verbose) {
