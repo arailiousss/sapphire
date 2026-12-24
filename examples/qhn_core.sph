@@ -62,3 +62,25 @@ fn stream_pass(b: Bits, s: GpuStream) -> Bits, GpuStream {
     (b2, s2) = (b, s)
     b2, s2
 }
+
+// 6. Irreducible Collective Contraction (`map` + `sum` / `broadcast` in D -> warp shfl.sync PTX!).
+//    Exact QHN RMSNorm (D = 2048 & D = 32); `R(rmsnorm)` derives QHN's exact backward automatically!
+fn sq(v: R) -> R {
+    v * v
+}
+
+fn scale(v: R, s: R) -> R {
+    v * s
+}
+
+fn rmsnorm32(x: R[32]) -> R[32] {
+    s = sum(map(sq, x))
+    inv = rsqrt(s * 0.03125 + 1.0e-6)
+    map(scale, x, broadcast(32, inv))
+}
+
+fn rmsnorm(x: R[2048]) -> R[2048] {
+    s = sum(map(sq, x))
+    inv = rsqrt(s * 0.00048828125 + 1.0e-6)
+    map(scale, x, broadcast(2048, inv))
+}

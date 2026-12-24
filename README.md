@@ -24,7 +24,8 @@ $$\mathcal{D} \;\hookrightarrow\; \mathcal{C} \;\underset{U}{\overset{F}{\rightl
 - [x] **Milestone 1:** Tape-free Reverse Derivative functor $\mathbf{R}: \mathcal{D} \to \mathbf{Lens}(\mathcal{D})$ & Forward Tangent / RTRL functor $\mathbf{T}: \mathcal{D} \to \mathcal{D}$ (`src/diff.zig`), verified against finite differences, functorial chain rule, higher-order RD.6 Schwarz symmetry (`R∘R`), QHN `Q-GLU` exact adjoint, `1D` Cayley BPTT, and exact cross-tile zero-noise `1D` RTRL.
 - [x] **Milestone 2:** Fixed-point Equational Rewriter (`src/rewrite.zig`: β-reduction, constant folding, ring identities, double-negation collapse, commutative CSE, linear-safe DCE) + direct raw `.ptx` GPU backend (`src/ptx.zig`: zero LLVM/Zig NVPTX, `128-bit` `v4` loads/stores, FMA/neg fusion, register-resident `Scan` loops, `0` spills on `sm_120a` & `sm_86`, live RTX 5090 execution via `src/cuda_run.zig`).
 - [x] **Milestone 3:** Bijective `.sph` surface equation syntax (`src/parser.zig`: zero function-coloring keywords, single-assignment wires, `(a, b, c)` tuple/array destructuring, `match`/`loop`/`scan`, automatic $\mathcal{D}/\mathcal{C}/\mathcal{L}$ inference & Theorem 1 rejection) + `examples/qhn_core.sph` + `sapphire compile` CLI verified end-to-end `.sph → R → Rewrite → 0-spill PTX → live RTX 5090`.
-- [ ] **Milestone 4:** Higher-order linear closures (`⊸`), `reduce`/Tensor Core (`mma`) lowering, full QHN `2D` Householder / layer compilation, native CPU backend & self-hosting.
+- [x] **Milestone 4a/4b:** `BF16` boundary PTX lowering (`v2/v4.u32` + `cvt.rn.bf16x2.f32`, `36r/35r` `0` spills, bit-identical `0.00e0` parity & `1.14×` wall-clock vs hand-coded QHN `qglu_bwd_bf16`) + Lean Git Hypothesis A/B discipline (`reject/s1..s3`) + irreducible collective array adjunction (`map`, `reduce_add`, `broadcast`; $\mathbf{R}(\Sigma_N)=\Delta_N, \mathbf{R}(\Delta_N)=\Sigma_N$) lowering to warp `shfl.sync.bfly.b32` + `.shared` reductions (`RMSNorm(2048)` auto-backward from 3 lines of `.sph`: `20` nodes, `38r/36r` `0` spills, `1,862 GB/s` FP32 / `5,440 GB/s` BF16 live on RTX 5090).
+- [ ] **Milestone 5:** Bilinear contraction → Tensor Core `mma.sync` lowering (`2D` Householder / QHN layers), higher-order linear closures (`⊸`), native CPU backend & self-hosting.
 
 ## Build & Verify
 
@@ -36,5 +37,6 @@ zig build verify
 ./zig-out/bin/sapphire compile examples/qhn_core.sph
 
 # Differentiate, optimize, and emit raw 0-spill Blackwell PTX directly from .sph source
-./zig-out/bin/sapphire compile examples/qhn_core.sph qglu --diff --ptx --arch sm_120a
+./zig-out/bin/sapphire compile examples/qhn_core.sph qglu --diff --bf16 --ptx --arch sm_120a
+./zig-out/bin/sapphire compile examples/qhn_core.sph rmsnorm --diff --ptx --arch sm_120a
 ```

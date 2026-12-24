@@ -127,9 +127,13 @@ pub fn bf16ToF32(b: u16) f32 {
     return @bitCast(@as(u32, b) << 16);
 }
 
-/// Executes a Sapphire cubin kernel `(in_0..in_{m-1}, out_0..out_{k-1}, N)` on the live GPU,
-/// downloads outputs into `host_outs`, and returns warm timing via CUDA events.
-pub fn runBatchedKernel(
+pub const RunTiming = struct {
+    elapsed_ms: f64,
+    gb_per_s: f64,
+};
+
+/// Executes a Sapphire cubin kernel `(in_0..in_{m-1}, out_0..out_{k-1}, N)` with explicit `(grid_x, block_x)`.
+pub fn runGridKernel(
     comptime T: type,
     gpa: std.mem.Allocator,
     cubin: []const u8,
@@ -137,9 +141,11 @@ pub fn runBatchedKernel(
     host_ins: []const []const T,
     host_outs: []const []T,
     n_elems: u32,
+    grid_x: u32,
+    block_x: u32,
     warmup: u32,
     iters: u32,
-) !struct { elapsed_ms: f64, gb_per_s: f64 } {
+) !RunTiming {
     check(cuInit(0), "cuInit");
     var dev: CUdevice = 0;
     check(cuDeviceGet(&dev, 0), "cuDeviceGet");
@@ -182,8 +188,8 @@ pub fn runBatchedKernel(
     for (0..n_in + n_out) |i| params[i] = @ptrCast(&d_ptrs[i]);
     params[n_in + n_out] = @ptrCast(&n_arg);
 
-    const block: c_uint = 256;
-    const grid: c_uint = (n_elems + 255) / 256;
+    const block: c_uint = block_x;
+    const grid: c_uint = grid_x;
 
     for (0..warmup) |_| {
         check(cuLaunchKernel(func, grid, 1, 1, block, 1, 1, 0, null, params.ptr, null), "cuLaunch(warm)");
@@ -213,4 +219,18 @@ pub fn runBatchedKernel(
     const per_iter_ms = @as(f64, ms_f32) / @as(f64, @floatFromInt(iters));
     const gb_s = (@as(f64, @floatFromInt(total_bytes)) / 1e9) / (per_iter_ms / 1e3);
     return .{ .elapsed_ms = per_iter_ms, .gb_per_s = gb_s };
+}
+
+pub fn runBatchedKernel(
+    comptime T: type,
+    gpa: std.mem.Allocator,
+    cubin: []const u8,
+    entry_name: [:0]const u8,
+    host_ins: []const []const T,
+    host_outs: []const []T,
+    n_elems: u32,
+    warmup: u32,
+    iters: u32,
+) !RunTiming {
+    return runGridKernel(T, gpa, cubin, entry_name, host_ins, host_outs, n_elems, (n_elems + 255) / 256, 256, warmup, iters);
 }

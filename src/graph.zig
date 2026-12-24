@@ -63,6 +63,11 @@ pub const Op = union(enum) {
     loop_sum: struct { step: SubGraphId }, // Tr_⊕: step(S) -> B ⊕ S
     scan: struct { step: SubGraphId, steps: u32 }, // Tr_⊗: step(S, X) -> (S, Y)
 
+    // Collective Array Functors (Map, Contraction Σ_N ⊣ Diagonal Δ_N in D)
+    map: struct { body: SubGraphId, len: u32 },
+    reduce_add: u32, // R^N -> R
+    broadcast: u32, // R -> R^N
+
     // Linear Hardware Edge
     extern_op: []const u8,
 };
@@ -412,6 +417,32 @@ pub const Graph = struct {
                 if (!sr.is_differentiable) is_diff.* = false;
                 if (!sr.is_pure) is_pure.* = false;
             },
+            .map => |m| {
+                if (m.len == 0 or m.body >= self.sub_graphs.items.len) return error.InvalidSubGraph;
+                const bg = &self.sub_graphs.items[m.body];
+                if (ins.len != bg.inputs.items.len or outs.len != bg.outputs.items.len) return error.ArityMismatch;
+                for (ins, 0..) |iw, i| {
+                    const it = tp.get(wt[iw]);
+                    if (it != .array or it.array.len != m.len or it.array.elem != bg.wires.items[bg.inputs.items[i]]) return error.TypeMismatch;
+                }
+                for (outs, 0..) |ow, j| {
+                    const ot = tp.get(wt[ow]);
+                    if (ot != .array or ot.array.len != m.len or ot.array.elem != bg.wires.items[bg.outputs.items[j]]) return error.TypeMismatch;
+                }
+                const br = try bg.validate(gpa, tp);
+                if (!br.is_differentiable) is_diff.* = false;
+                if (!br.is_pure) is_pure.* = false;
+            },
+            .reduce_add => |n| {
+                if (n == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .array or it.array.len != n or it.array.elem != TypePool.REAL or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+            },
+            .broadcast => |n| {
+                if (n == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (wt[ins[0]] != TypePool.REAL or ot != .array or ot.array.len != n or ot.array.elem != TypePool.REAL) return error.TypeMismatch;
+            },
             .extern_op => {
                 is_diff.* = false;
                 is_pure.* = false;
@@ -529,6 +560,7 @@ pub const Graph = struct {
                 },
                 .loop_sum => |*l| l.step += sg_off,
                 .scan => |*s| s.step += sg_off,
+                .map => |*m| m.body += sg_off,
                 else => {},
             }
             const new_outs = try self.emitMulti(gpa, op, tmp_in.items, tmp_out_ty.items);

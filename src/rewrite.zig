@@ -328,6 +328,30 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     }
                 }
             },
+            .reduce_add => |len| {
+                const key = CseKey{ .tag = 8, .a = ins[0], .b = len };
+                if (cse.get(key)) |ew| {
+                    wmap[orig_outs[0]] = ew;
+                    continue;
+                }
+                const w = try out.emit(gpa, .{ .reduce_add = len }, ins, TypePool.REAL);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node);
+                try cse.put(key, w);
+                wmap[orig_outs[0]] = w;
+                continue;
+            },
+            .broadcast => |len| {
+                const key = CseKey{ .tag = 9, .a = ins[0], .b = len };
+                if (cse.get(key)) |ew| {
+                    wmap[orig_outs[0]] = ew;
+                    continue;
+                }
+                const w = try out.emit(gpa, .{ .broadcast = len }, ins, tmp_ty.items[0]);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node);
+                try cse.put(key, w);
+                wmap[orig_outs[0]] = w;
+                continue;
+            },
             else => {},
         }
 

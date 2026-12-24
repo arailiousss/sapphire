@@ -33,6 +33,10 @@ pub fn emitZero(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: Type
             break :blk try g.emit(gpa, .pair, &.{ za, zb }, ty);
         },
         .array => |a| blk: {
+            if (a.elem == TypePool.REAL and a.len > 8) {
+                const z = try g.emit(gpa, .{ .const_real = 0.0 }, &.{}, TypePool.REAL);
+                break :blk try g.emit(gpa, .{ .broadcast = a.len }, &.{z}, ty);
+            }
             const elems = try gpa.alloc(Wire, a.len);
             defer gpa.free(elems);
             for (0..a.len) |i| elems[i] = try emitZero(g, gpa, tp, a.elem);
@@ -59,6 +63,15 @@ pub fn emitAdd(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: TypeI
             break :blk try g.emit(gpa, .pair, &.{ s0, s1 }, ty);
         },
         .array => |arr| blk: {
+            if (arr.elem == TypePool.REAL and arr.len > 8) {
+                var add_g = Graph{};
+                errdefer add_g.deinit(gpa);
+                const x0 = try add_g.addInput(gpa, TypePool.REAL);
+                const x1 = try add_g.addInput(gpa, TypePool.REAL);
+                try add_g.addOutput(gpa, try add_g.emit(gpa, .add, &.{ x0, x1 }, TypePool.REAL));
+                const sg_id = try g.addSubGraph(gpa, add_g);
+                break :blk try g.emit(gpa, .{ .map = .{ .body = sg_id, .len = arr.len } }, &.{ a, b }, ty);
+            }
             const elem_tys = try gpa.alloc(TypeId, arr.len);
             defer gpa.free(elem_tys);
             @memset(elem_tys, arr.elem);
@@ -186,6 +199,16 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
                 pmap[outs[0]] = h_final;
                 pmap[outs[1]] = ys_w;
                 saved_hs[ni] = hs_w;
+            },
+            .map => |m| {
+                const body_clone = try fwd.sub_graphs.items[m.body].clone(gpa);
+                const new_id = try out.addSubGraph(gpa, body_clone);
+                tmp_in.clearRetainingCapacity();
+                tmp_ty.clearRetainingCapacity();
+                for (ins) |iw| try tmp_in.append(gpa, pmap[iw]);
+                for (outs) |ow| try tmp_ty.append(gpa, fwd.wires.items[ow]);
+                const new_outs = try out.emitMulti(gpa, .{ .map = .{ .body = new_id, .len = m.len } }, tmp_in.items, tmp_ty.items);
+                for (outs, 0..) |ow, i| pmap[ow] = new_outs[i];
             },
             else => {
                 tmp_in.clearRetainingCapacity();
@@ -396,6 +419,40 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
                 try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dh0_w);
                 try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[1], dxs_w);
             },
+            .reduce_add => |len| {
+                const dz = grad[outs[0]].?;
+                const dx = try out.emit(gpa, .{ .broadcast = len }, &.{dz}, fwd.wires.items[ins[0]]);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+            },
+            .broadcast => |len| {
+                const dz = grad[outs[0]].?;
+                const dx = try out.emit(gpa, .{ .reduce_add = len }, &.{dz}, TypePool.REAL);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+            },
+            .map => |m| {
+                const bg = &fwd.sub_graphs.items[m.body];
+                var body_lens = try diffGraph(gpa, tp, bg);
+                defer body_lens.deinit(gpa);
+                // Slim backward-only map body: (X..., dY...) -> (dX...)
+                var body_bwd = Graph{};
+                errdefer body_bwd.deinit(gpa);
+                const b_ins = try gpa.alloc(Wire, body_lens.inputs.items.len);
+                defer gpa.free(b_ins);
+                for (body_lens.inputs.items, 0..) |lw, i| b_ins[i] = try body_bwd.addInput(gpa, body_lens.wires.items[lw]);
+                const l_outs = try body_bwd.inlineGraph(gpa, &body_lens, b_ins);
+                defer gpa.free(l_outs);
+                for (bg.outputs.items.len..l_outs.len) |k| try body_bwd.addOutput(gpa, l_outs[k]);
+
+                const bwd_id = try out.addSubGraph(gpa, body_bwd);
+                tmp_in.clearRetainingCapacity();
+                tmp_ty.clearRetainingCapacity();
+                for (ins) |iw| try tmp_in.append(gpa, pmap[iw]);
+                for (outs) |ow| try tmp_in.append(gpa, try getGradOrZero(&out, gpa, tp, grad, fwd.wires.items, ow));
+                for (ins) |iw| try tmp_ty.append(gpa, fwd.wires.items[iw]);
+                const d_outs = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .map = .{ .body = bwd_id, .len = m.len } }, tmp_in.items, tmp_ty.items));
+                defer gpa.free(d_outs);
+                for (ins, 0..) |iw, i| try addGrad(&out, gpa, tp, grad, fwd.wires.items, iw, d_outs[i]);
+            },
             else => return error.UnsupportedOpInD,
         }
     }
@@ -601,6 +658,31 @@ pub fn jvpGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffEr
                 }
                 pmap[outs[1]] = try out.emit(gpa, .{ .pack_array = sc.steps }, p_ys, fwd.wires.items[outs[1]]);
                 tmap[outs[1]] = try out.emit(gpa, .{ .pack_array = sc.steps }, t_ys, fwd.wires.items[outs[1]]);
+            },
+            .reduce_add => |len| {
+                pmap[outs[0]] = try out.emit(gpa, .{ .reduce_add = len }, &.{pmap[ins[0]]}, TypePool.REAL);
+                tmap[outs[0]] = try out.emit(gpa, .{ .reduce_add = len }, &.{tmap[ins[0]]}, TypePool.REAL);
+            },
+            .broadcast => |len| {
+                pmap[outs[0]] = try out.emit(gpa, .{ .broadcast = len }, &.{pmap[ins[0]]}, fwd.wires.items[outs[0]]);
+                tmap[outs[0]] = try out.emit(gpa, .{ .broadcast = len }, &.{tmap[ins[0]]}, fwd.wires.items[outs[0]]);
+            },
+            .map => |m| {
+                const body_jvp = try jvpGraph(gpa, tp, &fwd.sub_graphs.items[m.body]);
+                const jid = try out.addSubGraph(gpa, body_jvp);
+                var m_ins: std.ArrayList(Wire) = .empty;
+                defer m_ins.deinit(gpa);
+                var m_tys: std.ArrayList(TypeId) = .empty;
+                defer m_tys.deinit(gpa);
+                for (ins) |iw| try m_ins.append(gpa, pmap[iw]);
+                for (ins) |iw| try m_ins.append(gpa, tmap[iw]);
+                for (outs) |ow| try m_tys.append(gpa, fwd.wires.items[ow]);
+                for (outs) |ow| try m_tys.append(gpa, fwd.wires.items[ow]);
+                const mo = try out.emitMulti(gpa, .{ .map = .{ .body = jid, .len = m.len } }, m_ins.items, m_tys.items);
+                for (outs, 0..) |ow, j| {
+                    pmap[ow] = mo[j];
+                    tmap[ow] = mo[outs.len + j];
+                }
             },
             else => return error.UnsupportedOpInD,
         }

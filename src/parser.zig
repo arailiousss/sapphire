@@ -42,6 +42,9 @@ pub const TokenKind = enum {
     kw_right,
     kw_scan,
     kw_loop,
+    kw_map,
+    kw_sum,
+    kw_broadcast,
     kw_inl,
     kw_inr,
     lparen,
@@ -165,6 +168,12 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
                 .kw_scan
             else if (std.mem.eql(u8, txt, "loop"))
                 .kw_loop
+            else if (std.mem.eql(u8, txt, "map"))
+                .kw_map
+            else if (std.mem.eql(u8, txt, "sum"))
+                .kw_sum
+            else if (std.mem.eql(u8, txt, "broadcast"))
+                .kw_broadcast
             else if (std.mem.eql(u8, txt, "inl"))
                 .kw_inl
             else if (std.mem.eql(u8, txt, "inr"))
@@ -501,6 +510,9 @@ const Parser = struct {
             const outs = try g.emitMulti(self.gpa, .{ .scan = .{ .step = sg_id, .steps = xs_ty.array.len } }, &.{ init_w, xs_w }, &.{ s_ty, ys_ty });
             return self.gpa.dupe(Wire, outs);
         }
+        if (self.peek().kind == .kw_map) {
+            return self.parseMap(g, env);
+        }
         if (self.peek().kind == .ident and self.peekAt(1).kind == .lparen and self.peekAt(1).line == self.peek().line) {
             if (self.mod.getFn(self.peek().text)) |callee| {
                 if (callee.outputs.items.len > 1) {
@@ -661,6 +673,33 @@ const Parser = struct {
                 return g.emit(self.gpa, .{ .loop_sum = .{ .step = sg_id } }, &.{init_w}, step_out.sum.a);
             },
             .kw_match => return self.parseMatch(g, env, expected_ty),
+            .kw_map => {
+                const ws = try self.parseMap(g, env);
+                defer self.gpa.free(ws);
+                if (ws.len != 1) return error.ArityMismatch;
+                return ws[0];
+            },
+            .kw_sum => {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const xw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                const xt = self.tp.get(g.wires.items[xw]);
+                if (xt != .array or xt.array.elem != TypePool.REAL) return error.TypeMismatch;
+                return g.emit(self.gpa, .{ .reduce_add = xt.array.len }, &.{xw}, TypePool.REAL);
+            },
+            .kw_broadcast => {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const ntok = try self.expect(.int_lit);
+                const len = std.fmt.parseInt(u32, ntok.text, 10) catch return error.ExpectedNumber;
+                _ = try self.expect(.comma);
+                const vw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                if (g.wires.items[vw] != TypePool.REAL) return error.TypeMismatch;
+                const arr_ty = try self.tp.array(self.gpa, TypePool.REAL, len);
+                return g.emit(self.gpa, .{ .broadcast = len }, &.{vw}, arr_ty);
+            },
             .lbracket => {
                 _ = self.advance();
                 var elems: std.ArrayList(Wire) = .empty;
@@ -711,6 +750,30 @@ const Parser = struct {
             },
             else => return error.UnexpectedToken,
         }
+    }
+
+    fn parseMap(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding)) ParseError![]Wire {
+        _ = try self.expect(.kw_map);
+        _ = try self.expect(.lparen);
+        const fn_tok = try self.expect(.ident);
+        var args: std.ArrayList(Wire) = .empty;
+        defer args.deinit(self.gpa);
+        while (self.peek().kind == .comma) {
+            _ = self.advance();
+            try args.append(self.gpa, try self.parseExprSingle(g, env, null));
+        }
+        _ = try self.expect(.rparen);
+        const body_g = self.mod.getFn(fn_tok.text) orelse return error.UnknownFunction;
+        if (args.items.len == 0 or args.items.len != body_g.inputs.items.len) return error.ArityMismatch;
+        const a0_ty = self.tp.get(g.wires.items[args.items[0]]);
+        if (a0_ty != .array) return error.TypeMismatch;
+        const len = a0_ty.array.len;
+        var out_tys: std.ArrayList(TypeId) = .empty;
+        defer out_tys.deinit(self.gpa);
+        for (body_g.outputs.items) |ow| try out_tys.append(self.gpa, try self.tp.array(self.gpa, body_g.wires.items[ow], len));
+        const bg_id = try g.addSubGraph(self.gpa, try body_g.clone(self.gpa));
+        const outs = try g.emitMulti(self.gpa, .{ .map = .{ .body = bg_id, .len = len } }, args.items, out_tys.items);
+        return self.gpa.dupe(Wire, outs);
     }
 
     fn parseMatch(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {

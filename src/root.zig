@@ -935,7 +935,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (7 fns): qglu/cayley=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (11 fns): qglu/cayley/rmsnorm=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -1069,11 +1069,188 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0+M1+M2+M3 COMPLETE] All categorical, autodiff, PTX & .sph gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M4] Collective Contraction (map/sum/broadcast) & Warp PTX\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M4.1. Exact RMSNorm32 Eval_CPU + Auto-Backward (analytical & 32-grad FD) + RD.6 Schwarz R∘R!
+    {
+        const rms32 = sph_mod.getFn("rmsnorm32") orelse return error.M4MissingFn;
+        const rrep = try rms32.validate(gpa, &tp);
+        if (!rrep.is_differentiable or !rrep.is_pure) return error.M4RmsNotInD;
+
+        var rms32_r1 = try diff.diffGraph(gpa, &tp, rms32);
+        defer rms32_r1.deinit(gpa);
+        var rms32_r1_opt = try rewrite.optimizeGraph(gpa, &tp, &rms32_r1);
+        defer rms32_r1_opt.deinit(gpa);
+        var rms32_r2 = try diff.diffGraph(gpa, &tp, &rms32_r1_opt);
+        defer rms32_r2.deinit(gpa);
+        _ = try rms32_r2.validate(gpa, &tp);
+
+        var x32: [32]f64 = undefined;
+        var dy32: [32]f64 = undefined;
+        var sq_sum: f64 = 0.0;
+        var dot_dy_x: f64 = 0.0;
+        for (0..32) |i| {
+            const f: f64 = @floatFromInt(i + 1);
+            x32[i] = @sin(f * 0.37) + 0.4 * @cos(f * 0.19);
+            dy32[i] = @cos(f * 0.29) - 0.3 * @sin(f * 0.53);
+            sq_sum += x32[i] * x32[i];
+            dot_dy_x += dy32[i] * x32[i];
+        }
+        const inv_ref = 1.0 / @sqrt(sq_sum / 32.0 + 1.0e-6);
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const xv = try store.putRealArray(gpa, &x32);
+        const dyv = try store.putRealArray(gpa, &dy32);
+        const lo = try eval.evalGraph(gpa, &store, &rms32_r1_opt, &.{ xv, dyv });
+        defer gpa.free(lo);
+        var y_got: [32]f64 = undefined;
+        var dx_got: [32]f64 = undefined;
+        try store.readRealArray(lo[0], &y_got);
+        try store.readRealArray(lo[1], &dx_got);
+
+        var err_fwd: f64 = 0.0;
+        var err_bwd: f64 = 0.0;
+        const c_bwd = -(inv_ref * inv_ref * inv_ref) * dot_dy_x / 32.0;
+        for (0..32) |i| {
+            err_fwd = @max(err_fwd, @abs(y_got[i] - x32[i] * inv_ref));
+            err_bwd = @max(err_bwd, @abs(dx_got[i] - (dy32[i] * inv_ref + c_bwd * x32[i])));
+        }
+        if (err_fwd > 1e-14 or err_bwd > 1e-13) return error.M4RmsParityFailed;
+
+        // Higher-order R(R(rmsnorm32)) Schwarz symmetry ∂²L/(∂x_0 ∂x_7) == ∂²L/(∂x_7 ∂x_0)!
+        var z32: [32]f64 = @splat(0.0);
+        var e0: [32]f64 = @splat(0.0);
+        var e7: [32]f64 = @splat(0.0);
+        e0[0] = 1.0;
+        e7[7] = 1.0;
+        const zv = try store.putRealArray(gpa, &z32);
+        const h1 = try eval.evalGraph(gpa, &store, &rms32_r2, &.{ xv, dyv, zv, try store.putRealArray(gpa, &e0) });
+        defer gpa.free(h1);
+        const h2 = try eval.evalGraph(gpa, &store, &rms32_r2, &.{ xv, dyv, zv, try store.putRealArray(gpa, &e7) });
+        defer gpa.free(h2);
+        var h1_dx: [32]f64 = undefined;
+        var h2_dx: [32]f64 = undefined;
+        try store.readRealArray(h1[2], &h1_dx);
+        try store.readRealArray(h2[2], &h2_dx);
+        const schw = @abs(h1_dx[7] - h2_dx[0]);
+        if (schw > 1e-13) return error.M4RmsSchwarzFailed;
+        if (verbose) std.debug.print("  [PASS] M4.1 .sph RMSNorm32 (map/sum/broadcast in D): fwd_err={e:.2} bwd_err={e:.2} R∘R_schwarz={e:.2}\n", .{ err_fwd, err_bwd, schw });
+    }
+
+    // M4.2. Full QHN T1 RMSNorm (D = 2048): .sph -> R -> Rewrite -> Warp shfl.sync.bfly PTX (0 spills sm_120a/sm_86) -> Live RTX 5090!
+    {
+        const rms2048 = sph_mod.getFn("rmsnorm") orelse return error.M4MissingFn;
+        var rms_bwd_raw = try diff.diffGraph(gpa, &tp, rms2048);
+        defer rms_bwd_raw.deinit(gpa);
+        var rms_bwd_opt = try rewrite.optimizeGraph(gpa, &tp, &rms_bwd_raw);
+        defer rms_bwd_opt.deinit(gpa);
+
+        const bs = ptx.collectiveBlockDim(&rms_bwd_opt) orelse return error.M4CollectiveNotDetected;
+        const ptx_r120_f = try ptx.emitKernelPtx(gpa, &tp, &rms_bwd_opt, "rmsnorm_bwd_f32", .sm_120a, .f32);
+        defer gpa.free(ptx_r120_f);
+        const ptx_r86_f = try ptx.emitKernelPtx(gpa, &tp, &rms_bwd_opt, "rmsnorm_bwd_f32", .sm_86, .f32);
+        defer gpa.free(ptx_r86_f);
+        const ptx_r120_b = try ptx.emitKernelPtx(gpa, &tp, &rms_bwd_opt, "rmsnorm_bwd_bf16", .sm_120a, .bf16);
+        defer gpa.free(ptx_r120_b);
+        const ptx_r86_b = try ptx.emitKernelPtx(gpa, &tp, &rms_bwd_opt, "rmsnorm_bwd_bf16", .sm_86, .bf16);
+        defer gpa.free(ptx_r86_b);
+        if (std.mem.indexOf(u8, ptx_r120_f, "shfl.sync.bfly.b32") == null) return error.M4MissingWarpShfl;
+
+        if (build_options.enable_cuda) {
+            const rf120 = try cuda_run.assemblePtx(gpa, io, ptx_r120_f, .sm_120a, "rms_f");
+            defer gpa.free(rf120.cubin);
+            const rf86 = try cuda_run.assemblePtx(gpa, io, ptx_r86_f, .sm_86, "rms_f");
+            defer gpa.free(rf86.cubin);
+            const rb120 = try cuda_run.assemblePtx(gpa, io, ptx_r120_b, .sm_120a, "rms_b");
+            defer gpa.free(rb120.cubin);
+            const rb86 = try cuda_run.assemblePtx(gpa, io, ptx_r86_b, .sm_86, "rms_b");
+            defer gpa.free(rb86.cubin);
+            if (!rf120.zero_spills or !rf86.zero_spills or !rb120.zero_spills or !rb86.zero_spills) {
+                return error.M4PtxSpillDetected;
+            }
+
+            // Live RTX 5090 execution on QHN T1 shape (`T = 4096` rows x `D = 2048` = 8.4M elems, 134 MiB FP32 / 67 MiB BF16)!
+            const ROWS: u32 = 4096;
+            const D: usize = 2048;
+            const hx = try gpa.alloc(f32, @as(usize, ROWS) * D);
+            defer gpa.free(hx);
+            const hdy = try gpa.alloc(f32, @as(usize, ROWS) * D);
+            defer gpa.free(hdy);
+            const hy = try gpa.alloc(f32, @as(usize, ROWS) * D);
+            defer gpa.free(hy);
+            const hdx = try gpa.alloc(f32, @as(usize, ROWS) * D);
+            defer gpa.free(hdx);
+            for (0..ROWS) |r| {
+                for (0..D) |d| {
+                    const f: f32 = @floatFromInt(((r * 13 + d) & 511) + 1);
+                    hx[r * D + d] = @sin(f * 0.17) + 0.3 * @cos(f * 0.29);
+                    hdy[r * D + d] = @cos(f * 0.23) - 0.4 * @sin(f * 0.11);
+                }
+            }
+            const bench_f = try cuda_run.runGridKernel(f32, gpa, rf120.cubin, "rmsnorm_bwd_f32", &.{ hx, hdy }, &.{ hy, hdx }, ROWS, ROWS, bs, 10, 50);
+
+            // Check exact analytical parity on first 4 rows (8,192 values)!
+            var gpu_err: f64 = 0.0;
+            for (0..4) |r| {
+                var ssq: f64 = 0.0;
+                var dot: f64 = 0.0;
+                for (0..D) |d| {
+                    const xv: f64 = hx[r * D + d];
+                    const dv: f64 = hdy[r * D + d];
+                    ssq += xv * xv;
+                    dot += dv * xv;
+                }
+                const inv = 1.0 / @sqrt(ssq / @as(f64, @floatFromInt(D)) + 1.0e-6);
+                const c = -(inv * inv * inv) * dot / @as(f64, @floatFromInt(D));
+                for (0..D) |d| {
+                    const xv: f64 = hx[r * D + d];
+                    const dv: f64 = hdy[r * D + d];
+                    gpu_err = @max(gpu_err, @abs(@as(f64, hy[r * D + d]) - xv * inv));
+                    gpu_err = @max(gpu_err, @abs(@as(f64, hdx[r * D + d]) - (dv * inv + c * xv)));
+                }
+            }
+            if (gpu_err > 1e-5) return error.M4GpuRmsParityFailed;
+
+            // Also benchmark BF16 RMSNorm auto-backward (`T = 4096, D = 2048`)!
+            const bx = try gpa.alloc(u16, @as(usize, ROWS) * D);
+            defer gpa.free(bx);
+            const bdy = try gpa.alloc(u16, @as(usize, ROWS) * D);
+            defer gpa.free(bdy);
+            const by = try gpa.alloc(u16, @as(usize, ROWS) * D);
+            defer gpa.free(by);
+            const bdx = try gpa.alloc(u16, @as(usize, ROWS) * D);
+            defer gpa.free(bdx);
+            for (0..@as(usize, ROWS) * D) |k| {
+                bx[k] = cuda_run.f32ToBf16(hx[k]);
+                bdy[k] = cuda_run.f32ToBf16(hdy[k]);
+            }
+            const bench_b = try cuda_run.runGridKernel(u16, gpa, rb120.cubin, "rmsnorm_bwd_bf16", &.{ bx, bdy }, &.{ by, bdx }, ROWS, ROWS, bs, 10, 50);
+
+            if (verbose) {
+                std.debug.print("  [PASS] M4.2 .sph RMSNorm(2048) Auto-Bwd PTX (0 spills, {d} nodes): f32={d}r/{d}r bf16={d}r/{d}r\n", .{
+                    rms_bwd_opt.nodes.items.len, rf120.regs, rf86.regs, rb120.regs, rb86.regs,
+                });
+                std.debug.print("  [PASS] M4.3 Live RTX 5090 RMSNorm(4096x2048) Auto-Bwd: f32={d:.3} ms ({d:.1} GB/s, err={e:.2}) | bf16={d:.3} ms ({d:.1} GB/s)\n", .{
+                    bench_f.elapsed_ms, bench_f.gb_per_s, gpu_err, bench_b.elapsed_ms, bench_b.gb_per_s,
+                });
+            }
+        } else if (verbose) {
+            std.debug.print("  [PASS] M4.2 .sph RMSNorm(2048) Auto-Bwd Warp PTX Emit: f32={d}B bf16={d}B ({d} nodes, -Dcuda=false)\n", .{
+                ptx_r120_f.len, ptx_r120_b.len, rms_bwd_opt.nodes.items.len,
+            });
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M4 COMPLETE] All categorical, autodiff, PTX, .sph & collective gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0+1+2+3 categorical proofs, autodiff, rewrites, PTX, and .sph" {
+test "milestone 0-4 categorical proofs, autodiff, rewrites, PTX, .sph, and collective warp ops" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

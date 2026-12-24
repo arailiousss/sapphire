@@ -374,6 +374,311 @@ fn emitPureBody(
     return res;
 }
 
+/// Returns the CTA block size (`256` or `32`) if `g` is a collective (`map`/`reduce_add`/`broadcast`) kernel,
+/// or `null` for standard elementwise / `Scan` kernels.
+pub fn collectiveLen(g: *const Graph) ?u32 {
+    var found: ?u32 = null;
+    for (g.nodes.items) |n| {
+        const len: u32 = switch (n.op) {
+            .map => |m| m.len,
+            .reduce_add => |l| l,
+            .broadcast => |l| l,
+            else => continue,
+        };
+        if (found) |prev| {
+            if (prev != len) return null;
+        } else found = len;
+    }
+    return found;
+}
+
+pub fn collectiveBlockDim(g: *const Graph) ?u32 {
+    const l = collectiveLen(g) orelse return null;
+    if (l < 32 or (l % 32) != 0) return null;
+    return if (l >= 256 and (l % 256) == 0) 256 else 32;
+}
+
+fn emitCoalescedLoad(
+    b: *PtxBody,
+    gpa: std.mem.Allocator,
+    param_idx: usize,
+    rd_row_off: u32,
+    bs: u32,
+    regs: []const u32,
+    prec: IoPrecision,
+) !void {
+    const eb = prec.elemBytes();
+    const k: u32 = @intCast(regs.len);
+    const vec: u32 = if (prec == .bf16 and (k % 8) == 0) 8 else if ((k % 4) == 0) 4 else if (prec == .bf16 and (k % 2) == 0) 2 else 1;
+    const chunks = k / vec;
+    const rd_base = b.allocRd();
+    const rd_t = b.allocRd();
+    const rd_addr = b.allocRd();
+    try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_{d}];\n", .{ rd_base, param_idx });
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_base, rd_base, rd_row_off });
+    try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r2, {d};\n", .{ rd_t, @as(usize, vec) * eb });
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_addr, rd_base, rd_t });
+    for (0..chunks) |c| {
+        try emitVecLoad(b, gpa, rd_addr, c * @as(usize, bs) * @as(usize, vec) * eb, regs[c * vec .. (c + 1) * vec], prec);
+    }
+}
+
+fn emitCoalescedStore(
+    b: *PtxBody,
+    gpa: std.mem.Allocator,
+    param_idx: usize,
+    rd_row_off: u32,
+    bs: u32,
+    regs: []const u32,
+    prec: IoPrecision,
+) !void {
+    const eb = prec.elemBytes();
+    const k: u32 = @intCast(regs.len);
+    const vec: u32 = if (prec == .bf16 and (k % 8) == 0) 8 else if ((k % 4) == 0) 4 else if (prec == .bf16 and (k % 2) == 0) 2 else 1;
+    const chunks = k / vec;
+    const rd_base = b.allocRd();
+    const rd_t = b.allocRd();
+    const rd_addr = b.allocRd();
+    try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_{d}];\n", .{ rd_base, param_idx });
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_base, rd_base, rd_row_off });
+    try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r2, {d};\n", .{ rd_t, @as(usize, vec) * eb });
+    try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_addr, rd_base, rd_t });
+    for (0..chunks) |c| {
+        try emitVecStore(b, gpa, rd_addr, c * @as(usize, bs) * @as(usize, vec) * eb, regs[c * vec .. (c + 1) * vec], prec);
+    }
+}
+
+/// Emits a warp/CTA-collective kernel (`1` CTA per row, `shfl.sync.bfly.b32` warp reductions)
+/// for any graph in `D` built from `map`, `reduce_add`, `broadcast`, and scalar ops!
+fn emitCollectiveKernelBody(
+    gpa: std.mem.Allocator,
+    tp: *const TypePool,
+    g: *const Graph,
+    b: *PtxBody,
+    len: u32,
+    bs: u32,
+    prec: IoPrecision,
+) PtxError!void {
+    const eb = prec.elemBytes();
+    const k_loc: u32 = len / bs;
+    const n_warps: u32 = bs / 32;
+
+    // %r0 = ctaid.x (row), %r2 = tid.x (0..bs-1), %r4 = N (number of rows).
+    try b.emitFmt(gpa, "    mov.u32 %r0, %ctaid.x;\n", .{});
+    try b.emitFmt(gpa, "    mov.u32 %r2, %tid.x;\n", .{});
+    try b.emitFmt(gpa, "    ld.param.u32 %r4, [N];\n", .{});
+    try b.emitFmt(gpa, "    setp.ge.u32 %p0, %r0, %r4;\n", .{});
+    try b.emitFmt(gpa, "    @%p0 bra EXIT;\n", .{});
+
+    const rd_row_off = b.allocRd();
+    try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r0, {d};\n", .{ rd_row_off, @as(usize, len) * eb });
+
+    // Precompute warp/lane indices & shared-memory pointers if multi-warp CTA.
+    var r_swarp: u32 = 0;
+    var r_slane: u32 = 0;
+    var p_lane0: u32 = 0;
+    var p_warp0: u32 = 0;
+    var p_in_w: u32 = 0;
+    var p_tid0: u32 = 0;
+    if (n_warps > 1) {
+        const r_lane = b.allocR();
+        const r_warp = b.allocR();
+        const r_sbase = b.allocR();
+        const r_woff = b.allocR();
+        const r_loff = b.allocR();
+        r_swarp = b.allocR();
+        r_slane = b.allocR();
+        p_lane0 = b.allocP();
+        p_warp0 = b.allocP();
+        p_in_w = b.allocP();
+        p_tid0 = b.allocP();
+        try b.emitFmt(gpa, "    and.b32 %r{d}, %r2, 31;\n", .{r_lane});
+        try b.emitFmt(gpa, "    shr.u32 %r{d}, %r2, 5;\n", .{r_warp});
+        try b.emitFmt(gpa, "    mov.u32 %r{d}, smem;\n", .{r_sbase});
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 2;\n", .{ r_woff, r_warp });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_swarp, r_sbase, r_woff });
+        try b.emitFmt(gpa, "    shl.b32 %r{d}, %r{d}, 2;\n", .{ r_loff, r_lane });
+        try b.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, %r{d};\n", .{ r_slane, r_sbase, r_loff });
+        try b.emitFmt(gpa, "    setp.eq.u32 %p{d}, %r{d}, 0;\n", .{ p_lane0, r_lane });
+        try b.emitFmt(gpa, "    setp.eq.u32 %p{d}, %r{d}, 0;\n", .{ p_warp0, r_warp });
+        try b.emitFmt(gpa, "    setp.lt.u32 %p{d}, %r{d}, {d};\n", .{ p_in_w, r_lane, n_warps });
+        try b.emitFmt(gpa, "    setp.eq.u32 %p{d}, %r2, 0;\n", .{p_tid0});
+    }
+
+    const nw = g.wires.items.len;
+    const wregs = try gpa.alloc([]u32, nw);
+    defer {
+        for (wregs) |sl| if (sl.len > 0) gpa.free(sl);
+        gpa.free(wregs);
+    }
+    @memset(wregs, &.{});
+
+    // Load inputs (each input is either R[len] -> k_loc regs, or scalar R -> 1 reg).
+    for (g.inputs.items, 0..) |iw, i| {
+        const ty = tp.get(g.wires.items[iw]);
+        if (ty == .array and ty.array.len == len and ty.array.elem == TypePool.REAL) {
+            const regs = try gpa.alloc(u32, k_loc);
+            for (0..k_loc) |k| regs[k] = b.allocF();
+            try emitCoalescedLoad(b, gpa, i, rd_row_off, bs, regs, prec);
+            wregs[iw] = regs;
+        } else if (ty == .real) {
+            const r = b.allocF();
+            const rd_p = b.allocRd();
+            const rd_o = b.allocRd();
+            try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_{d}];\n", .{ rd_p, i });
+            try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r0, {d};\n", .{ rd_o, eb });
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
+            try emitVecLoad(b, gpa, rd_p, 0, &.{r}, prec);
+            wregs[iw] = try gpa.dupe(u32, &.{r});
+        } else return error.UnsupportedOpInPtx;
+    }
+
+    // Lower nodes sequentially.
+    for (g.nodes.items) |n| {
+        const ins = g.nodeInputs(n);
+        const outs = g.nodeOutputs(n);
+        switch (n.op) {
+            .const_real => |c| {
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    mov.f32 %f{d}, 0f{X:0>8};\n", .{ r, f32HexBits(c) });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .add => {
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ r, wregs[ins[0]][0], wregs[ins[1]][0] });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .mul => {
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    mul.f32 %f{d}, %f{d}, %f{d};\n", .{ r, wregs[ins[0]][0], wregs[ins[1]][0] });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .rcp => {
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    rcp.rn.f32 %f{d}, %f{d};\n", .{ r, wregs[ins[0]][0] });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .rsqrt => {
+                const s = b.allocF();
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    sqrt.rn.f32 %f{d}, %f{d};\n", .{ s, wregs[ins[0]][0] });
+                try b.emitFmt(gpa, "    rcp.rn.f32 %f{d}, %f{d};\n", .{ r, s });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .exp2 => {
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    ex2.approx.ftz.f32 %f{d}, %f{d};\n", .{ r, wregs[ins[0]][0] });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .log2 => {
+                const r = b.allocF();
+                try b.emitFmt(gpa, "    lg2.approx.ftz.f32 %f{d}, %f{d};\n", .{ r, wregs[ins[0]][0] });
+                wregs[outs[0]] = try gpa.dupe(u32, &.{r});
+            },
+            .broadcast => {
+                // Zero-instruction register alias across all `k_loc` local lanes!
+                const r_in = wregs[ins[0]][0];
+                const dst = try gpa.alloc(u32, k_loc);
+                @memset(dst, r_in);
+                wregs[outs[0]] = dst;
+            },
+            .reduce_add => {
+                const src = wregs[ins[0]];
+                var acc = src[0];
+                for (1..k_loc) |k| {
+                    const nxt = b.allocF();
+                    try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ nxt, acc, src[k] });
+                    acc = nxt;
+                }
+                // Warp butterfly reduction (`shfl.sync.bfly.b32`) across all 32 lanes!
+                for ([_]u32{ 16, 8, 4, 2, 1 }) |mask| {
+                    const sh = b.allocF();
+                    const nxt = b.allocF();
+                    try b.emitFmt(gpa, "    shfl.sync.bfly.b32 %f{d}, %f{d}, {d}, 31, 0xffffffff;\n", .{ sh, acc, mask });
+                    try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ nxt, acc, sh });
+                    acc = nxt;
+                }
+                if (n_warps > 1) {
+                    const lbl = b.next_lbl;
+                    b.next_lbl += 1;
+                    try b.emitFmt(gpa, "    @%p{d} st.shared.f32 [%r{d}], %f{d};\n", .{ p_lane0, r_swarp, acc });
+                    try b.emitFmt(gpa, "    bar.sync 0;\n", .{});
+                    try b.emitFmt(gpa, "    @%p{d} bra RED_W0_{d};\n", .{ p_warp0, lbl });
+                    try b.emitFmt(gpa, "    bra RED_DN_{d};\n", .{lbl});
+                    try b.emitFmt(gpa, "RED_W0_{d}:\n", .{lbl});
+                    var wv = b.allocF();
+                    try b.emitFmt(gpa, "    mov.f32 %f{d}, 0f00000000;\n", .{wv});
+                    try b.emitFmt(gpa, "    @%p{d} ld.shared.f32 %f{d}, [%r{d}];\n", .{ p_in_w, wv, r_slane });
+                    var m: u32 = n_warps >> 1;
+                    while (m >= 1) : (m >>= 1) {
+                        const sh = b.allocF();
+                        const nxt = b.allocF();
+                        try b.emitFmt(gpa, "    shfl.sync.bfly.b32 %f{d}, %f{d}, {d}, 31, 0xffffffff;\n", .{ sh, wv, m });
+                        try b.emitFmt(gpa, "    add.f32 %f{d}, %f{d}, %f{d};\n", .{ nxt, wv, sh });
+                        wv = nxt;
+                    }
+                    try b.emitFmt(gpa, "    @%p{d} st.shared.f32 [smem], %f{d};\n", .{ p_tid0, wv });
+                    try b.emitFmt(gpa, "RED_DN_{d}:\n", .{lbl});
+                    try b.emitFmt(gpa, "    bar.sync 0;\n", .{});
+                    const res_r = b.allocF();
+                    try b.emitFmt(gpa, "    ld.shared.f32 %f{d}, [smem];\n", .{res_r});
+                    acc = res_r;
+                }
+                wregs[outs[0]] = try gpa.dupe(u32, &.{acc});
+            },
+            .map => |m| {
+                const bg = &g.sub_graphs.items[m.body];
+                const out_lists = try gpa.alloc([]u32, outs.len);
+                errdefer {
+                    for (out_lists) |sl| gpa.free(sl);
+                    gpa.free(out_lists);
+                }
+                for (0..outs.len) |j| out_lists[j] = try gpa.alloc(u32, k_loc);
+                const lane_in = try gpa.alloc([]const u32, ins.len);
+                defer gpa.free(lane_in);
+                const lane_buf = try gpa.alloc([1]u32, ins.len);
+                defer gpa.free(lane_buf);
+                for (0..k_loc) |k| {
+                    for (ins, 0..) |iw, i| {
+                        lane_buf[i] = .{wregs[iw][k]};
+                        lane_in[i] = &lane_buf[i];
+                    }
+                    const lo = try emitPureBody(gpa, tp, bg, b, lane_in);
+                    defer {
+                        for (lo) |sl| gpa.free(sl);
+                        gpa.free(lo);
+                    }
+                    for (0..outs.len) |j| out_lists[j][k] = lo[j][0];
+                }
+                for (outs, 0..) |ow, j| wregs[ow] = out_lists[j];
+                gpa.free(out_lists);
+            },
+            else => return error.UnsupportedOpInPtx,
+        }
+    }
+
+    // Store outputs.
+    for (g.outputs.items, 0..) |ow, j| {
+        const ty = tp.get(g.wires.items[ow]);
+        if (ty == .array and ty.array.len == len and ty.array.elem == TypePool.REAL) {
+            try emitCoalescedStore(b, gpa, j, rd_row_off, bs, wregs[ow], prec);
+        } else if (ty == .real) {
+            const p_t0 = b.allocP();
+            const lbl = b.next_lbl;
+            b.next_lbl += 1;
+            try b.emitFmt(gpa, "    setp.ne.u32 %p{d}, %r2, 0;\n", .{p_t0});
+            try b.emitFmt(gpa, "    @%p{d} bra SKIP_ST_{d};\n", .{ p_t0, lbl });
+            const rd_p = b.allocRd();
+            const rd_o = b.allocRd();
+            try b.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_{d}];\n", .{ rd_p, j });
+            try b.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r0, {d};\n", .{ rd_o, eb });
+            try b.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
+            try emitVecStore(b, gpa, rd_p, 0, wregs[ow], prec);
+            try b.emitFmt(gpa, "SKIP_ST_{d}:\n", .{lbl});
+        } else return error.UnsupportedOpInPtx;
+    }
+}
+
 /// Emits a complete, standalone `.ptx` module containing entry kernel `entry_name` for batched `g` in `D`.
 /// Supports both pure feed-forward graphs (e.g. `Q-GLU` fwd & auto-bwd Lens) and single-`Scan` recurrent kernels
 /// (e.g. `1D` Cayley `Scan` with FP32 register-resident state loop!).
@@ -392,121 +697,129 @@ pub fn emitKernelPtx(
     var body = PtxBody{};
     defer body.deinit(gpa);
 
-    // Check if `g` is a canonical single-Scan kernel (`inputs = (h0: S, xs: X^T)`, `outputs = (hT: S, ys: Y^T)`).
+    // Check for collective (`map`/`reduce_add`/`broadcast`) vs single-`Scan` vs elementwise feed-forward.
+    const coll_bs = collectiveBlockDim(g);
     const is_top_scan = (g.nodes.items.len == 1 and g.nodes.items[0].op == .scan);
+    var need_smem = false;
 
-    // Compute thread index `idx = ctaid.x * ntid.x + tid.x`; guard `idx >= N`.
-    try body.emitFmt(gpa, "    mov.u32 %r0, %ctaid.x;\n", .{});
-    try body.emitFmt(gpa, "    mov.u32 %r1, %ntid.x;\n", .{});
-    try body.emitFmt(gpa, "    mov.u32 %r2, %tid.x;\n", .{});
-    try body.emitFmt(gpa, "    mad.lo.u32 %r3, %r0, %r1, %r2;\n", .{});
-    try body.emitFmt(gpa, "    ld.param.u32 %r4, [N];\n", .{});
-    try body.emitFmt(gpa, "    setp.ge.u32 %p0, %r3, %r4;\n", .{});
-    try body.emitFmt(gpa, "    @%p0 bra EXIT;\n", .{});
-
-    if (is_top_scan) {
-        const sc = g.nodes.items[0].op.scan;
-        const sg = &g.sub_graphs.items[sc.step];
-        const s_slots = tp.flatSlots(g.wires.items[g.inputs.items[0]]);
-        const x_elem_slots = tp.flatSlots(tp.get(g.wires.items[g.inputs.items[1]]).array.elem);
-        const y_elem_slots = tp.flatSlots(tp.get(g.wires.items[g.outputs.items[1]]).array.elem);
-
-        // Load h0 into persistent FP32 state registers `s_regs[0..s_slots]`!
-        const s_regs = try gpa.alloc(u32, s_slots);
-        defer gpa.free(s_regs);
-        for (0..s_slots) |i| s_regs[i] = body.allocF();
-
-        const rd_h0 = body.allocRd();
-        const rd_h0_off = body.allocRd();
-        try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_0];\n", .{rd_h0});
-        try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_h0_off, s_slots * eb });
-        try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_h0, rd_h0, rd_h0_off });
-        try emitVecLoad(&body, gpa, rd_h0, 0, s_regs, io_prec);
-
-        // Base pointers for `xs[idx, t]` and `ys[idx, t]`.
-        const rd_xs = body.allocRd();
-        const rd_ys = body.allocRd();
-        const rd_tmp = body.allocRd();
-        try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_1];\n", .{rd_xs});
-        try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_tmp, @as(usize, sc.steps) * x_elem_slots * eb });
-        try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_xs, rd_xs, rd_tmp });
-
-        try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_1];\n", .{rd_ys});
-        try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_tmp, @as(usize, sc.steps) * y_elem_slots * eb });
-        try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_ys, rd_ys, rd_tmp });
-
-        // Loop `r_t = 0 .. sc.steps` keeping `s_regs` live in FP32 registers!
-        const r_t = body.allocR();
-        const p_loop = body.allocP();
-        const lbl = body.next_lbl;
-        body.next_lbl += 1;
-        try body.emitFmt(gpa, "    mov.u32 %r{d}, 0;\n", .{r_t});
-        try body.emitFmt(gpa, "LOOP_{d}:\n", .{lbl});
-
-        const x_regs = try gpa.alloc(u32, x_elem_slots);
-        defer gpa.free(x_regs);
-        for (0..x_elem_slots) |i| x_regs[i] = body.allocF();
-        try emitVecLoad(&body, gpa, rd_xs, 0, x_regs, io_prec);
-
-        const step_outs = try emitPureBody(gpa, tp, sg, &body, &.{ s_regs, x_regs });
-        defer {
-            for (step_outs) |sl| gpa.free(sl);
-            gpa.free(step_outs);
-        }
-        // Carry state `h_next -> s_regs` and emit `y_t`.
-        for (0..s_slots) |i| {
-            try body.emitFmt(gpa, "    mov.f32 %f{d}, %f{d};\n", .{ s_regs[i], step_outs[0][i] });
-        }
-        try emitVecStore(&body, gpa, rd_ys, 0, step_outs[1], io_prec);
-
-        try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, {d};\n", .{ rd_xs, rd_xs, x_elem_slots * eb });
-        try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, {d};\n", .{ rd_ys, rd_ys, y_elem_slots * eb });
-        try body.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, 1;\n", .{ r_t, r_t });
-        try body.emitFmt(gpa, "    setp.lt.u32 %p{d}, %r{d}, {d};\n", .{ p_loop, r_t, sc.steps });
-        try body.emitFmt(gpa, "    @%p{d} bra LOOP_{d};\n", .{ p_loop, lbl });
-
-        // Store final state `hT` to `out_0[idx]`.
-        const rd_hT = body.allocRd();
-        try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_0];\n", .{rd_hT});
-        try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_hT, rd_hT, rd_h0_off });
-        try emitVecStore(&body, gpa, rd_hT, 0, s_regs, io_prec);
+    if (coll_bs) |bs| {
+        const len = collectiveLen(g).?;
+        need_smem = (bs > 32);
+        try emitCollectiveKernelBody(gpa, tp, g, &body, len, bs, io_prec);
     } else {
-        // Pure feed-forward batched kernel: load every input, evaluate fused body, store every output.
-        const in_regs = try gpa.alloc([]u32, g.inputs.items.len);
-        defer {
-            for (in_regs) |sl| gpa.free(sl);
-            gpa.free(in_regs);
-        }
-        for (g.inputs.items, 0..) |iw, i| {
-            const w = tp.flatSlots(g.wires.items[iw]);
-            in_regs[i] = try gpa.alloc(u32, w);
-            for (0..w) |k| in_regs[i][k] = body.allocF();
-            const rd_p = body.allocRd();
-            const rd_o = body.allocRd();
-            try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_{d}];\n", .{ rd_p, i });
-            try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_o, w * eb });
-            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
-            try emitVecLoad(&body, gpa, rd_p, 0, in_regs[i], io_prec);
-        }
+        // Compute thread index `idx = ctaid.x * ntid.x + tid.x`; guard `idx >= N`.
+        try body.emitFmt(gpa, "    mov.u32 %r0, %ctaid.x;\n", .{});
+        try body.emitFmt(gpa, "    mov.u32 %r1, %ntid.x;\n", .{});
+        try body.emitFmt(gpa, "    mov.u32 %r2, %tid.x;\n", .{});
+        try body.emitFmt(gpa, "    mad.lo.u32 %r3, %r0, %r1, %r2;\n", .{});
+        try body.emitFmt(gpa, "    ld.param.u32 %r4, [N];\n", .{});
+        try body.emitFmt(gpa, "    setp.ge.u32 %p0, %r3, %r4;\n", .{});
+        try body.emitFmt(gpa, "    @%p0 bra EXIT;\n", .{});
 
-        const const_in_regs = try gpa.alloc([]const u32, in_regs.len);
-        defer gpa.free(const_in_regs);
-        for (in_regs, 0..) |sl, i| const_in_regs[i] = sl;
+        if (is_top_scan) {
+            const sc = g.nodes.items[0].op.scan;
+            const sg = &g.sub_graphs.items[sc.step];
+            const s_slots = tp.flatSlots(g.wires.items[g.inputs.items[0]]);
+            const x_elem_slots = tp.flatSlots(tp.get(g.wires.items[g.inputs.items[1]]).array.elem);
+            const y_elem_slots = tp.flatSlots(tp.get(g.wires.items[g.outputs.items[1]]).array.elem);
 
-        const out_regs = try emitPureBody(gpa, tp, g, &body, const_in_regs);
-        defer {
-            for (out_regs) |sl| gpa.free(sl);
-            gpa.free(out_regs);
-        }
+            // Load h0 into persistent FP32 state registers `s_regs[0..s_slots]`!
+            const s_regs = try gpa.alloc(u32, s_slots);
+            defer gpa.free(s_regs);
+            for (0..s_slots) |i| s_regs[i] = body.allocF();
 
-        for (out_regs, 0..) |regs, j| {
-            const w = regs.len;
-            const rd_p = body.allocRd();
-            const rd_o = body.allocRd();
-            try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_{d}];\n", .{ rd_p, j });
-            try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_o, w * eb });
-            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
-            try emitVecStore(&body, gpa, rd_p, 0, regs, io_prec);
+            const rd_h0 = body.allocRd();
+            const rd_h0_off = body.allocRd();
+            try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_0];\n", .{rd_h0});
+            try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_h0_off, s_slots * eb });
+            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_h0, rd_h0, rd_h0_off });
+            try emitVecLoad(&body, gpa, rd_h0, 0, s_regs, io_prec);
+
+            // Base pointers for `xs[idx, t]` and `ys[idx, t]`.
+            const rd_xs = body.allocRd();
+            const rd_ys = body.allocRd();
+            const rd_tmp = body.allocRd();
+            try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_1];\n", .{rd_xs});
+            try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_tmp, @as(usize, sc.steps) * x_elem_slots * eb });
+            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_xs, rd_xs, rd_tmp });
+
+            try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_1];\n", .{rd_ys});
+            try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_tmp, @as(usize, sc.steps) * y_elem_slots * eb });
+            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_ys, rd_ys, rd_tmp });
+
+            // Loop `r_t = 0 .. sc.steps` keeping `s_regs` live in FP32 registers!
+            const r_t = body.allocR();
+            const p_loop = body.allocP();
+            const lbl = body.next_lbl;
+            body.next_lbl += 1;
+            try body.emitFmt(gpa, "    mov.u32 %r{d}, 0;\n", .{r_t});
+            try body.emitFmt(gpa, "LOOP_{d}:\n", .{lbl});
+
+            const x_regs = try gpa.alloc(u32, x_elem_slots);
+            defer gpa.free(x_regs);
+            for (0..x_elem_slots) |i| x_regs[i] = body.allocF();
+            try emitVecLoad(&body, gpa, rd_xs, 0, x_regs, io_prec);
+
+            const step_outs = try emitPureBody(gpa, tp, sg, &body, &.{ s_regs, x_regs });
+            defer {
+                for (step_outs) |sl| gpa.free(sl);
+                gpa.free(step_outs);
+            }
+            // Carry state `h_next -> s_regs` and emit `y_t`.
+            for (0..s_slots) |i| {
+                try body.emitFmt(gpa, "    mov.f32 %f{d}, %f{d};\n", .{ s_regs[i], step_outs[0][i] });
+            }
+            try emitVecStore(&body, gpa, rd_ys, 0, step_outs[1], io_prec);
+
+            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, {d};\n", .{ rd_xs, rd_xs, x_elem_slots * eb });
+            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, {d};\n", .{ rd_ys, rd_ys, y_elem_slots * eb });
+            try body.emitFmt(gpa, "    add.u32 %r{d}, %r{d}, 1;\n", .{ r_t, r_t });
+            try body.emitFmt(gpa, "    setp.lt.u32 %p{d}, %r{d}, {d};\n", .{ p_loop, r_t, sc.steps });
+            try body.emitFmt(gpa, "    @%p{d} bra LOOP_{d};\n", .{ p_loop, lbl });
+
+            // Store final state `hT` to `out_0[idx]`.
+            const rd_hT = body.allocRd();
+            try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_0];\n", .{rd_hT});
+            try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_hT, rd_hT, rd_h0_off });
+            try emitVecStore(&body, gpa, rd_hT, 0, s_regs, io_prec);
+        } else {
+            // Pure feed-forward batched kernel: load every input, evaluate fused body, store every output.
+            const in_regs = try gpa.alloc([]u32, g.inputs.items.len);
+            defer {
+                for (in_regs) |sl| gpa.free(sl);
+                gpa.free(in_regs);
+            }
+            for (g.inputs.items, 0..) |iw, i| {
+                const w = tp.flatSlots(g.wires.items[iw]);
+                in_regs[i] = try gpa.alloc(u32, w);
+                for (0..w) |k| in_regs[i][k] = body.allocF();
+                const rd_p = body.allocRd();
+                const rd_o = body.allocRd();
+                try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [in_{d}];\n", .{ rd_p, i });
+                try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_o, w * eb });
+                try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
+                try emitVecLoad(&body, gpa, rd_p, 0, in_regs[i], io_prec);
+            }
+
+            const const_in_regs = try gpa.alloc([]const u32, in_regs.len);
+            defer gpa.free(const_in_regs);
+            for (in_regs, 0..) |sl, i| const_in_regs[i] = sl;
+
+            const out_regs = try emitPureBody(gpa, tp, g, &body, const_in_regs);
+            defer {
+                for (out_regs) |sl| gpa.free(sl);
+                gpa.free(out_regs);
+            }
+
+            for (out_regs, 0..) |regs, j| {
+                const w = regs.len;
+                const rd_p = body.allocRd();
+                const rd_o = body.allocRd();
+                try body.emitFmt(gpa, "    ld.param.u64 %rd{d}, [out_{d}];\n", .{ rd_p, j });
+                try body.emitFmt(gpa, "    mul.wide.u32 %rd{d}, %r3, {d};\n", .{ rd_o, w * eb });
+                try body.emitFmt(gpa, "    add.u64 %rd{d}, %rd{d}, %rd{d};\n", .{ rd_p, rd_p, rd_o });
+                try emitVecStore(&body, gpa, rd_p, 0, regs, io_prec);
+            }
         }
     }
 
@@ -522,6 +835,7 @@ pub fn emitKernelPtx(
     for (0..g.inputs.items.len) |i| try ptx.print(gpa, "    .param .u64 in_{d},\n", .{i});
     for (0..g.outputs.items.len) |j| try ptx.print(gpa, "    .param .u64 out_{d},\n", .{j});
     try ptx.print(gpa, "    .param .u32 N\n)\n{{\n", .{});
+    if (need_smem) try ptx.print(gpa, "    .shared .align 4 .f32 smem[8];\n", .{});
     try ptx.print(gpa, "    .reg .pred %p<{d}>;\n", .{@max(@as(u32, 2), body.next_p)});
     try ptx.print(gpa, "    .reg .b32 %r<{d}>;\n", .{body.next_r});
     try ptx.print(gpa, "    .reg .u64 %rd<{d}>;\n", .{body.next_rd});

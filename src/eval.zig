@@ -198,6 +198,34 @@ pub fn evalGraph(
                 wvals[outs[0]] = state_v;
                 wvals[outs[1]] = try store.put(gpa, .{ .array = ys });
             },
+            .map => |m| {
+                const bg = &g.sub_graphs.items[m.body];
+                const out_arrs = try gpa.alloc([]ValId, outs.len);
+                defer gpa.free(out_arrs);
+                for (0..outs.len) |j| out_arrs[j] = try gpa.alloc(ValId, m.len);
+                const step_in = try gpa.alloc(ValId, ins.len);
+                defer gpa.free(step_in);
+                for (0..m.len) |k| {
+                    for (ins, 0..) |iw, i| step_in[i] = store.get(wvals[iw]).array[k];
+                    const so = try evalGraph(gpa, store, bg, step_in);
+                    defer gpa.free(so);
+                    for (0..outs.len) |j| out_arrs[j][k] = so[j];
+                }
+                for (outs, 0..) |ow, j| wvals[ow] = try store.put(gpa, .{ .array = out_arrs[j] });
+            },
+            .reduce_add => |len| {
+                const elems = store.get(wvals[ins[0]]).array;
+                if (elems.len != len) return error.RuntimeTypeError;
+                var acc: f64 = 0.0;
+                for (elems) |eid| acc += store.get(eid).real;
+                wvals[outs[0]] = try store.put(gpa, .{ .real = acc });
+            },
+            .broadcast => |len| {
+                const v = wvals[ins[0]];
+                const elems = try gpa.alloc(ValId, len);
+                @memset(elems, v);
+                wvals[outs[0]] = try store.put(gpa, .{ .array = elems });
+            },
             .extern_op => return error.UnsupportedExtern,
         }
     }
