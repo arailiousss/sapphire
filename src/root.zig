@@ -4,10 +4,14 @@
 //! Exact CPU Reference Functor (`Eval_CPU`), and QHN Oracle Witnesses (`Q-GLU`, `1D Cayley`, `Tr_⊕`).
 
 const std = @import("std");
+pub const build_options = @import("build_options");
 pub const types = @import("types.zig");
 pub const graph = @import("graph.zig");
 pub const eval = @import("eval.zig");
 pub const diff = @import("diff.zig");
+pub const rewrite = @import("rewrite.zig");
+pub const ptx = @import("ptx.zig");
+pub const cuda_run = if (build_options.enable_cuda) @import("cuda_run.zig") else struct {};
 
 pub const TypeId = types.TypeId;
 pub const TypePool = types.TypePool;
@@ -234,7 +238,7 @@ pub fn buildElgotSumLoop(gpa: std.mem.Allocator, tp: *TypePool) !Graph {
 // Milestone 0 Formal Verification Suite (Theorems 1..5 + QHN Oracles)
 // =============================================================================
 
-pub fn runVerify(gpa: std.mem.Allocator, verbose: bool) !void {
+pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
     var tp = try TypePool.init(gpa);
     defer tp.deinit(gpa);
 
@@ -856,11 +860,237 @@ pub fn runVerify(gpa: std.mem.Allocator, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0+M1 COMPLETE] All 10 categorical & QHN oracle gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M2] Equational Rewrites & Direct Raw PTX Backend\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M2.1. Equational Rewriter (`optimizeGraph`) compresses Q-GLU Lens & 1D Cayley while preserving Eval_CPU to 1e-15!
+    var qglu_base = try buildQhnQGlu(gpa, &tp);
+    defer qglu_base.deinit(gpa);
+    var qglu_lens_raw = try diff.diffGraph(gpa, &tp, &qglu_base);
+    defer qglu_lens_raw.deinit(gpa);
+    var qglu_lens_opt = try rewrite.optimizeGraph(gpa, &tp, &qglu_lens_raw);
+    defer qglu_lens_opt.deinit(gpa);
+    const opt_rep = try qglu_lens_opt.validate(gpa, &tp);
+    const raw_rep = try qglu_lens_raw.validate(gpa, &tp);
+    if (!opt_rep.is_differentiable or qglu_lens_opt.nodes.items.len >= qglu_lens_raw.nodes.items.len) {
+        return error.M2RewriteDidNotShrink;
+    }
+
+    {
+        var store = Store{};
+        defer store.deinit(gpa);
+        const u_v = try store.putRealArray(gpa, &.{ 0.7, -0.3, 1.2, -0.5 });
+        const z_v = try store.putRealArray(gpa, &.{ -0.4, 0.8, -0.2, 0.6 });
+        const dh_v = try store.putRealArray(gpa, &.{ 0.25, -0.9, 0.45, 0.3 });
+        const o_raw = try eval.evalGraph(gpa, &store, &qglu_lens_raw, &.{ u_v, z_v, dh_v });
+        defer gpa.free(o_raw);
+        const o_opt = try eval.evalGraph(gpa, &store, &qglu_lens_opt, &.{ u_v, z_v, dh_v });
+        defer gpa.free(o_opt);
+        var rw_err: f64 = 0.0;
+        for (0..3) |p| {
+            var vr: [4]f64 = undefined;
+            var vo: [4]f64 = undefined;
+            try store.readRealArray(o_raw[p], &vr);
+            try store.readRealArray(o_opt[p], &vo);
+            for (0..4) |k| rw_err = @max(rw_err, @abs(vr[k] - vo[k]));
+        }
+        if (rw_err > 1e-14) return error.M2RewriteParityFailed;
+        if (verbose) std.debug.print("  [PASS] M2.1 Equational Rewriter (Q-GLU Lens): nodes {d}->{d}, peak_slots {d}->{d}, eval_err={e:.2}\n", .{
+            qglu_lens_raw.nodes.items.len, qglu_lens_opt.nodes.items.len, raw_rep.peak_slots, opt_rep.peak_slots, rw_err,
+        });
+    }
+
+    // M2.2. Direct Raw `.ptx` Emission (both `qglu_bwd_lens` and `cayley_1d_scan`) for sm_120a & sm_86
+    var cayley_raw = try buildQhnCayley1dScan(gpa, &tp, 32);
+    defer cayley_raw.deinit(gpa);
+    var cayley_opt = try rewrite.optimizeGraph(gpa, &tp, &cayley_raw);
+    defer cayley_opt.deinit(gpa);
+
+    const ptx_qglu_120 = try ptx.emitKernelPtx(gpa, &tp, &qglu_lens_opt, "qglu_bwd_lens", .sm_120a);
+    defer gpa.free(ptx_qglu_120);
+    const ptx_qglu_86 = try ptx.emitKernelPtx(gpa, &tp, &qglu_lens_opt, "qglu_bwd_lens", .sm_86);
+    defer gpa.free(ptx_qglu_86);
+    const ptx_cay_120 = try ptx.emitKernelPtx(gpa, &tp, &cayley_opt, "cayley_1d_scan", .sm_120a);
+    defer gpa.free(ptx_cay_120);
+    const ptx_cay_86 = try ptx.emitKernelPtx(gpa, &tp, &cayley_opt, "cayley_1d_scan", .sm_86);
+    defer gpa.free(ptx_cay_86);
+
+    if (std.mem.indexOf(u8, ptx_qglu_120, "ld.global.v4.f32") == null or
+        std.mem.indexOf(u8, ptx_qglu_120, "fma.rn.f32") == null or
+        std.mem.indexOf(u8, ptx_cay_120, "LOOP_0:") == null)
+    {
+        return error.M2PtxEmitMalformed;
+    }
+    if (verbose) std.debug.print("  [PASS] M2.2 Direct Raw PTX Emit (0 LLVM/Zig): qglu_bwd={d}B, cayley_scan={d}B (v4+FMA+loop)\n", .{ ptx_qglu_120.len, ptx_cay_120.len });
+
+    // M2.3 & M2.4. Live `ptxas` 0-spill check (`sm_120a` & `sm_86`) + Live RTX 5090 Execution & Parity!
+    if (build_options.enable_cuda) {
+        const qa120 = try cuda_run.assemblePtx(gpa, io, ptx_qglu_120, .sm_120a, "qglu");
+        defer gpa.free(qa120.cubin);
+        const qa86 = try cuda_run.assemblePtx(gpa, io, ptx_qglu_86, .sm_86, "qglu");
+        defer gpa.free(qa86.cubin);
+        const ca120 = try cuda_run.assemblePtx(gpa, io, ptx_cay_120, .sm_120a, "cay");
+        defer gpa.free(ca120.cubin);
+        const ca86 = try cuda_run.assemblePtx(gpa, io, ptx_cay_86, .sm_86, "cay");
+        defer gpa.free(ca86.cubin);
+
+        if (!qa120.zero_spills or !qa86.zero_spills or !ca120.zero_spills or !ca86.zero_spills) {
+            return error.M2PtxSpillDetected;
+        }
+        if (verbose) std.debug.print("  [PASS] M2.3 ptxas -O3 (0 spills): qglu_bwd sm_120a={d}r/sm_86={d}r | cayley_scan sm_120a={d}r/sm_86={d}r\n", .{
+            qa120.regs, qa86.regs, ca120.regs, ca86.regs,
+        });
+
+        // Live GPU execution + Eval_CPU parity + bandwidth benchmark on N = 1,048,576 quaternions (96 MiB)!
+        const N_Q: u32 = 1024 * 1024;
+        const h_u = try gpa.alloc(f32, @as(usize, N_Q) * 4);
+        defer gpa.free(h_u);
+        const h_z = try gpa.alloc(f32, @as(usize, N_Q) * 4);
+        defer gpa.free(h_z);
+        const h_dh = try gpa.alloc(f32, @as(usize, N_Q) * 4);
+        defer gpa.free(h_dh);
+        const h_out_h = try gpa.alloc(f32, @as(usize, N_Q) * 4);
+        defer gpa.free(h_out_h);
+        const h_out_du = try gpa.alloc(f32, @as(usize, N_Q) * 4);
+        defer gpa.free(h_out_du);
+        const h_out_dz = try gpa.alloc(f32, @as(usize, N_Q) * 4);
+        defer gpa.free(h_out_dz);
+
+        for (0..N_Q) |i| {
+            const f: f32 = @floatFromInt((i & 1023) + 1);
+            h_u[i * 4 + 0] = @sin(f * 0.13);
+            h_u[i * 4 + 1] = @cos(f * 0.29);
+            h_u[i * 4 + 2] = @sin(f * 0.41);
+            h_u[i * 4 + 3] = @cos(f * 0.53);
+            h_z[i * 4 + 0] = @cos(f * 0.17);
+            h_z[i * 4 + 1] = @sin(f * 0.31);
+            h_z[i * 4 + 2] = -@cos(f * 0.47);
+            h_z[i * 4 + 3] = @sin(f * 0.61);
+            h_dh[i * 4 + 0] = 0.5 * @sin(f * 0.19);
+            h_dh[i * 4 + 1] = -0.7 * @cos(f * 0.23);
+            h_dh[i * 4 + 2] = 0.4 * @sin(f * 0.37);
+            h_dh[i * 4 + 3] = 0.6 * @cos(f * 0.43);
+        }
+
+        const q_bench = try cuda_run.runBatchedKernel(
+            gpa,
+            qa120.cubin,
+            "qglu_bwd_lens",
+            &.{ h_u, h_z, h_dh },
+            &.{ h_out_h, h_out_du, h_out_dz },
+            N_Q,
+            5,
+            20,
+        );
+
+        // Verify first 16 quaternions directly against Sapphire's Eval_CPU oracle!
+        var gpu_q_err: f64 = 0.0;
+        {
+            var store = Store{};
+            defer store.deinit(gpa);
+            for (0..16) |i| {
+                const uv = try store.putRealArray(gpa, &.{ h_u[i * 4], h_u[i * 4 + 1], h_u[i * 4 + 2], h_u[i * 4 + 3] });
+                const zv = try store.putRealArray(gpa, &.{ h_z[i * 4], h_z[i * 4 + 1], h_z[i * 4 + 2], h_z[i * 4 + 3] });
+                const dv = try store.putRealArray(gpa, &.{ h_dh[i * 4], h_dh[i * 4 + 1], h_dh[i * 4 + 2], h_dh[i * 4 + 3] });
+                const co = try eval.evalGraph(gpa, &store, &qglu_lens_opt, &.{ uv, zv, dv });
+                defer gpa.free(co);
+                var ch: [4]f64 = undefined;
+                var cdu: [4]f64 = undefined;
+                var cdz: [4]f64 = undefined;
+                try store.readRealArray(co[0], &ch);
+                try store.readRealArray(co[1], &cdu);
+                try store.readRealArray(co[2], &cdz);
+                for (0..4) |k| {
+                    gpu_q_err = @max(gpu_q_err, @abs(@as(f64, h_out_h[i * 4 + k]) - ch[k]));
+                    gpu_q_err = @max(gpu_q_err, @abs(@as(f64, h_out_du[i * 4 + k]) - cdu[k]));
+                    gpu_q_err = @max(gpu_q_err, @abs(@as(f64, h_out_dz[i * 4 + k]) - cdz[k]));
+                }
+            }
+        }
+        if (gpu_q_err > 1e-6) return error.M2GpuQGluParityFailed;
+
+        // Live GPU execution of 32-step 1D Cayley Scan kernel (`N = 65,536` channels x 32 steps)!
+        const N_C: u32 = 65536;
+        const T_C: u32 = 32;
+        const c_h0 = try gpa.alloc(f32, @as(usize, N_C) * 4);
+        defer gpa.free(c_h0);
+        const c_xs = try gpa.alloc(f32, @as(usize, N_C) * @as(usize, T_C) * 8);
+        defer gpa.free(c_xs);
+        const c_hT = try gpa.alloc(f32, @as(usize, N_C) * 4);
+        defer gpa.free(c_hT);
+        const c_ys = try gpa.alloc(f32, @as(usize, N_C) * @as(usize, T_C) * 4);
+        defer gpa.free(c_ys);
+
+        for (0..N_C) |i| {
+            const f: f32 = @floatFromInt((i & 255) + 1);
+            c_h0[i * 4 + 0] = 0.6;
+            c_h0[i * 4 + 1] = -0.4;
+            c_h0[i * 4 + 2] = 0.5;
+            c_h0[i * 4 + 3] = 0.47958315;
+            for (0..T_C) |t| {
+                const tf: f32 = @floatFromInt(t + 1);
+                const o = (i * T_C + t) * 8;
+                c_xs[o + 0] = @sin(tf * 0.31 + f * 0.01);
+                c_xs[o + 1] = @cos(tf * 0.47 + f * 0.01);
+                c_xs[o + 2] = @sin(tf * 0.73);
+                c_xs[o + 3] = @cos(tf * 0.19);
+                c_xs[o + 4] = 0.35 * @sin(tf * 0.53);
+                c_xs[o + 5] = 0.7 * @cos(tf * 0.29);
+                c_xs[o + 6] = -0.6 * @sin(tf * 0.41);
+                c_xs[o + 7] = 0.5 * @cos(tf * 0.67);
+            }
+        }
+
+        const c_bench = try cuda_run.runBatchedKernel(
+            gpa,
+            ca120.cubin,
+            "cayley_1d_scan",
+            &.{ c_h0, c_xs },
+            &.{ c_hT, c_ys },
+            N_C,
+            5,
+            20,
+        );
+
+        var gpu_c_err: f64 = 0.0;
+        {
+            var store = Store{};
+            defer store.deinit(gpa);
+            for (0..4) |i| {
+                const hv = try store.putRealArray(gpa, &.{ c_h0[i * 4], c_h0[i * 4 + 1], c_h0[i * 4 + 2], c_h0[i * 4 + 3] });
+                var xids: [T_C]eval.ValId = undefined;
+                for (0..T_C) |t| {
+                    const o = (i * T_C + t) * 8;
+                    xids[t] = try store.putRealArray(gpa, &.{
+                        c_xs[o + 0], c_xs[o + 1], c_xs[o + 2], c_xs[o + 3],
+                        c_xs[o + 4], c_xs[o + 5], c_xs[o + 6], c_xs[o + 7],
+                    });
+                }
+                const xv = try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &xids) });
+                const co = try eval.evalGraph(gpa, &store, &cayley_opt, &.{ hv, xv });
+                defer gpa.free(co);
+                var chT: [4]f64 = undefined;
+                try store.readRealArray(co[0], &chT);
+                for (0..4) |k| gpu_c_err = @max(gpu_c_err, @abs(@as(f64, c_hT[i * 4 + k]) - chT[k]));
+            }
+        }
+        if (gpu_c_err > 1e-5) return error.M2GpuCayleyParityFailed;
+        if (verbose) {
+            std.debug.print("  [PASS] M2.4 Live GPU qglu_bwd_lens (1M quats, 96 MiB): err={e:.2} | {d:.3} ms ({d:.1} GB/s)\n", .{ gpu_q_err, q_bench.elapsed_ms, q_bench.gb_per_s });
+            std.debug.print("  [PASS] M2.5 Live GPU cayley_1d_scan (64K x 32 steps):  err={e:.2} | {d:.3} ms ({d:.1} GB/s)\n", .{ gpu_c_err, c_bench.elapsed_ms, c_bench.gb_per_s });
+        }
+    } else if (verbose) {
+        std.debug.print("  [SKIP] M2.3-M2.5 Live CUDA execution skipped (-Dcuda=false pure CPU build)\n", .{});
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0+M1+M2 COMPLETE] All categorical, autodiff & PTX gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0+1 categorical proofs, autodiff, and QHN oracles" {
-    try runVerify(std.testing.allocator, false);
+test "milestone 0+1+2 categorical proofs, autodiff, rewrites, and PTX" {
+    try runVerify(std.testing.allocator, std.testing.io, false);
 }
