@@ -45,6 +45,8 @@ pub const TokenKind = enum {
     kw_map,
     kw_sum,
     kw_broadcast,
+    kw_box,
+    kw_unbox,
     kw_inl,
     kw_inr,
     lparen,
@@ -174,6 +176,10 @@ pub fn tokenize(gpa: std.mem.Allocator, src: []const u8) ParseError![]Token {
                 .kw_sum
             else if (std.mem.eql(u8, txt, "broadcast"))
                 .kw_broadcast
+            else if (std.mem.eql(u8, txt, "box"))
+                .kw_box
+            else if (std.mem.eql(u8, txt, "unbox"))
+                .kw_unbox
             else if (std.mem.eql(u8, txt, "inl"))
                 .kw_inl
             else if (std.mem.eql(u8, txt, "inr"))
@@ -624,7 +630,20 @@ const Parser = struct {
             const m1 = try g.emit(self.gpa, .{ .const_real = -1.0 }, &.{}, TypePool.REAL);
             return g.emit(self.gpa, .mul, &.{ m1, x }, TypePool.REAL);
         }
-        return self.parsePrimary(g, env, expected_ty);
+        return self.parsePostfix(g, env, expected_ty);
+    }
+
+    fn parsePostfix(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        var cur = try self.parsePrimary(g, env, expected_ty);
+        while (self.peek().kind == .lparen and self.peek().line == self.toks[self.pos - 1].line) {
+            const ft = self.tp.get(g.wires.items[cur]);
+            if (ft != .lin_fn) return error.TypeMismatch;
+            _ = self.advance();
+            const arg = try self.parseExprSingle(g, env, ft.lin_fn.dom);
+            _ = try self.expect(.rparen);
+            cur = try g.emit(self.gpa, .apply, &.{ cur, arg }, ft.lin_fn.cod);
+        }
+        return cur;
     }
 
     fn parsePrimary(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
@@ -711,6 +730,28 @@ const Parser = struct {
                 const arr_ty = try self.tp.array(self.gpa, TypePool.REAL, len);
                 return g.emit(self.gpa, .{ .broadcast = len }, &.{vw}, arr_ty);
             },
+            .kw_box => {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const inner_exp: ?TypeId = if (expected_ty) |et| blk: {
+                    const bt = self.tp.get(et);
+                    break :blk if (bt == .bang) bt.bang else null;
+                } else null;
+                const vw = try self.parseExprSingle(g, env, inner_exp);
+                _ = try self.expect(.rparen);
+                const bty = try self.tp.bang(self.gpa, g.wires.items[vw]);
+                return g.emit(self.gpa, .box, &.{vw}, bty);
+            },
+            .kw_unbox => {
+                _ = self.advance();
+                _ = try self.expect(.lparen);
+                const vw = try self.parseExprSingle(g, env, null);
+                _ = try self.expect(.rparen);
+                const bt = self.tp.get(g.wires.items[vw]);
+                if (bt != .bang) return error.TypeMismatch;
+                return g.emit(self.gpa, .unbox, &.{vw}, bt.bang);
+            },
+            .kw_fn => return self.parseLambda(g, env, expected_ty),
             .lbracket => {
                 _ = self.advance();
                 var elems: std.ArrayList(Wire) = .empty;
@@ -755,12 +796,108 @@ const Parser = struct {
             .ident => {
                 const tok = self.advance();
                 if (self.peek().kind == .lparen and self.peek().line == tok.line) {
+                    // If `tok` is a local wire of linear-function type `A -o B`, fall through to `parsePostfix`!
+                    if (lookupBinding(env, tok.text)) |bw| {
+                        if (self.tp.get(g.wires.items[bw]) == .lin_fn) return bw;
+                    }
                     return self.parseCall(g, env, tok.text);
                 }
                 return lookupBinding(env, tok.text) orelse error.UnknownIdent;
             },
             else => return error.UnexpectedToken,
         }
+    }
+
+    fn parseLambda(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding), expected_ty: ?TypeId) ParseError!Wire {
+        _ = try self.expect(.kw_fn);
+        _ = try self.expect(.lparen);
+        const param_name = (try self.expect(.ident)).text;
+        _ = try self.expect(.colon);
+        const param_ty = try self.parseType();
+        _ = try self.expect(.rparen);
+        _ = try self.expect(.lin_arrow);
+
+        // Pre-scan lambda body tokens to capture ONLY referenced outer bindings (linear-safe!).
+        var cap_binds: std.ArrayList(Binding) = .empty;
+        defer cap_binds.deinit(self.gpa);
+        {
+            var k: usize = self.pos;
+            if (self.toks[k].kind == .lbrace) {
+                var depth: usize = 1;
+                k += 1;
+                while (k < self.toks.len and depth > 0) : (k += 1) {
+                    switch (self.toks[k].kind) {
+                        .lbrace => depth += 1,
+                        .rbrace => depth -= 1,
+                        .ident => {
+                            const is_call = k + 1 < self.toks.len and self.toks[k + 1].kind == .lparen and self.toks[k + 1].line == self.toks[k].line;
+                            if (!std.mem.eql(u8, self.toks[k].text, param_name) and (!is_call or lookupBinding(env, self.toks[k].text) != null)) {
+                                if (lookupBinding(env, self.toks[k].text)) |ow| {
+                                    if (lookupBinding(&cap_binds, self.toks[k].text) == null) {
+                                        try cap_binds.append(self.gpa, .{ .name = self.toks[k].text, .wire = ow });
+                                    }
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            } else {
+                var pdepth: usize = 0;
+                const start_line = self.toks[k].line;
+                while (k < self.toks.len) : (k += 1) {
+                    const tk = self.toks[k];
+                    if (pdepth == 0 and (tk.kind == .eof or tk.kind == .rparen or tk.kind == .rbrace or tk.kind == .comma or tk.line != start_line)) break;
+                    if (tk.kind == .lparen or tk.kind == .lbracket or tk.kind == .lbrace) pdepth += 1;
+                    if (tk.kind == .rparen or tk.kind == .rbracket or tk.kind == .rbrace) {
+                        if (pdepth == 0) break;
+                        pdepth -= 1;
+                    }
+                    if (tk.kind == .ident and !std.mem.eql(u8, tk.text, param_name)) {
+                        if (lookupBinding(env, tk.text)) |ow| {
+                            if (lookupBinding(&cap_binds, tk.text) == null) {
+                                try cap_binds.append(self.gpa, .{ .name = tk.text, .wire = ow });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        var lg = Graph{};
+        errdefer lg.deinit(self.gpa);
+        var lam_env: std.ArrayList(Binding) = .empty;
+        defer lam_env.deinit(self.gpa);
+        const pw = try lg.addInput(self.gpa, param_ty);
+        if (!std.mem.eql(u8, param_name, "_")) try addBinding(&lam_env, self.gpa, param_name, pw);
+        for (cap_binds.items) |cb| {
+            const cw = try lg.addInput(self.gpa, g.wires.items[cb.wire]);
+            try addBinding(&lam_env, self.gpa, cb.name, cw);
+        }
+
+        const body_exp: ?TypeId = if (expected_ty) |et| blk: {
+            const ft = self.tp.get(et);
+            break :blk if (ft == .lin_fn) ft.lin_fn.cod else null;
+        } else null;
+
+        const out_w = if (self.peek().kind == .lbrace) blk: {
+            _ = self.advance();
+            const exp_buf = [1]TypeId{body_exp orelse TypePool.UNIT};
+            const exp_sl: []const TypeId = if (body_exp != null) &exp_buf else &.{};
+            const ws = try self.parseBlock(&lg, &lam_env, exp_sl);
+            defer self.gpa.free(ws);
+            _ = try self.expect(.rbrace);
+            if (ws.len != 1) return error.ArityMismatch;
+            break :blk ws[0];
+        } else try self.parseExprSingle(&lg, &lam_env, body_exp);
+        try lg.addOutput(self.gpa, out_w);
+
+        const fn_ty = try self.tp.linFn(self.gpa, param_ty, lg.wires.items[out_w]);
+        const sg_id = try g.addSubGraph(self.gpa, lg);
+        var env_ws: std.ArrayList(Wire) = .empty;
+        defer env_ws.deinit(self.gpa);
+        for (cap_binds.items) |cb| try env_ws.append(self.gpa, cb.wire);
+        return g.emit(self.gpa, .{ .curry = .{ .body = sg_id } }, env_ws.items, fn_ty);
     }
 
     fn parseMap(self: *Parser, g: *Graph, env: *const std.ArrayList(Binding)) ParseError![]Wire {

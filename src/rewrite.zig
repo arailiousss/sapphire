@@ -70,6 +70,10 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
     defer pack_arr_node.deinit(gpa);
     var trans_of: std.ArrayList(?Wire) = .empty;
     defer trans_of.deinit(gpa);
+    var box_of: std.ArrayList(?Wire) = .empty;
+    defer box_of.deinit(gpa);
+    var curry_node: std.ArrayList(?u32) = .empty;
+    defer curry_node.deinit(gpa);
 
     // Reserve metadata slots for graph inputs.
     for (0..out.wires.items.len) |_| {
@@ -78,6 +82,8 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
         try pair_of.append(gpa, null);
         try pack_arr_node.append(gpa, null);
         try trans_of.append(gpa, null);
+        try box_of.append(gpa, null);
+        try curry_node.append(gpa, null);
     }
 
     var cse = std.AutoHashMap(CseKey, Wire).init(gpa);
@@ -92,6 +98,8 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             po: *std.ArrayList(?[2]Wire),
             pa: *std.ArrayList(?u32),
             to: *std.ArrayList(?Wire),
+            bo: *std.ArrayList(?Wire),
+            cn: *std.ArrayList(?u32),
         ) !void {
             while (cr.items.len < n_wires) {
                 try cr.append(al, null);
@@ -99,6 +107,8 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                 try po.append(al, null);
                 try pa.append(al, null);
                 try to.append(al, null);
+                try bo.append(al, null);
+                try cn.append(al, null);
             }
         }
     }.go;
@@ -113,13 +123,15 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             po: *std.ArrayList(?[2]Wire),
             pa: *std.ArrayList(?u32),
             to: *std.ArrayList(?Wire),
+            bo: *std.ArrayList(?Wire),
+            cn: *std.ArrayList(?u32),
             val: f64,
         ) !Wire {
             const norm_val: f64 = if (val == 0.0) 0.0 else val; // unify -0.0 and +0.0
             const key = CseKey{ .tag = 1, .a = @bitCast(norm_val), .b = 0 };
             if (map.get(key)) |existing| return existing;
             const w = try g.emit(al, .{ .const_real = norm_val }, &.{}, TypePool.REAL);
-            try syncMeta(al, g.wires.items.len, cr, no, po, pa, to);
+            try syncMeta(al, g.wires.items.len, cr, no, po, pa, to, bo, cn);
             cr.items[w] = norm_val;
             try map.put(key, w);
             return w;
@@ -142,7 +154,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
 
         switch (n.op) {
             .const_real => |c| {
-                wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, c);
+                wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, c);
                 continue;
             },
             .add => {
@@ -151,7 +163,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                 const ca = const_real.items[a];
                 const cb = const_real.items[b];
                 if (ca != null and cb != null) {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, ca.? + cb.?);
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, ca.? + cb.?);
                     continue;
                 }
                 if (ca != null and ca.? == 0.0) {
@@ -170,7 +182,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .add, &.{ lo, hi }, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -181,11 +193,11 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                 const ca = const_real.items[a];
                 const cb = const_real.items[b];
                 if (ca != null and cb != null) {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, ca.? * cb.?);
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, ca.? * cb.?);
                     continue;
                 }
                 if ((ca != null and ca.? == 0.0) or (cb != null and cb.? == 0.0)) {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, 0.0);
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, 0.0);
                     continue;
                 }
                 if (ca != null and ca.? == 1.0) {
@@ -217,7 +229,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .mul, &.{ lo, hi }, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 if (ca != null and ca.? == -1.0) neg_of.items[w] = b else if (cb != null and cb.? == -1.0) neg_of.items[w] = a;
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
@@ -226,7 +238,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             .rcp => {
                 const a = ins[0];
                 if (const_real.items[a]) |ca| {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, 1.0 / ca);
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, 1.0 / ca);
                     continue;
                 }
                 const key = CseKey{ .tag = 4, .a = a, .b = 0 };
@@ -235,7 +247,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .rcp, &.{a}, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -243,7 +255,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             .rsqrt => {
                 const a = ins[0];
                 if (const_real.items[a]) |ca| {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, 1.0 / @sqrt(ca));
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, 1.0 / @sqrt(ca));
                     continue;
                 }
                 const key = CseKey{ .tag = 5, .a = a, .b = 0 };
@@ -252,7 +264,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .rsqrt, &.{a}, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -260,7 +272,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             .exp2 => {
                 const a = ins[0];
                 if (const_real.items[a]) |ca| {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, @exp2(ca));
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, @exp2(ca));
                     continue;
                 }
                 const key = CseKey{ .tag = 6, .a = a, .b = 0 };
@@ -269,7 +281,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .exp2, &.{a}, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -277,7 +289,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             .log2 => {
                 const a = ins[0];
                 if (const_real.items[a]) |ca| {
-                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, @log2(ca));
+                    wmap[orig_outs[0]] = try emitConst(gpa, &out, &cse, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node, @log2(ca));
                     continue;
                 }
                 const key = CseKey{ .tag = 7, .a = a, .b = 0 };
@@ -286,14 +298,14 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .log2, &.{a}, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
             },
             .pair => {
                 const w = try out.emit(gpa, .pair, ins, tmp_ty.items[0]);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 if (tp.isCopyable(tmp_ty.items[0])) pair_of.items[w] = .{ ins[0], ins[1] };
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -320,7 +332,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
             .pack_array => {
                 const node_idx: u32 = @intCast(out.nodes.items.len);
                 const w = try out.emit(gpa, n.op, ins, tmp_ty.items[0]);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 if (tp.isCopyable(tmp_ty.items[0])) pack_arr_node.items[w] = node_idx;
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -341,7 +353,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .{ .reduce_add = len }, ins, TypePool.REAL);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -353,7 +365,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .{ .broadcast = len }, ins, tmp_ty.items[0]);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 try cse.put(key, w);
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -365,7 +377,7 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     continue;
                 }
                 const w = try out.emit(gpa, .{ .transpose = tr }, ins, tmp_ty.items[0]);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 trans_of.items[w] = ins[0];
                 wmap[orig_outs[0]] = w;
                 continue;
@@ -385,15 +397,70 @@ fn rewritePass(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) !
                     tb = !tb;
                 }
                 const w = try out.emit(gpa, .{ .matmul = .{ .m = mm.m, .n = mm.n, .k = mm.k, .trans_a = ta, .trans_b = tb } }, &.{ a_w, b_w }, tmp_ty.items[0]);
-                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
                 wmap[orig_outs[0]] = w;
                 continue;
+            },
+            .curry => |c| {
+                const node_idx: u32 = @intCast(out.nodes.items.len);
+                const w = try out.emit(gpa, .{ .curry = c }, ins, tmp_ty.items[0]);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
+                curry_node.items[w] = node_idx;
+                wmap[orig_outs[0]] = w;
+                continue;
+            },
+            .box => {
+                const w = try out.emit(gpa, .box, ins, tmp_ty.items[0]);
+                try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
+                box_of.items[w] = ins[0];
+                wmap[orig_outs[0]] = w;
+                continue;
+            },
+            .unbox => {
+                // Benton `!` β-reduction: unbox(box(x)) ⇒ x (propagate curry metadata for higher-order β!).
+                if (box_of.items[ins[0]]) |inner| {
+                    if (curry_node.items[inner]) |cni| {
+                        const w = try out.emit(gpa, .unbox, ins, tmp_ty.items[0]);
+                        try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
+                        curry_node.items[w] = cni;
+                        wmap[orig_outs[0]] = w;
+                        continue;
+                    } else if (tp.isCopyable(out.wires.items[inner])) {
+                        wmap[orig_outs[0]] = inner;
+                        continue;
+                    }
+                }
+            },
+            .apply => {
+                // Closed-monoidal β-reduction: apply(curry(body, env), arg) ⇒ inline(body, [arg, env...])!
+                if (curry_node.items[ins[0]]) |cni| {
+                    const cn = out.nodes.items[cni];
+                    const env_ins = out.nodeInputs(cn);
+                    var can_inline = true;
+                    for (env_ins) |ew| if (!tp.isCopyable(out.wires.items[ew])) {
+                        can_inline = false;
+                        break;
+                    };
+                    if (can_inline) {
+                        var body_copy = try out.sub_graphs.items[cn.op.curry.body].clone(gpa);
+                        defer body_copy.deinit(gpa);
+                        var call_in: std.ArrayList(Wire) = .empty;
+                        defer call_in.deinit(gpa);
+                        try call_in.append(gpa, ins[1]);
+                        try call_in.appendSlice(gpa, env_ins);
+                        const inlined = try out.inlineGraph(gpa, &body_copy, call_in.items);
+                        defer gpa.free(inlined);
+                        try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
+                        wmap[orig_outs[0]] = inlined[0];
+                        continue;
+                    }
+                }
             },
             else => {},
         }
 
         const new_outs = try out.emitMulti(gpa, n.op, ins, tmp_ty.items);
-        try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of);
+        try syncMeta(gpa, out.wires.items.len, &const_real, &neg_of, &pair_of, &pack_arr_node, &trans_of, &box_of, &curry_node);
         for (orig_outs, 0..) |ow, i| wmap[ow] = new_outs[i];
     }
 
@@ -421,7 +488,15 @@ fn deadWireElim(gpa: std.mem.Allocator, tp: *const TypePool, src: *const Graph) 
         const outs = src.nodeOutputs(n);
         var keep = (n.op == .extern_op);
         for (outs) |ow| {
-            if (wire_live[ow] or !tp.isCopyable(src.wires.items[ow])) keep = true;
+            if (wire_live[ow]) keep = true;
+            if (!tp.isCopyable(src.wires.items[ow])) {
+                var has_lin_in = false;
+                for (src.nodeInputs(n)) |iw| if (!tp.isCopyable(src.wires.items[iw])) {
+                    has_lin_in = true;
+                    break;
+                };
+                if (has_lin_in) keep = true;
+            }
         }
         if (keep) {
             node_live[ni] = true;

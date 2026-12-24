@@ -98,3 +98,21 @@ fn linear_nt(x: Mat[1024, 1024], w: Mat[1024, 1024]) -> Mat[1024, 1024] {
 fn linear_nn(a: Mat[1024, 1024], b: Mat[1024, 1024]) -> Mat[1024, 1024] {
     matmul(a, b)
 }
+
+// 8. Higher-Order Linear Closures (⊗ ⊣ ⊸) & Benton `!` Promotion (F ⊣ U).
+//    `apply_twice` takes a reusable `!`-boxed linear closure; `quad_ho` β-reduces straight into D!
+fn apply_twice(f: !(R -o R), x: R) -> R {
+    y = unbox(f)(x)
+    unbox(f)(y)
+}
+
+fn quad_ho(x: R) -> R {
+    f = box(fn(v: R) -o v * v + 1.0)
+    apply_twice(f, x)
+}
+
+// Linear closure capturing a hardware `GpuStream` capability — MUST be called exactly once!
+fn lin_stream_call(b: Bits, s: GpuStream) -> (Bits, GpuStream) {
+    f = fn(x: Bits) -o (x + 1, s)
+    f(b)
+}

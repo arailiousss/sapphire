@@ -935,7 +935,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (14 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (17 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -1420,11 +1420,65 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M5a COMPLETE] All categorical, autodiff, PTX, .sph, warp & Tensor Core gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M5b] Higher-Order Linear Closures (⊗ ⊣ ⊸) & Benton ! (F ⊣ U)\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M5.4. Higher-order closure execution (`Eval_CPU`), β-reduction into D (`diffGraph` + PTX!), & Theorem 1/2 enforcement!
+    {
+        const quad_ho = sph_mod.getFn("quad_ho") orelse return error.M5MissingFn;
+        const lin_sc = sph_mod.getFn("lin_stream_call") orelse return error.M5MissingFn;
+        const q_rep = try quad_ho.validate(gpa, &tp);
+        const l_rep = try lin_sc.validate(gpa, &tp);
+        if (!q_rep.is_pure or l_rep.is_pure) return error.M5ClosureTierWrong;
+
+        // 1. Evaluate unoptimized higher-order closures directly in Eval_CPU: ((x^2 + 1)^2 + 1) at x=2 -> 26.0!
+        var store = Store{};
+        defer store.deinit(gpa);
+        const x2 = try store.put(gpa, .{ .real = 2.0 });
+        const ho_out = try eval.evalGraph(gpa, &store, quad_ho, &.{x2});
+        defer gpa.free(ho_out);
+        if (@abs(store.get(ho_out[0]).real - 26.0) > 1e-14) return error.M5ClosureEvalFailed;
+
+        // 2. β-reduce `quad_ho` via `optimizeGraph`: `unbox(box(curry))` + `apply` collapses straight into smooth D!
+        var quad_opt = try rewrite.optimizeGraph(gpa, &tp, quad_ho);
+        defer quad_opt.deinit(gpa);
+        const qo_rep = try quad_opt.validate(gpa, &tp);
+        if (!qo_rep.is_differentiable) return error.M5BetaDidNotReachD;
+
+        // 3. Auto-differentiate the β-reduced higher-order function: d/dx ((x^2+1)^2+1) = 4x(x^2+1) = 40.0 at x=2!
+        var quad_r = try diff.diffGraph(gpa, &tp, &quad_opt);
+        defer quad_r.deinit(gpa);
+        const one_v = try store.put(gpa, .{ .real = 1.0 });
+        const qr_out = try eval.evalGraph(gpa, &store, &quad_r, &.{ x2, one_v });
+        defer gpa.free(qr_out);
+        const dq = store.get(qr_out[1]).real;
+        if (@abs(dq - 40.0) > 1e-14) return error.M5ClosureDiffFailed;
+
+        // 4. Reject illegal linear closure clone, drop, AND smuggling a GpuStream closure into Benton `!` box()!
+        {
+            var m1 = try parser.parseModule(gpa, &tp, "fn bad_call2(b: Bits, s: GpuStream) -> ((Bits, GpuStream), (Bits, GpuStream)) { f = fn(x: Bits) -o (x, s)\n (f(b), f(b)) }");
+            defer m1.deinit(gpa);
+            if (m1.getFn("bad_call2").?.validate(gpa, &tp) != error.LinearUseViolation) return error.M5LinClosureCloneAccepted;
+
+            var m2 = try parser.parseModule(gpa, &tp, "fn bad_drop(s: GpuStream) -> Bits { f = fn(x: Bits) -o (x, s)\n 0 }");
+            defer m2.deinit(gpa);
+            if (m2.getFn("bad_drop").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M5LinClosureDropAccepted;
+
+            var m3 = try parser.parseModule(gpa, &tp, "fn bad_box(s: GpuStream) -> !(Bits -o (Bits, GpuStream)) { box(fn(x: Bits) -o (x, s)) }");
+            defer m3.deinit(gpa);
+            if (m3.getFn("bad_box").?.validate(gpa, &tp) != error.LinearUseViolation) return error.M5LinearBoxAccepted;
+        }
+        if (verbose) std.debug.print("  [PASS] M5.4 Higher-Order ⊸ & Benton !: quad_ho(2)=26 -> β-reduced into D, d/dx=40.0; clone/drop/box(Cap-closure) rejected\n", .{});
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M5b COMPLETE] All categorical, autodiff, PTX, .sph, warp, Tensor Core & closure gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-5a categorical proofs, autodiff, rewrites, PTX, .sph, warp, and Tensor Core" {
+test "milestone 0-5b categorical proofs, autodiff, rewrites, PTX, .sph, warp, Tensor Core, and closures" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

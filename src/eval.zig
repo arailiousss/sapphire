@@ -20,6 +20,8 @@ pub const Value = union(enum) {
     pair: [2]ValId,
     sum: struct { is_right: bool, payload: ValId },
     array: []ValId,
+    closure: struct { graph: *const Graph, env: []ValId },
+    boxed: ValId,
 };
 
 pub const EvalError = error{
@@ -35,7 +37,11 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store, gpa: std.mem.Allocator) void {
         for (self.vals.items) |v| {
-            if (v == .array) gpa.free(v.array);
+            switch (v) {
+                .array => |a| gpa.free(a),
+                .closure => |c| gpa.free(c.env),
+                else => {},
+            }
         }
         self.vals.deinit(gpa);
     }
@@ -258,6 +264,23 @@ pub fn evalGraph(
                 }
                 wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
             },
+            .curry => |c| {
+                const env_vals = try gpa.alloc(ValId, ins.len);
+                for (ins, 0..) |iw, i| env_vals[i] = wvals[iw];
+                wvals[outs[0]] = try store.put(gpa, .{ .closure = .{ .graph = &g.sub_graphs.items[c.body], .env = env_vals } });
+            },
+            .apply => {
+                const cl = store.get(wvals[ins[0]]).closure;
+                const call_in = try gpa.alloc(ValId, cl.env.len + 1);
+                defer gpa.free(call_in);
+                call_in[0] = wvals[ins[1]];
+                @memcpy(call_in[1..], cl.env);
+                const co = try evalGraph(gpa, store, cl.graph, call_in);
+                defer gpa.free(co);
+                wvals[outs[0]] = co[0];
+            },
+            .box => wvals[outs[0]] = try store.put(gpa, .{ .boxed = wvals[ins[0]] }),
+            .unbox => wvals[outs[0]] = store.get(wvals[ins[0]]).boxed,
             .extern_op => return error.UnsupportedExtern,
         }
     }

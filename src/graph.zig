@@ -72,6 +72,12 @@ pub const Op = union(enum) {
     transpose: struct { rows: u32, cols: u32 }, // Mat[rows, cols] -> Mat[cols, rows]
     matmul: struct { m: u32, n: u32, k: u32, trans_a: bool, trans_b: bool },
 
+    // Higher-Order Linear Closures (⊗ ⊣ ⊸) & Benton LNL Adjunction (F ⊣ U, !A)
+    curry: struct { body: SubGraphId }, // env... -> (A ⊸ B)
+    apply, // (A ⊸ B, A) -> B
+    box, // A -> !A (Benton promotion: requires copyable or pure-env closure)
+    unbox, // !A -> A (Benton dereliction)
+
     // Linear Hardware Edge
     extern_op: []const u8,
 };
@@ -198,9 +204,12 @@ pub const Graph = struct {
 
         var is_diff = true;
         var is_pure = true;
-        for (self.wires.items) |ty| {
+        const boxable = try gpa.alloc(bool, nw);
+        defer gpa.free(boxable);
+        for (self.wires.items, 0..) |ty, wi| {
             if (!tp.isAdditive(ty)) is_diff = false;
             if (tp.hasCap(ty)) is_pure = false;
+            boxable[wi] = tp.isCopyable(ty);
         }
 
         for (self.nodes.items) |n| {
@@ -211,7 +220,7 @@ pub const Graph = struct {
                 if (!defined[w]) return error.WireUseBeforeDef;
                 uses[w] += 1;
             }
-            try self.checkNodeTypes(gpa, tp, n.op, ins, outs, &is_diff, &is_pure);
+            try self.checkNodeTypes(gpa, tp, n.op, ins, outs, &is_diff, &is_pure, boxable);
             for (outs) |w| {
                 if (w >= nw) return error.WireOutOfBounds;
                 defined[w] = true;
@@ -257,6 +266,7 @@ pub const Graph = struct {
         outs: []const Wire,
         is_diff: *bool,
         is_pure: *bool,
+        boxable: []bool,
     ) ValidateError!void {
         const wt = self.wires.items;
         switch (op) {
@@ -474,6 +484,44 @@ pub const Graph = struct {
                 if (bin != .array or bin.array.len != bc or bin.array.elem != TypePool.REAL) return error.TypeMismatch;
                 if (cin != .array or cin.array.len != mm.n or cin.array.elem != TypePool.REAL) return error.TypeMismatch;
             },
+            .curry => |c| {
+                is_diff.* = false;
+                if (outs.len != 1 or c.body >= self.sub_graphs.items.len) return error.InvalidSubGraph;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .lin_fn) return error.TypeMismatch;
+                const bg = &self.sub_graphs.items[c.body];
+                if (bg.inputs.items.len != ins.len + 1 or bg.outputs.items.len != 1) return error.ArityMismatch;
+                if (bg.wires.items[bg.inputs.items[0]] != ot.lin_fn.dom) return error.TypeMismatch;
+                if (bg.wires.items[bg.outputs.items[0]] != ot.lin_fn.cod) return error.TypeMismatch;
+                var all_env_copyable = true;
+                for (ins, 0..) |ew, i| {
+                    if (bg.wires.items[bg.inputs.items[i + 1]] != wt[ew]) return error.TypeMismatch;
+                    if (!tp.isCopyable(wt[ew])) all_env_copyable = false;
+                }
+                const br = try bg.validate(gpa, tp);
+                if (!br.is_pure) is_pure.* = false;
+                boxable[outs[0]] = all_env_copyable and br.is_pure;
+            },
+            .apply => {
+                is_diff.* = false;
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                const ft = tp.get(wt[ins[0]]);
+                if (ft != .lin_fn or ft.lin_fn.dom != wt[ins[1]] or ft.lin_fn.cod != wt[outs[0]]) return error.TypeMismatch;
+            },
+            .box => {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .bang or ot.bang != wt[ins[0]]) return error.TypeMismatch;
+                if (!boxable[ins[0]]) return error.LinearUseViolation;
+            },
+            .unbox => {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .bang or it.bang != wt[outs[0]]) return error.TypeMismatch;
+                boxable[outs[0]] = true;
+            },
             .extern_op => {
                 is_diff.* = false;
                 is_pure.* = false;
@@ -592,6 +640,7 @@ pub const Graph = struct {
                 .loop_sum => |*l| l.step += sg_off,
                 .scan => |*s| s.step += sg_off,
                 .map => |*m| m.body += sg_off,
+                .curry => |*c| c.body += sg_off,
                 else => {},
             }
             const new_outs = try self.emitMulti(gpa, op, tmp_in.items, tmp_out_ty.items);
