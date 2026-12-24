@@ -1,0 +1,480 @@
+//! Irreducible Categorical Circuit IR, Linearity Validator & Static Memory Planner.
+//!
+//! A `Graph` is a typed morphism `inputs -> outputs` built purely from atomic chips
+//! wired in series (`;`), parallel (`⊗`), choice (`⊕`), and feedback (`Tr_⊕` / `Scan`).
+//!
+//! Validation enforces:
+//!   - Exact wire typing across all nodes and sub-graphs.
+//!   - Theorem 1 (No-Cloning & Leak-Freedom): every non-copyable wire (`!isCopyable`)
+//!     must have exact `uses[w] == 1`.
+//!   - Zero function-coloring keywords: `is_differentiable` (lives in D) and `is_pure`
+//!     (no Cap / extern) are derived directly from the graph's wires and ops.
+
+const std = @import("std");
+const types = @import("types.zig");
+const TypeId = types.TypeId;
+const TypePool = types.TypePool;
+
+pub const Wire = u32;
+pub const SubGraphId = u32;
+
+pub const Op = union(enum) {
+    // Literals & Casts
+    const_real: f64,
+    const_bits: u64,
+    cast_bits_to_real,
+    cast_real_to_bits,
+
+    // Smooth Differentiable Math (D)
+    add,
+    mul,
+    rcp,
+    rsqrt,
+    exp2,
+    log2,
+
+    // Discrete Systems Math (Bits)
+    iadd,
+    imul,
+    idiv,
+    nand,
+    shl,
+    shr,
+
+    // Bridge: Numbers -> Bool (1 ⊕ 1)
+    lt_real,
+    lt_bits,
+
+    // Structural Wiring & Data (⊗, ⊕, T^N)
+    pair, // (A, B) -> A ⊗ B
+    unpack, // A ⊗ B -> (A, B) (strictly linear 2-output)
+    fst, // A ⊗ B -> A (requires B copyable/droppable)
+    snd, // A ⊗ B -> B (requires A copyable/droppable)
+    inl: TypeId, // A -> A ⊕ B (payload = B)
+    inr: TypeId, // B -> A ⊕ B (payload = A)
+    pack_array: u32, // (T, ..., T) -> T^N
+    unpack_array: u32, // T^N -> (T, ..., T)
+    index, // (T^N, Bits) -> T
+    set, // (T^N, Bits, T) -> T^N
+
+    // Choice & Feedback (⊕, Tr_⊕, Counted Scan Tr_⊗)
+    branch: struct { left: SubGraphId, right: SubGraphId },
+    loop_sum: struct { step: SubGraphId }, // Tr_⊕: step(S) -> B ⊕ S
+    scan: struct { step: SubGraphId, steps: u32 }, // Tr_⊗: step(S, X) -> (S, Y)
+
+    // Linear Hardware Edge
+    extern_op: []const u8,
+};
+
+pub const Node = struct {
+    op: Op,
+    in_start: u32,
+    in_len: u32,
+    out_start: u32,
+    out_len: u32,
+};
+
+pub const ValidateError = error{
+    WireOutOfBounds,
+    WireUseBeforeDef,
+    ArityMismatch,
+    TypeMismatch,
+    LinearUseViolation,
+    LinearLeakViolation,
+    InvalidSubGraph,
+    OutOfMemory,
+};
+
+pub const Report = struct {
+    is_differentiable: bool, // Lives strictly in smooth Reverse-Derivative subcategory D
+    is_pure: bool, // Contains zero Cap tokens and zero extern ops
+    total_wires: usize,
+    linear_wires: usize,
+    total_slots: usize,
+    peak_slots: usize,
+    inplace_reuses: usize,
+};
+
+pub const Graph = struct {
+    inputs: std.ArrayList(Wire) = .empty,
+    outputs: std.ArrayList(Wire) = .empty,
+    wires: std.ArrayList(TypeId) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    in_wires: std.ArrayList(Wire) = .empty,
+    out_wires: std.ArrayList(Wire) = .empty,
+    sub_graphs: std.ArrayList(Graph) = .empty,
+
+    pub fn deinit(self: *Graph, gpa: std.mem.Allocator) void {
+        for (self.sub_graphs.items) |*sg| sg.deinit(gpa);
+        self.sub_graphs.deinit(gpa);
+        self.out_wires.deinit(gpa);
+        self.in_wires.deinit(gpa);
+        self.nodes.deinit(gpa);
+        self.wires.deinit(gpa);
+        self.outputs.deinit(gpa);
+        self.inputs.deinit(gpa);
+    }
+
+    pub fn addInput(self: *Graph, gpa: std.mem.Allocator, ty: TypeId) !Wire {
+        const w: Wire = @intCast(self.wires.items.len);
+        try self.wires.append(gpa, ty);
+        try self.inputs.append(gpa, w);
+        return w;
+    }
+
+    pub fn addOutput(self: *Graph, gpa: std.mem.Allocator, w: Wire) !void {
+        try self.outputs.append(gpa, w);
+    }
+
+    pub fn addSubGraph(self: *Graph, gpa: std.mem.Allocator, sg: Graph) !SubGraphId {
+        const id: SubGraphId = @intCast(self.sub_graphs.items.len);
+        try self.sub_graphs.append(gpa, sg);
+        return id;
+    }
+
+    pub fn emitMulti(
+        self: *Graph,
+        gpa: std.mem.Allocator,
+        op: Op,
+        ins: []const Wire,
+        out_types: []const TypeId,
+    ) ![]const Wire {
+        const in_start: u32 = @intCast(self.in_wires.items.len);
+        try self.in_wires.appendSlice(gpa, ins);
+        const out_start: u32 = @intCast(self.out_wires.items.len);
+        for (out_types) |ty| {
+            const w: Wire = @intCast(self.wires.items.len);
+            try self.wires.append(gpa, ty);
+            try self.out_wires.append(gpa, w);
+        }
+        try self.nodes.append(gpa, .{
+            .op = op,
+            .in_start = in_start,
+            .in_len = @intCast(ins.len),
+            .out_start = out_start,
+            .out_len = @intCast(out_types.len),
+        });
+        return self.out_wires.items[out_start .. out_start + out_types.len];
+    }
+
+    pub fn emit(self: *Graph, gpa: std.mem.Allocator, op: Op, ins: []const Wire, out_ty: TypeId) !Wire {
+        const outs = try self.emitMulti(gpa, op, ins, &.{out_ty});
+        return outs[0];
+    }
+
+    pub fn nodeInputs(self: *const Graph, n: Node) []const Wire {
+        return self.in_wires.items[n.in_start .. n.in_start + n.in_len];
+    }
+
+    pub fn nodeOutputs(self: *const Graph, n: Node) []const Wire {
+        return self.out_wires.items[n.out_start .. n.out_start + n.out_len];
+    }
+
+    /// Formal validation + Theorem 1 linearity check + automatic D/C/L capability & memory plan.
+    pub fn validate(self: *const Graph, gpa: std.mem.Allocator, tp: *const TypePool) ValidateError!Report {
+        const nw = self.wires.items.len;
+        const defined = try gpa.alloc(bool, nw);
+        defer gpa.free(defined);
+        @memset(defined, false);
+
+        const uses = try gpa.alloc(u32, nw);
+        defer gpa.free(uses);
+        @memset(uses, 0);
+
+        for (self.inputs.items) |w| {
+            if (w >= nw) return error.WireOutOfBounds;
+            defined[w] = true;
+        }
+
+        var is_diff = true;
+        var is_pure = true;
+        for (self.wires.items) |ty| {
+            if (!tp.isAdditive(ty)) is_diff = false;
+            if (tp.hasCap(ty)) is_pure = false;
+        }
+
+        for (self.nodes.items) |n| {
+            const ins = self.nodeInputs(n);
+            const outs = self.nodeOutputs(n);
+            for (ins) |w| {
+                if (w >= nw) return error.WireOutOfBounds;
+                if (!defined[w]) return error.WireUseBeforeDef;
+                uses[w] += 1;
+            }
+            try self.checkNodeTypes(gpa, tp, n.op, ins, outs, &is_diff, &is_pure);
+            for (outs) |w| {
+                if (w >= nw) return error.WireOutOfBounds;
+                defined[w] = true;
+            }
+        }
+
+        for (self.outputs.items) |w| {
+            if (w >= nw) return error.WireOutOfBounds;
+            if (!defined[w]) return error.WireUseBeforeDef;
+            uses[w] += 1;
+        }
+
+        // Theorem 1 (No-Cloning & Leak-Freedom): every non-copyable wire must have uses[w] == 1.
+        var linear_wires: usize = 0;
+        for (self.wires.items, 0..) |ty, wi| {
+            if (!tp.isCopyable(ty)) {
+                linear_wires += 1;
+                if (uses[wi] == 0) return error.LinearLeakViolation;
+                if (uses[wi] > 1) return error.LinearUseViolation;
+            }
+        }
+
+        // Layer 2 Static Memory Plan: exact zero-GC peak slots & in-place buffer reuses.
+        const mem = try self.planMemory(gpa, tp, uses);
+
+        return .{
+            .is_differentiable = is_diff,
+            .is_pure = is_pure,
+            .total_wires = nw,
+            .linear_wires = linear_wires,
+            .total_slots = mem.total_slots,
+            .peak_slots = mem.peak_slots,
+            .inplace_reuses = mem.inplace_reuses,
+        };
+    }
+
+    fn checkNodeTypes(
+        self: *const Graph,
+        gpa: std.mem.Allocator,
+        tp: *const TypePool,
+        op: Op,
+        ins: []const Wire,
+        outs: []const Wire,
+        is_diff: *bool,
+        is_pure: *bool,
+    ) ValidateError!void {
+        const wt = self.wires.items;
+        switch (op) {
+            .const_real => {
+                if (ins.len != 0 or outs.len != 1) return error.ArityMismatch;
+                if (wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+            },
+            .const_bits => {
+                is_diff.* = false;
+                if (ins.len != 0 or outs.len != 1) return error.ArityMismatch;
+                if (wt[outs[0]] != TypePool.BITS) return error.TypeMismatch;
+            },
+            .cast_bits_to_real => {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.BITS or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+            },
+            .cast_real_to_bits => {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.REAL or wt[outs[0]] != TypePool.BITS) return error.TypeMismatch;
+            },
+            .add, .mul => {
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.REAL or wt[ins[1]] != TypePool.REAL or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+            },
+            .rcp, .rsqrt, .exp2, .log2 => {
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.REAL or wt[outs[0]] != TypePool.REAL) return error.TypeMismatch;
+            },
+            .iadd, .imul, .idiv, .nand, .shl, .shr => {
+                is_diff.* = false;
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.BITS or wt[ins[1]] != TypePool.BITS or wt[outs[0]] != TypePool.BITS) return error.TypeMismatch;
+            },
+            .lt_real => {
+                is_diff.* = false;
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.REAL or wt[ins[1]] != TypePool.REAL) return error.TypeMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .sum or ot.sum.a != TypePool.UNIT or ot.sum.b != TypePool.UNIT) return error.TypeMismatch;
+            },
+            .lt_bits => {
+                is_diff.* = false;
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                if (wt[ins[0]] != TypePool.BITS or wt[ins[1]] != TypePool.BITS) return error.TypeMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .sum or ot.sum.a != TypePool.UNIT or ot.sum.b != TypePool.UNIT) return error.TypeMismatch;
+            },
+            .pair => {
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .tensor or ot.tensor.a != wt[ins[0]] or ot.tensor.b != wt[ins[1]]) return error.TypeMismatch;
+            },
+            .unpack => {
+                if (ins.len != 1 or outs.len != 2) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .tensor or wt[outs[0]] != it.tensor.a or wt[outs[1]] != it.tensor.b) return error.TypeMismatch;
+            },
+            .fst => {
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .tensor or wt[outs[0]] != it.tensor.a) return error.TypeMismatch;
+                if (!tp.isCopyable(it.tensor.b)) return error.LinearLeakViolation;
+            },
+            .snd => {
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .tensor or wt[outs[0]] != it.tensor.b) return error.TypeMismatch;
+                if (!tp.isCopyable(it.tensor.a)) return error.LinearLeakViolation;
+            },
+            .inl => |right_ty| {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .sum or ot.sum.a != wt[ins[0]] or ot.sum.b != right_ty) return error.TypeMismatch;
+            },
+            .inr => |left_ty| {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .sum or ot.sum.a != left_ty or ot.sum.b != wt[ins[0]]) return error.TypeMismatch;
+            },
+            .pack_array => |n| {
+                if (ins.len != n or outs.len != 1) return error.ArityMismatch;
+                const ot = tp.get(wt[outs[0]]);
+                if (ot != .array or ot.array.len != n) return error.TypeMismatch;
+                for (ins) |w| if (wt[w] != ot.array.elem) return error.TypeMismatch;
+            },
+            .unpack_array => |n| {
+                if (ins.len != 1 or outs.len != n) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                if (it != .array or it.array.len != n) return error.TypeMismatch;
+                for (outs) |w| if (wt[w] != it.array.elem) return error.TypeMismatch;
+            },
+            .index => {
+                if (ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                const at = tp.get(wt[ins[0]]);
+                if (at != .array or wt[ins[1]] != TypePool.BITS or wt[outs[0]] != at.array.elem) return error.TypeMismatch;
+            },
+            .set => {
+                if (ins.len != 3 or outs.len != 1) return error.ArityMismatch;
+                const at = tp.get(wt[ins[0]]);
+                if (at != .array or wt[ins[1]] != TypePool.BITS or wt[ins[2]] != at.array.elem or wt[outs[0]] != wt[ins[0]]) return error.TypeMismatch;
+            },
+            .branch => |br| {
+                is_diff.* = false;
+                if (ins.len < 1 or outs.len < 1) return error.ArityMismatch;
+                if (br.left >= self.sub_graphs.items.len or br.right >= self.sub_graphs.items.len) return error.InvalidSubGraph;
+                const st = tp.get(wt[ins[0]]);
+                if (st != .sum) return error.TypeMismatch;
+                const lg = &self.sub_graphs.items[br.left];
+                const rg = &self.sub_graphs.items[br.right];
+                if (lg.inputs.items.len != ins.len or rg.inputs.items.len != ins.len) return error.ArityMismatch;
+                if (lg.outputs.items.len != outs.len or rg.outputs.items.len != outs.len) return error.ArityMismatch;
+                if (lg.wires.items[lg.inputs.items[0]] != st.sum.a) return error.TypeMismatch;
+                if (rg.wires.items[rg.inputs.items[0]] != st.sum.b) return error.TypeMismatch;
+                for (ins[1..], 1..) |env_w, k| {
+                    if (lg.wires.items[lg.inputs.items[k]] != wt[env_w]) return error.TypeMismatch;
+                    if (rg.wires.items[rg.inputs.items[k]] != wt[env_w]) return error.TypeMismatch;
+                }
+                for (outs, 0..) |ow, k| {
+                    if (lg.wires.items[lg.outputs.items[k]] != wt[ow]) return error.TypeMismatch;
+                    if (rg.wires.items[rg.outputs.items[k]] != wt[ow]) return error.TypeMismatch;
+                }
+                const lr = try lg.validate(gpa, tp);
+                const rr = try rg.validate(gpa, tp);
+                if (!lr.is_pure or !rr.is_pure) is_pure.* = false;
+            },
+            .loop_sum => |lp| {
+                is_diff.* = false;
+                if (ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                if (lp.step >= self.sub_graphs.items.len) return error.InvalidSubGraph;
+                const sg = &self.sub_graphs.items[lp.step];
+                if (sg.inputs.items.len != 1 or sg.outputs.items.len != 1) return error.ArityMismatch;
+                const s_ty = wt[ins[0]];
+                const b_ty = wt[outs[0]];
+                if (sg.wires.items[sg.inputs.items[0]] != s_ty) return error.TypeMismatch;
+                const step_out = tp.get(sg.wires.items[sg.outputs.items[0]]);
+                if (step_out != .sum or step_out.sum.a != b_ty or step_out.sum.b != s_ty) return error.TypeMismatch;
+                const sr = try sg.validate(gpa, tp);
+                if (!sr.is_pure) is_pure.* = false;
+            },
+            .scan => |sc| {
+                if (ins.len != 2 or outs.len != 2) return error.ArityMismatch;
+                if (sc.step >= self.sub_graphs.items.len) return error.InvalidSubGraph;
+                const sg = &self.sub_graphs.items[sc.step];
+                if (sg.inputs.items.len != 2 or sg.outputs.items.len != 2) return error.ArityMismatch;
+                const s_ty = wt[ins[0]];
+                const xs_ty = tp.get(wt[ins[1]]);
+                const ys_ty = tp.get(wt[outs[1]]);
+                if (xs_ty != .array or xs_ty.array.len != sc.steps) return error.TypeMismatch;
+                if (ys_ty != .array or ys_ty.array.len != sc.steps) return error.TypeMismatch;
+                if (wt[outs[0]] != s_ty) return error.TypeMismatch;
+                if (sg.wires.items[sg.inputs.items[0]] != s_ty or sg.wires.items[sg.inputs.items[1]] != xs_ty.array.elem) return error.TypeMismatch;
+                if (sg.wires.items[sg.outputs.items[0]] != s_ty or sg.wires.items[sg.outputs.items[1]] != ys_ty.array.elem) return error.TypeMismatch;
+                const sr = try sg.validate(gpa, tp);
+                if (!sr.is_differentiable) is_diff.* = false;
+                if (!sr.is_pure) is_pure.* = false;
+            },
+            .extern_op => {
+                is_diff.* = false;
+                is_pure.* = false;
+            },
+        }
+    }
+
+    fn planMemory(
+        self: *const Graph,
+        gpa: std.mem.Allocator,
+        tp: *const TypePool,
+        uses: []const u32,
+    ) !struct { total_slots: usize, peak_slots: usize, inplace_reuses: usize } {
+        const rem = try gpa.dupe(u32, uses);
+        defer gpa.free(rem);
+
+        var live_slots: usize = 0;
+        var peak_slots: usize = 0;
+        var total_slots: usize = 0;
+        var inplace_reuses: usize = 0;
+
+        for (self.inputs.items) |w| {
+            const sz = tp.flatSlots(self.wires.items[w]);
+            total_slots += sz;
+            if (rem[w] > 0) {
+                live_slots += sz;
+                peak_slots = @max(peak_slots, live_slots);
+            }
+        }
+
+        for (self.nodes.items) |n| {
+            const ins = self.nodeInputs(n);
+            const outs = self.nodeOutputs(n);
+
+            // Count how many inputs hit their final use on this node (eligible for in-place overwrite!).
+            var dying_used = try gpa.alloc(bool, ins.len);
+            defer gpa.free(dying_used);
+            @memset(dying_used, false);
+
+            for (outs) |ow| {
+                const osz = tp.flatSlots(self.wires.items[ow]);
+                total_slots += osz;
+                var reused = false;
+                if (osz > 0) {
+                    for (ins, 0..) |iw, ii| {
+                        if (!dying_used[ii] and rem[iw] == 1 and tp.flatSlots(self.wires.items[iw]) == osz) {
+                            dying_used[ii] = true;
+                            reused = true;
+                            inplace_reuses += 1;
+                            break;
+                        }
+                    }
+                }
+                if (!reused and rem[ow] > 0) {
+                    live_slots += osz;
+                    peak_slots = @max(peak_slots, live_slots);
+                }
+            }
+
+            // Release all inputs whose final reader was this node (and were not already recycled in-place).
+            for (ins, 0..) |iw, ii| {
+                rem[iw] -= 1;
+                if (rem[iw] == 0 and !dying_used[ii]) {
+                    live_slots -= tp.flatSlots(self.wires.items[iw]);
+                }
+            }
+        }
+
+        return .{ .total_slots = total_slots, .peak_slots = peak_slots, .inplace_reuses = inplace_reuses };
+    }
+};

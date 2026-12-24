@@ -1,0 +1,34 @@
+# Sapphire
+
+**An irreducible, category-theory-native unified general-purpose & bare-metal AI programming language.**
+
+Built from first principles in pure Zig (Stage 0) under Occam's Razor and Lean Engineering, using [Quaternion Householder Network (QHN)](https://github.com/arailiousss/quaternion-householder-network) as its unfakeable mathematical and silicon test oracle.
+
+---
+
+## Mathematical Foundation (The Irreducible Triangle)
+
+Sapphire's core is proved minimal by five impossibility bounds (No-Cloning of silicon, nonlinearity via $F \dashv U$, exact Reverse Derivative scope, Turing completeness via $(\oplus, \operatorname{Tr}_\oplus)$, and higher-order closedness $\otimes \dashv \multimap$):
+
+$$\mathcal{D} \;\hookrightarrow\; \mathcal{C} \;\underset{U}{\overset{F}{\rightleftarrows}}\; \mathcal{L}$$
+
+- **$\mathcal{L}$ (Linear Silicon World):** Symmetric Monoidal Closed + Coproducts + Elgot Trace ($\otimes \dashv \multimap$, $\oplus$, $\operatorname{Tr}_\oplus$) — zero-GC static memory, safe in-place buffer mutation, multi-stream GPU concurrency, leak-free hardware capability wires (`GpuStream`, `VramArena`, `File`, `Allocator`).
+- **$\mathcal{C}$ (Pure Copyable World):** Cartesian Closed via Benton's adjunction $F \dashv U$ ($!A \equiv F(U(A))$, $A \Rightarrow B \equiv (!A) \multimap B$) — pure general-purpose data, parsers, compilers, and equational rewrites.
+- **$\mathcal{D}$ (Smooth AI Subcategory):** Reverse Derivative Category ($\mathbf{R}: \mathcal{D} \to \mathbf{Lens}(\mathcal{D})$) + bounded `Scan` ($\operatorname{Tr}_\otimes$) — tape-free exact forward/backward, BPTT, RTRL, and direct PTX Tensor Core lowering.
+
+---
+
+## Roadmap
+
+- [x] **Milestone 0:** Irreducible Type Universe (`src/types.zig`), Linear Circuit Graph IR + Static Memory Planner (`src/graph.zig`), Exact CPU Reference Functor (`src/eval.zig`), formal witnesses for Theorems 1–5, and QHN `Q-GLU` + `1D` Cayley `Scan` exact oracles.
+- [ ] **Milestone 1:** Tape-free Reverse Derivative functor $\mathbf{R}: \mathcal{D} \to \mathbf{Lens}(\mathcal{D})$ (`src/diff.zig`) verified against finite differences & QHN `Gate 1` (`Q-GLU`, `1D` Cayley BPTT & `Z_1D` RTRL).
+- [ ] **Milestone 2:** Equational rewrite engine (fusion, dead-wire, symmetric `SYRK`, rematerialization) + direct `sm_120a`/`sm_86` `.ptx` backend (`0` spills).
+- [ ] **Milestone 3:** Bijective surface equation syntax (`.sph`) + higher-order closures (`⊸`) + full QHN compilation.
+- [ ] **Milestone 4:** Native CPU backend + core stdlib + self-hosting.
+
+## Build & Verify
+
+```bash
+zig build test
+zig build verify
+```

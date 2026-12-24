@@ -1,0 +1,207 @@
+//! Exact CPU Reference Functor (`Eval_CPU`) for Sapphire Circuit Graphs.
+//!
+//! Defines the ground-truth mathematical semantics of every atomic chip,
+//! `⊕` branch, `Tr_⊕` Elgot loop, and `Tr_⊗` counted `Scan`.
+//! Every future pass (`Diff`, `Rewrite`, `Lower_PTX`) is verified against this oracle.
+
+const std = @import("std");
+const types = @import("types.zig");
+const graph_mod = @import("graph.zig");
+const CapKind = types.CapKind;
+const Graph = graph_mod.Graph;
+
+pub const ValId = u32;
+
+pub const Value = union(enum) {
+    unit,
+    real: f64,
+    bits: u64,
+    cap: CapKind,
+    pair: [2]ValId,
+    sum: struct { is_right: bool, payload: ValId },
+    array: []ValId,
+};
+
+pub const EvalError = error{
+    IndexOutOfBounds,
+    DivideByZero,
+    UnsupportedExtern,
+    RuntimeTypeError,
+    OutOfMemory,
+};
+
+pub const Store = struct {
+    vals: std.ArrayList(Value) = .empty,
+
+    pub fn deinit(self: *Store, gpa: std.mem.Allocator) void {
+        for (self.vals.items) |v| {
+            if (v == .array) gpa.free(v.array);
+        }
+        self.vals.deinit(gpa);
+    }
+
+    pub fn put(self: *Store, gpa: std.mem.Allocator, v: Value) !ValId {
+        const id: ValId = @intCast(self.vals.items.len);
+        try self.vals.append(gpa, v);
+        return id;
+    }
+
+    pub fn get(self: *const Store, id: ValId) Value {
+        return self.vals.items[id];
+    }
+
+    pub fn putRealArray(self: *Store, gpa: std.mem.Allocator, xs: []const f64) !ValId {
+        const elems = try gpa.alloc(ValId, xs.len);
+        errdefer gpa.free(elems);
+        for (xs, 0..) |x, i| elems[i] = try self.put(gpa, .{ .real = x });
+        return self.put(gpa, .{ .array = elems });
+    }
+
+    pub fn readRealArray(self: *const Store, id: ValId, out: []f64) EvalError!void {
+        const v = self.get(id);
+        if (v != .array or v.array.len != out.len) return error.RuntimeTypeError;
+        for (v.array, 0..) |eid, i| {
+            const ev = self.get(eid);
+            if (ev != .real) return error.RuntimeTypeError;
+            out[i] = ev.real;
+        }
+    }
+};
+
+pub fn evalGraph(
+    gpa: std.mem.Allocator,
+    store: *Store,
+    g: *const Graph,
+    in_vals: []const ValId,
+) EvalError![]ValId {
+    if (in_vals.len != g.inputs.items.len) return error.RuntimeTypeError;
+
+    const wvals = try gpa.alloc(ValId, g.wires.items.len);
+    defer gpa.free(wvals);
+
+    for (g.inputs.items, 0..) |w, i| wvals[w] = in_vals[i];
+
+    for (g.nodes.items) |n| {
+        const ins = g.nodeInputs(n);
+        const outs = g.nodeOutputs(n);
+        switch (n.op) {
+            .const_real => |c| wvals[outs[0]] = try store.put(gpa, .{ .real = c }),
+            .const_bits => |c| wvals[outs[0]] = try store.put(gpa, .{ .bits = c }),
+            .cast_bits_to_real => wvals[outs[0]] = try store.put(gpa, .{ .real = @floatFromInt(store.get(wvals[ins[0]]).bits) }),
+            .cast_real_to_bits => wvals[outs[0]] = try store.put(gpa, .{ .bits = @intFromFloat(store.get(wvals[ins[0]]).real) }),
+            .add => wvals[outs[0]] = try store.put(gpa, .{ .real = store.get(wvals[ins[0]]).real + store.get(wvals[ins[1]]).real }),
+            .mul => wvals[outs[0]] = try store.put(gpa, .{ .real = store.get(wvals[ins[0]]).real * store.get(wvals[ins[1]]).real }),
+            .rcp => wvals[outs[0]] = try store.put(gpa, .{ .real = 1.0 / store.get(wvals[ins[0]]).real }),
+            .rsqrt => wvals[outs[0]] = try store.put(gpa, .{ .real = 1.0 / @sqrt(store.get(wvals[ins[0]]).real) }),
+            .exp2 => wvals[outs[0]] = try store.put(gpa, .{ .real = @exp2(store.get(wvals[ins[0]]).real) }),
+            .log2 => wvals[outs[0]] = try store.put(gpa, .{ .real = @log2(store.get(wvals[ins[0]]).real) }),
+            .iadd => wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits +% store.get(wvals[ins[1]]).bits }),
+            .imul => wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits *% store.get(wvals[ins[1]]).bits }),
+            .idiv => {
+                const d = store.get(wvals[ins[1]]).bits;
+                if (d == 0) return error.DivideByZero;
+                wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits / d });
+            },
+            .nand => wvals[outs[0]] = try store.put(gpa, .{ .bits = ~(store.get(wvals[ins[0]]).bits & store.get(wvals[ins[1]]).bits) }),
+            .shl => {
+                const sh: u6 = @truncate(store.get(wvals[ins[1]]).bits);
+                wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits << sh });
+            },
+            .shr => {
+                const sh: u6 = @truncate(store.get(wvals[ins[1]]).bits);
+                wvals[outs[0]] = try store.put(gpa, .{ .bits = store.get(wvals[ins[0]]).bits >> sh });
+            },
+            .lt_real => {
+                // Convention: `true` = left (inl unit), `false` = right (inr unit) in Bool = 1 ⊕ 1.
+                const is_lt = store.get(wvals[ins[0]]).real < store.get(wvals[ins[1]]).real;
+                const u = try store.put(gpa, .unit);
+                wvals[outs[0]] = try store.put(gpa, .{ .sum = .{ .is_right = !is_lt, .payload = u } });
+            },
+            .lt_bits => {
+                const is_lt = store.get(wvals[ins[0]]).bits < store.get(wvals[ins[1]]).bits;
+                const u = try store.put(gpa, .unit);
+                wvals[outs[0]] = try store.put(gpa, .{ .sum = .{ .is_right = !is_lt, .payload = u } });
+            },
+            .pair => wvals[outs[0]] = try store.put(gpa, .{ .pair = .{ wvals[ins[0]], wvals[ins[1]] } }),
+            .unpack => {
+                const p = store.get(wvals[ins[0]]).pair;
+                wvals[outs[0]] = p[0];
+                wvals[outs[1]] = p[1];
+            },
+            .fst => wvals[outs[0]] = store.get(wvals[ins[0]]).pair[0],
+            .snd => wvals[outs[0]] = store.get(wvals[ins[0]]).pair[1],
+            .inl => wvals[outs[0]] = try store.put(gpa, .{ .sum = .{ .is_right = false, .payload = wvals[ins[0]] } }),
+            .inr => wvals[outs[0]] = try store.put(gpa, .{ .sum = .{ .is_right = true, .payload = wvals[ins[0]] } }),
+            .pack_array => |len| {
+                const elems = try gpa.alloc(ValId, len);
+                for (0..len) |i| elems[i] = wvals[ins[i]];
+                wvals[outs[0]] = try store.put(gpa, .{ .array = elems });
+            },
+            .unpack_array => |len| {
+                const elems = store.get(wvals[ins[0]]).array;
+                if (elems.len != len) return error.RuntimeTypeError;
+                for (0..len) |i| wvals[outs[i]] = elems[i];
+            },
+            .index => {
+                const elems = store.get(wvals[ins[0]]).array;
+                const idx = store.get(wvals[ins[1]]).bits;
+                if (idx >= elems.len) return error.IndexOutOfBounds;
+                wvals[outs[0]] = elems[@intCast(idx)];
+            },
+            .set => {
+                const old = store.get(wvals[ins[0]]).array;
+                const idx = store.get(wvals[ins[1]]).bits;
+                if (idx >= old.len) return error.IndexOutOfBounds;
+                const next = try gpa.dupe(ValId, old);
+                next[@intCast(idx)] = wvals[ins[2]];
+                wvals[outs[0]] = try store.put(gpa, .{ .array = next });
+            },
+            .branch => |br| {
+                const sv = store.get(wvals[ins[0]]).sum;
+                const sub_in = try gpa.alloc(ValId, ins.len);
+                defer gpa.free(sub_in);
+                sub_in[0] = sv.payload;
+                for (ins[1..], 1..) |ew, k| sub_in[k] = wvals[ew];
+                const sg = if (sv.is_right) &g.sub_graphs.items[br.right] else &g.sub_graphs.items[br.left];
+                const sub_out = try evalGraph(gpa, store, sg, sub_in);
+                defer gpa.free(sub_out);
+                for (outs, 0..) |ow, k| wvals[ow] = sub_out[k];
+            },
+            .loop_sum => |lp| {
+                const sg = &g.sub_graphs.items[lp.step];
+                var state_v = wvals[ins[0]];
+                while (true) {
+                    const step_out = try evalGraph(gpa, store, sg, &.{state_v});
+                    defer gpa.free(step_out);
+                    const sv = store.get(step_out[0]).sum;
+                    if (!sv.is_right) {
+                        wvals[outs[0]] = sv.payload;
+                        break;
+                    }
+                    state_v = sv.payload;
+                }
+            },
+            .scan => |sc| {
+                const sg = &g.sub_graphs.items[sc.step];
+                var state_v = wvals[ins[0]];
+                const xs = store.get(wvals[ins[1]]).array;
+                if (xs.len != sc.steps) return error.RuntimeTypeError;
+                const ys = try gpa.alloc(ValId, sc.steps);
+                errdefer gpa.free(ys);
+                for (0..sc.steps) |t| {
+                    const step_out = try evalGraph(gpa, store, sg, &.{ state_v, xs[t] });
+                    defer gpa.free(step_out);
+                    state_v = step_out[0];
+                    ys[t] = step_out[1];
+                }
+                wvals[outs[0]] = state_v;
+                wvals[outs[1]] = try store.put(gpa, .{ .array = ys });
+            },
+            .extern_op => return error.UnsupportedExtern,
+        }
+    }
+
+    const res = try gpa.alloc(ValId, g.outputs.items.len);
+    for (g.outputs.items, 0..) |ow, i| res[i] = wvals[ow];
+    return res;
+}
