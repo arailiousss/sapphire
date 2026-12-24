@@ -149,13 +149,67 @@ fn lin_verify_eq_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bit
 // Native x86_64 Instruction Emitters (Integer ALU, SSE2 FP64, x87 & Syscalls)
 // -----------------------------------------------------------------------------
 
-// Compact x86_64 ModRM/SIB addressing helper (`disp0` 4B / `disp8` 5B / `disp32` 8B)
+// Callee-saved GPR register map (`slot = 1000000 + r`):
+//   0 = rbx (3, ext=0), 1 = rbp (5, ext=0), 2 = r14 (6, ext=1), 3 = r15 (7, ext=1), 4 = r12 (4, ext=1, post-prologue)
+fn reg_low3(r: Bits) -> Bits {
+    match r == 0 { left(_) => 3, right(_) =>
+    match r == 1 { left(_) => 5, right(_) =>
+    match r == 2 { left(_) => 6, right(_) =>
+    match r == 3 { left(_) => 7, right(_) => 4 }}}}
+}
+
+fn reg_ext(r: Bits) -> Bits {
+    match r < 2 { left(_) => 0, right(_) => 1 }
+}
+
+fn is_gpr_scalar_ty(ty: Bits) -> Bits {
+    match 0 < ty { left(_) => match ty < 5 { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+}
+
+fn is_gpr_tuple_ty(st: Buf, ty: Bits) -> (Buf, Bits) {
+    match is_gpr_scalar_ty(ty) == 1 {
+        left(_) => (st, 1),
+        right(_) => {
+            (st1, k) = ty_kind(st, ty)
+            match k == 5 {
+                left(_) => {
+                    (st2, ta) = ty_a(st1, ty)
+                    (st3, tb) = ty_b(st2, ty)
+                    (st4, ok_a) = is_gpr_tuple_ty(st3, ta)
+                    match ok_a == 1 {
+                        left(_) => is_gpr_tuple_ty(st4, tb),
+                        right(_) => (st4, 0)
+                    }
+                },
+                right(_) => (st1, 0)
+            }
+        }
+    }
+}
+
+fn alloc_gpr_regs(st: Buf, n: Bits, max_r: Bits) -> (Buf, Bits) {
+    (st1, nr) = load_buf(st, 55)
+    match nr + n < max_r + 1 {
+        left(_) => (store_buf(st1, 55, nr + n), 1000000 + nr),
+        right(_) => alloc_slots(st1, n)
+    }
+}
+
+fn alloc_gpr_slot(st: Buf) -> (Buf, Bits) { alloc_gpr_regs(st, 1, 5) }
+
+// Compact x86_64 ModRM/SIB addressing helper (3B GPR reg-direct / 4B disp0 / 5B disp8 / 8B disp32)
 fn emit_rsp_op(st: Buf, b0: Bits, b1: Bits, reg_bits: Bits, slot: Bits) -> Buf {
-    match slot == 0 {
-        left(_) => emit4(st, b0, b1, 4 + reg_bits, 36),
-        right(_) => match slot < 16 {
-            left(_) => emit_u8(emit4(st, b0, b1, 68 + reg_bits, 36), slot * 8),
-            right(_) => emit_u32(emit4(st, b0, b1, 132 + reg_bits, 36), slot * 8)
+    match 999999 < slot {
+        left(_) => {
+            r = slot - 1000000
+            emit3(st, b0 + reg_ext(r), b1, 192 + reg_bits + reg_low3(r))
+        },
+        right(_) => match slot == 0 {
+            left(_) => emit4(st, b0, b1, 4 + reg_bits, 36),
+            right(_) => match slot < 16 {
+                left(_) => emit_u8(emit4(st, b0, b1, 68 + reg_bits, 36), slot * 8),
+                right(_) => emit_u32(emit4(st, b0, b1, 132 + reg_bits, 36), slot * 8)
+            }
         }
     }
 }
@@ -169,11 +223,17 @@ fn sub_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 43, 0, slot) }
 fn cmp_rax_slot(st: Buf, slot: Bits) -> Buf { emit_rsp_op(st, 72, 59, 0, slot) }
 
 fn imul_rax_slot(st: Buf, slot: Bits) -> Buf {
-    match slot == 0 {
-        left(_) => emit_u8(emit4(st, 72, 15, 175, 4), 36),
-        right(_) => match slot < 16 {
-            left(_) => emit2(emit4(st, 72, 15, 175, 68), 36, slot * 8),
-            right(_) => emit_u32(emit_u8(emit4(st, 72, 15, 175, 132), 36), slot * 8)
+    match 999999 < slot {
+        left(_) => {
+            r = slot - 1000000
+            emit4(st, 72 + reg_ext(r), 15, 175, 192 + reg_low3(r))
+        },
+        right(_) => match slot == 0 {
+            left(_) => emit_u8(emit4(st, 72, 15, 175, 4), 36),
+            right(_) => match slot < 16 {
+                left(_) => emit2(emit4(st, 72, 15, 175, 68), 36, slot * 8),
+                right(_) => emit_u32(emit_u8(emit4(st, 72, 15, 175, 132), 36), slot * 8)
+            }
         }
     }
 }
@@ -298,7 +358,7 @@ fn emit_rax_div_imm(st: Buf, v: Bits) -> Buf {
 }
 
 fn emit_load_buf_imm(st: Buf, b_slot: Bits, idx: Bits) -> (Buf, Bits) {
-    (st1, v_slot) = alloc_slots(st, 1)
+    (st1, v_slot) = alloc_gpr_slot(st)
     st2 = ld_rax_slot(st1, b_slot)
     off = idx * 8
     st3 = match off == 0 {
@@ -338,8 +398,17 @@ fn copy_slots_step(s: (Buf, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits, Bits, 
     (st, dst, src, k, n) = s
     match k < n {
         left(_) => {
-            st1 = ld_rax_slot(st, src + k)
-            st2 = st_rax_slot(st1, dst + k)
+            ds = dst + k
+            ss = src + k
+            both_reg = match 999999 < ds { left(_) => match 999999 < ss { left(_) => 1, right(_) => 0 }, right(_) => 0 }
+            st2 = match both_reg == 1 {
+                left(_) => {
+                    dr = ds - 1000000
+                    sr = ss - 1000000
+                    emit3(st, 72 + reg_ext(sr) * 4 + reg_ext(dr), 137, 192 + reg_low3(sr) * 8 + reg_low3(dr))
+                },
+                right(_) => st_rax_slot(ld_rax_slot(st, ss), ds)
+            }
             inr((st2, dst, src, k + 1, n))
         },
         right(_) => inl(st)
@@ -418,7 +487,7 @@ fn emit_alloc_buf(st: Buf, len_slot: Bits) -> (Buf, Bits) {
 }
 
 fn emit_load_buf(st: Buf, b_slot: Bits, i_slot: Bits, is_byte: Bits) -> (Buf, Bits) {
-    (st1, v_slot) = alloc_slots(st, 1)
+    (st1, v_slot) = alloc_gpr_slot(st)
     st2 = ld_rax_slot(st1, b_slot)
     st3 = ld_rcx_slot(st2, i_slot)
     st4 = match is_byte == 1 {
@@ -606,7 +675,7 @@ fn compile_str_sugar(st: Buf, ret_len: Bits) -> Buf {
     }
     match ret_len == 1 {
         left(_) => {
-            (s0, end_slot) = alloc_slots(st10, 1)
+            (s0, end_slot) = alloc_gpr_slot(st10)
             s1 = mov_rax_imm64(s0, nbytes)
             s2 = add_rax_slot(s1, off_slot)
             s3 = st_rax_slot(s2, end_slot)
@@ -1281,7 +1350,7 @@ fn emit_builtin_call(st: Buf, bid: Bits, arg_base: Bits) -> Buf {
         left(_) => emit_fp_builtin(st3, bid, a0),
         right(_) => match bid == 1 {
             left(_) => {
-                (s0, dst) = alloc_slots(st3, 1)
+                (s0, dst) = alloc_gpr_slot(st3)
                 s1 = ld_rax_slot(s0, a0)
                 s2 = ld_rcx_slot(s1, a1)
                 s3 = emit3(s2, 72, 33, 200)
@@ -1293,7 +1362,7 @@ fn emit_builtin_call(st: Buf, bid: Bits, arg_base: Bits) -> Buf {
             },
             right(_) => match bid == 2 {
                 left(_) => {
-                    (s0, dst) = alloc_slots(st3, 1)
+                    (s0, dst) = alloc_gpr_slot(st3)
                     s1 = ld_rax_slot(s0, a0)
                     s2 = ld_rcx_slot(s1, a1)
                     s3 = emit3(s2, 72, 211, 224)
@@ -1304,7 +1373,7 @@ fn emit_builtin_call(st: Buf, bid: Bits, arg_base: Bits) -> Buf {
                 },
                 right(_) => match bid == 3 {
                     left(_) => {
-                        (s0, dst) = alloc_slots(st3, 1)
+                        (s0, dst) = alloc_gpr_slot(st3)
                         s1 = ld_rax_slot(s0, a0)
                         s2 = ld_rcx_slot(s1, a1)
                         s3 = emit3(s2, 72, 211, 232)
@@ -1598,8 +1667,9 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
 
     (st11, saved_vc) = load_buf(st10, 7)
     (st11b, vbase) = load_buf(st11, 51)
+    (st11c, saved_reg) = load_buf(st11b, 55)
     vc_n = saved_vc - vbase
-    (st12, orig_sp) = lin_push_uses(st11b, vbase, vc_n)
+    (st12, orig_sp) = lin_push_uses(st11c, vbase, vc_n)
 
     (st13, _) = expect_tok(st12, 12)
     (st14, _) = expect_tok(st13, 20)
@@ -1618,7 +1688,8 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     (st25, out_sz) = ty_slots(st24, l_ty_out)
     (st26, out_base) = alloc_slots(st25, out_sz)
     st27 = copy_slots(st26, out_base, l_slot_out, out_sz)
-    st28 = emit_u8(st27, 233)
+    st27b = store_buf(st27, 55, saved_reg)
+    st28 = emit_u8(st27b, 233)
     (st29, j_done) = load_buf(st28, 3)
     st30 = emit_u32(st29, 0)
     (st31, right_pos) = load_buf(st30, 3)
@@ -1641,7 +1712,8 @@ fn compile_match(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
     st45 = store_buf(st44, 7, saved_vc)
 
     st46 = copy_slots(st45, out_base, r_slot, out_sz)
-    (st47, _) = expect_tok(st46, 25)
+    st46b = store_buf(st46, 55, saved_reg)
+    (st47, _) = expect_tok(st46b, 25)
     (st48, done_pos) = load_buf(st47, 3)
     st49 = patch_rel32(st48, j_done, done_pos)
     (st49, out_base, l_ty_out)
@@ -1801,8 +1873,9 @@ fn compile_elgot_tail(st: Buf, sum_ty: Bits, b_ty: Bits, s_ty: Bits, b_sz: Bits,
                     (s1, ty_l, ty_r, pay_slot, j_right) = compile_match_scrutinee(s0)
                     (s2, saved_vc) = load_buf(s1, 7)
                     (s3, vbase) = load_buf(s2, 51)
+                    (s3b, saved_reg) = load_buf(s3, 55)
                     vc_n = saved_vc - vbase
-                    (s4, orig_sp) = lin_push_uses(s3, vbase, vc_n)
+                    (s4, orig_sp) = lin_push_uses(s3b, vbase, vc_n)
 
                     (s5, _) = expect_tok(s4, 12)
                     (s6, _) = expect_tok(s5, 20)
@@ -1817,8 +1890,9 @@ fn compile_elgot_tail(st: Buf, sum_ty: Bits, b_ty: Bits, s_ty: Bits, b_sz: Bits,
                     (s14, left_sp) = lin_push_uses(s13, vbase, vc_n)
                     s15 = loop(lin_restore_step, (s14, 0, vc_n, orig_sp, vbase))
                     s16 = store_buf(s15, 7, saved_vc)
+                    s16b = store_buf(s16, 55, saved_reg)
 
-                    (s17, right_pos) = load_buf(s16, 3)
+                    (s17, right_pos) = load_buf(s16b, 3)
                     s18 = patch_rel32(s17, j_right, right_pos)
 
                     (s19, _) = expect_tok(s18, 26)
@@ -1835,7 +1909,8 @@ fn compile_elgot_tail(st: Buf, sum_ty: Bits, b_ty: Bits, s_ty: Bits, b_sz: Bits,
                     s29 = loop(lin_verify_eq_step, (s28, 0, vc_n, left_sp, vbase))
                     s30 = store_buf(s29, 14, orig_sp)
                     s31 = store_buf(s30, 7, saved_vc)
-                    (s32, _) = expect_tok(s31, 25)
+                    s31b = store_buf(s31, 55, saved_reg)
+                    (s32, _) = expect_tok(s31b, 25)
                     s32
                 },
                 right(_) => {
@@ -1877,14 +1952,9 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
     (st12, s_sz) = ty_slots(st11, s_ty)
     (st12b, b_sz) = ty_slots(st12, b_ty)
     (st13, res_sz) = ty_slots(st12b, sum_ty)
-
-    (st14, st_base) = alloc_slots(st13, s_sz)
-    st15 = compile_expr_to_dst(st14, st_base, s_sz, s_ty)
-    (st17, _) = expect_tok(st15, 21)
-
-    (st18, inl_d) = load_buf(st17, 50)
-    (st19, cur_f) = load_buf(st18, 9)
-    (st19b, btok_len) = load_buf(st19, fbase + 12)
+    (st13a, inl_d) = load_buf(st13, 50)
+    (st13b, cur_f) = load_buf(st13a, 9)
+    (st13c, btok_len) = load_buf(st13b, fbase + 12)
     do_inline = match inl_d < 2 {
         left(_) => match btok_len < 112 {
             left(_) => match fid == cur_f { left(_) => 0, right(_) => 1 },
@@ -1892,6 +1962,16 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
         },
         right(_) => 0
     }
+    (st13d, saved_reg) = load_buf(st13c, 55)
+    (st13e, s_is_gpr) = match do_inline == 1 { left(_) => is_gpr_tuple_ty(st13d, s_ty), right(_) => (st13d, 0) }
+    (st14, st_base) = match s_is_gpr == 1 {
+        left(_) => alloc_gpr_regs(st13e, s_sz, 5),
+        right(_) => alloc_slots(st13e, s_sz)
+    }
+    (st14b, loop_reg) = load_buf(st14, 55)
+    st15 = compile_expr_to_dst(st14b, st_base, s_sz, s_ty)
+    st15b = store_buf(st15, 55, loop_reg)
+    (st19b, _) = expect_tok(st15b, 21)
 
     match do_inline == 1 {
         left(_) => {
@@ -1930,7 +2010,8 @@ fn compile_loop(st: Buf) -> (Buf, Bits, Bits) {
             (u26, done_pos) = load_buf(u25, 3)
             u27 = loop(patch_elgot_exits_step, (u26, exit_base, exit_end, done_pos))
             u28 = store_buf(u27, 54, exit_base)
-            (u28, out_base, b_ty)
+            u29 = store_buf(u28, 55, saved_reg)
+            (u29, out_base, b_ty)
         },
         right(_) => {
             (u0, res_base) = alloc_slots(st19b, res_sz)
@@ -1999,7 +2080,7 @@ fn compile_primary(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
             (st2, ti) = advance_tok(st1)
             (st3, _, off, len) = tok_info(st2, ti)
             (st4, v) = tok_int_val(st3, off, len)
-            (st5, dst) = alloc_slots(st4, 1)
+            (st5, dst) = alloc_gpr_slot(st4)
             st6 = mov_rax_imm64(st5, v)
             st7 = st_rax_slot(st6, dst)
             (st7, dst, 1)
@@ -2020,7 +2101,7 @@ fn compile_primary(st: Buf, exp_ty: Bits) -> (Buf, Bits, Bits) {
                     (st2, ti) = advance_tok(st1)
                     (st3, _, off, len) = tok_info(st2, ti)
                     (st4, v) = tok_char_val(st3, off, len)
-                    (st5, dst) = alloc_slots(st4, 1)
+                    (st5, dst) = alloc_gpr_slot(st4)
                     st6 = mov_rax_imm64(st5, v)
                     st7 = st_rax_slot(st6, dst)
                     (st7, dst, 1)
@@ -2147,12 +2228,12 @@ fn compile_mul_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
             (st4, dst) = match is_imm == 1 {
                 left(_) => {
                     (u0, iv) = parse_imm_lit(st3, rk)
-                    (u1, d) = alloc_slots(u0, 1)
+                    (u1, d) = alloc_gpr_slot(u0)
                     (st_rax_slot(emit_rax_mul_imm(ld_rax_slot(u1, l_slot), iv), d), d)
                 },
                 right(_) => {
                     (u0, r_slot, _) = compile_unary(st3, 0)
-                    (u1, d) = alloc_slots(u0, 1)
+                    (u1, d) = match l_ty == 5 { left(_) => alloc_slots(u0, 1), right(_) => alloc_gpr_slot(u0) }
                     u2 = match l_ty == 5 {
                         left(_) => {
                             s0 = ld_xmm0_slot(u1, l_slot)
@@ -2178,12 +2259,12 @@ fn compile_mul_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
                 (st4, dst) = match is_imm == 1 {
                     left(_) => {
                         (u0, iv) = parse_imm_lit(st3, rk)
-                        (u1, d) = alloc_slots(u0, 1)
+                        (u1, d) = alloc_gpr_slot(u0)
                         (st_rax_slot(emit_rax_div_imm(ld_rax_slot(u1, l_slot), iv), d), d)
                     },
                     right(_) => {
                         (u0, r_slot, _) = compile_unary(st3, 0)
-                        (u1, d) = alloc_slots(u0, 1)
+                        (u1, d) = match l_ty == 5 { left(_) => alloc_slots(u0, 1), right(_) => alloc_gpr_slot(u0) }
                         u2 = match l_ty == 5 {
                             left(_) => {
                                 s0 = ld_xmm0_slot(u1, l_slot)
@@ -2237,14 +2318,14 @@ fn compile_add_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
                     match iv == 0 {
                         left(_) => (u0, l_slot),
                         right(_) => {
-                            (u1, d) = alloc_slots(u0, 1)
+                            (u1, d) = alloc_gpr_slot(u0)
                             (st_rax_slot(emit_rax_add_imm(ld_rax_slot(u1, l_slot), iv), d), d)
                         }
                     }
                 },
                 right(_) => {
                     (u0, r_slot, _) = compile_mul(st4, 0)
-                    (u1, d) = alloc_slots(u0, 1)
+                    (u1, d) = match l_ty == 5 { left(_) => alloc_slots(u0, 1), right(_) => alloc_gpr_slot(u0) }
                     u2 = match l_ty == 5 {
                         left(_) => {
                             s0 = ld_xmm0_slot(u1, l_slot)
@@ -2280,14 +2361,14 @@ fn compile_add_tail(st: Buf, l_slot: Bits, l_ty: Bits) -> (Buf, Bits, Bits) {
                         match iv == 0 {
                             left(_) => (u0, l_slot),
                             right(_) => {
-                                (u1, d) = alloc_slots(u0, 1)
+                                (u1, d) = alloc_gpr_slot(u0)
                                 (st_rax_slot(emit_rax_sub_imm(ld_rax_slot(u1, l_slot), iv), d), d)
                             }
                         }
                     },
                     right(_) => {
                         (u0, r_slot, _) = compile_mul(st4, 0)
-                        (u1, d) = alloc_slots(u0, 1)
+                        (u1, d) = match l_ty == 5 { left(_) => alloc_slots(u0, 1), right(_) => alloc_gpr_slot(u0) }
                         u2 = match l_ty == 5 {
                             left(_) => {
                                 s0 = ld_xmm0_slot(u1, l_slot)
@@ -2566,7 +2647,12 @@ fn emit_load_in_step(s: (Buf, Bits, Bits, Bits, Bits, Bits)) -> Buf | (Buf, Bits
         left(_) => {
             (st1, ty) = load_buf(st, 67000 + in0 + i)
             (st2, sz) = ty_slots(st1, ty)
-            (st3, base) = alloc_slots(st2, sz)
+            (st2b, is_g) = is_gpr_tuple_ty(st2, ty)
+            // Keep r12 (`r=4`) untouched while reading `[r12 + in_off*8]`; promote params into `{rbx, rbp, r14, r15}`!
+            (st3, base) = match is_g == 1 {
+                left(_) => alloc_gpr_regs(st2b, sz, 4),
+                right(_) => alloc_slots(st2b, sz)
+            }
             st4 = loop(ld_r12_slots_step, (st3, 0, sz, in_off, base))
             (st5, poff) = load_buf(st4, 100000 + (pn0 + i) * 2)
             (st6, plen) = load_buf(st5, 100000 + (pn0 + i) * 2 + 1)
@@ -2645,9 +2731,13 @@ fn compile_one_fn(st: Buf, fid: Bits) -> Buf {
     st11 = store_buf(st10, 7, 0)
     st11b = store_buf(st11, 50, 0)
     st11c = store_buf(st11b, 51, 0)
-    st12 = store_buf(st11c, 9, fid)
+    st11d = store_buf(st11c, 55, 0)
+    st12 = store_buf(st11d, 9, fid)
 
-    st13 = emit4(st12, 65, 84, 65, 85)
+    // Save callee-saved GPRs: push r12, r13, rbx, rbp, r14, r15 (48B -> preserves 16B alignment)
+    st13a = emit4(st12, 65, 84, 65, 85)
+    st13b = emit2(st13a, 83, 85)
+    st13 = emit4(st13b, 65, 86, 65, 87)
     st14 = emit3(st13, 73, 137, 252)
     st15 = emit3(st14, 73, 137, 245)
     st16 = emit3(st15, 72, 129, 236)
@@ -2668,7 +2758,9 @@ fn compile_one_fn(st: Buf, fid: Bits) -> Buf {
     st27 = patch_u32(st26, sub_patch, frame_bytes)
     st28 = emit3(st27, 72, 129, 196)
     st29 = emit_u32(st28, frame_bytes)
-    st30 = emit4(st29, 65, 93, 65, 92)
+    st30a = emit4(st29, 65, 95, 65, 94)
+    st30b = emit2(st30a, 93, 91)
+    st30 = emit4(st30b, 65, 93, 65, 92)
     emit_u8(st30, 195)
 }
 

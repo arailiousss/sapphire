@@ -10,6 +10,7 @@
 //    12: fn_ty_cnt   13: fn_pn_cnt   14: lin_sp      15: ret_cnt
 //    16: arg_sp      17: ty_sp       18: name_sp     19: imp_cnt
 //    20: imp_str_len 21: dir_len     22..31: Graph IR / Diff / PTX header
+//    47..55: rodata(47..49), inline_depth(50), var_base(51), wl(52..53), elgot_exit_sp(54), next_reg(55)
 //   word 1024..33791      : Type Table (4096 x 8w: kind, slots, is_lin, a, b, flat, add)
 //   word 34000..66767     : Fn Table (2048 x 16w: noff, nlen, btok, coff, nin, in0, nout, out0, isz, osz, pn0, g_id)
 //   word 67000..99767     : Fn Type Pool (32768 x 1w)
