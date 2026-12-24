@@ -1,0 +1,665 @@
+//! Direct Raw Native x86_64 Machine-Code CPU Backend (`Lower_x86: Graph -> NativeFn`).
+//!
+//! Emits executable SysV x86_64 machine code directly into `mmap(PROT_READ|PROT_WRITE|PROT_EXEC)`
+//! memory via pure Linux syscalls — ZERO LLVM, ZERO C compiler, ZERO `libc`!
+//!
+//! Covers all three worlds of Sapphire's irreducible triangle:
+//!   - `D`: SSE2 FP64 arithmetic (`addsd`/`mulsd`/`divsd`/`sqrtsd`), counted `Scan` (`Tr_⊗`),
+//!          and collective `map`/`reduce_add`/`broadcast` loops.
+//!   - `C`: 64-bit integer ALU, comparisons (`Bool = 1 ⊕ 1`), `branch` (`⊕`), and
+//!          Turing-complete Elgot `loop_sum` (`Tr_⊕`) native loops.
+//!   - `L`: Zero-GC static slot stack frame with zero-instruction structural wiring.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const types = @import("types.zig");
+const graph_mod = @import("graph.zig");
+const TypeId = types.TypeId;
+const TypePool = types.TypePool;
+const Graph = graph_mod.Graph;
+const Wire = graph_mod.Wire;
+
+pub const NativeFn = *const fn (in_slots: [*]const u64, out_slots: [*]u64) callconv(.c) void;
+
+pub const X86Error = error{
+    UnsupportedTarget,
+    UnsupportedOpInX86,
+    MmapFailed,
+    OutOfMemory,
+} || graph_mod.ValidateError;
+
+pub const CompiledFn = struct {
+    mem: []align(std.heap.page_size_min) u8,
+    code_len: usize,
+    in_slots: usize,
+    out_slots: usize,
+
+    pub fn call(self: *const CompiledFn, ins: []const u64, outs: []u64) void {
+        const f: NativeFn = @ptrCast(self.mem.ptr);
+        f(ins.ptr, outs.ptr);
+    }
+
+    pub fn deinit(self: *CompiledFn) void {
+        if (builtin.os.tag == .linux) {
+            _ = std.os.linux.munmap(self.mem.ptr, self.mem.len);
+        }
+        self.mem = &.{};
+    }
+};
+
+/// Exact flat 64-bit slot count for any Sapphire type (including sums `1 + max(A, B)`).
+pub fn slotSize(tp: *const TypePool, ty: TypeId) usize {
+    return switch (tp.get(ty)) {
+        .zero, .unit => 0,
+        .real, .bits, .cap => 1,
+        .tensor => |p| slotSize(tp, p.a) + slotSize(tp, p.b),
+        .sum => |s| 1 + @max(slotSize(tp, s.a), slotSize(tp, s.b)),
+        .array => |a| @as(usize, a.len) * slotSize(tp, a.elem),
+        .bang => |b| slotSize(tp, b),
+        .lin_fn => 0,
+    };
+}
+
+const Asm = struct {
+    gpa: std.mem.Allocator,
+    code: std.ArrayList(u8) = .empty,
+    next_slot: usize = 0,
+
+    fn deinit(self: *Asm) void {
+        self.code.deinit(self.gpa);
+    }
+
+    fn allocSlots(self: *Asm, n: usize) usize {
+        const base = self.next_slot;
+        self.next_slot += n;
+        return base;
+    }
+
+    fn emit(self: *Asm, bytes: []const u8) !void {
+        try self.code.appendSlice(self.gpa, bytes);
+    }
+
+    fn emitU32(self: *Asm, v: u32) !void {
+        try self.code.appendSlice(self.gpa, std.mem.asBytes(&v));
+    }
+
+    fn emitI32(self: *Asm, v: i32) !void {
+        try self.code.appendSlice(self.gpa, std.mem.asBytes(&v));
+    }
+
+    fn emitU64(self: *Asm, v: u64) !void {
+        try self.code.appendSlice(self.gpa, std.mem.asBytes(&v));
+    }
+
+    fn disp(slot: usize) u32 {
+        return @intCast(slot * 8);
+    }
+
+    fn ldRaxSlot(self: *Asm, slot: usize) !void {
+        try self.emit(&.{ 0x48, 0x8B, 0x84, 0x24 });
+        try self.emitU32(disp(slot));
+    }
+
+    fn ldRcxSlot(self: *Asm, slot: usize) !void {
+        try self.emit(&.{ 0x48, 0x8B, 0x8C, 0x24 });
+        try self.emitU32(disp(slot));
+    }
+
+    fn stRaxSlot(self: *Asm, slot: usize) !void {
+        try self.emit(&.{ 0x48, 0x89, 0x84, 0x24 });
+        try self.emitU32(disp(slot));
+    }
+
+    fn ldXmm0Slot(self: *Asm, slot: usize) !void {
+        try self.emit(&.{ 0xF2, 0x0F, 0x10, 0x84, 0x24 });
+        try self.emitU32(disp(slot));
+    }
+
+    fn ldXmm1Slot(self: *Asm, slot: usize) !void {
+        try self.emit(&.{ 0xF2, 0x0F, 0x10, 0x8C, 0x24 });
+        try self.emitU32(disp(slot));
+    }
+
+    fn stXmm0Slot(self: *Asm, slot: usize) !void {
+        try self.emit(&.{ 0xF2, 0x0F, 0x11, 0x84, 0x24 });
+        try self.emitU32(disp(slot));
+    }
+
+    fn movRaxImm64(self: *Asm, v: u64) !void {
+        try self.emit(&.{ 0x48, 0xB8 });
+        try self.emitU64(v);
+    }
+
+    fn copySlots(self: *Asm, dst: usize, src: usize, count: usize) !void {
+        if (dst == src or count == 0) return;
+        if (count > 16) {
+            try self.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
+            const lp = self.code.items.len;
+            try self.ldRaxIndexedR8(src);
+            try self.stRaxIndexedR8(dst);
+            try self.emit(&.{ 0x49, 0x83, 0xC0, 0x01 }); // add r8, 1
+            try self.emit(&.{ 0x49, 0x81, 0xF8 }); // cmp r8, count
+            try self.emitU32(@intCast(count));
+            const jb = try self.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+            self.patchJump(jb, lp);
+            return;
+        }
+        for (0..count) |k| {
+            try self.ldRaxSlot(src + k);
+            try self.stRaxSlot(dst + k);
+        }
+    }
+
+    /// Emits a conditional/unconditional rel32 jump and returns the patch offset of its i32 disp.
+    fn emitJumpPlaceholder(self: *Asm, op: []const u8) !usize {
+        try self.emit(op);
+        const pos = self.code.items.len;
+        try self.emitI32(0);
+        return pos;
+    }
+
+    fn patchJump(self: *Asm, patch_pos: usize, target_pos: usize) void {
+        const rel: i32 = @intCast(@as(isize, @intCast(target_pos)) - @as(isize, @intCast(patch_pos + 4)));
+        @memcpy(self.code.items[patch_pos .. patch_pos + 4], std.mem.asBytes(&rel));
+    }
+
+    /// Indexed load: `rax = [rsp + r9*8 + base_slot*8]`
+    fn ldRaxIndexedR9(self: *Asm, base_slot: usize) !void {
+        try self.emit(&.{ 0x4A, 0x8B, 0x84, 0xCC });
+        try self.emitU32(disp(base_slot));
+    }
+
+    /// Indexed store: `[rsp + r9*8 + base_slot*8] = rax`
+    fn stRaxIndexedR9(self: *Asm, base_slot: usize) !void {
+        try self.emit(&.{ 0x4A, 0x89, 0x84, 0xCC });
+        try self.emitU32(disp(base_slot));
+    }
+
+    /// Indexed load: `rax = [rsp + r8*8 + base_slot*8]`
+    fn ldRaxIndexedR8(self: *Asm, base_slot: usize) !void {
+        try self.emit(&.{ 0x4A, 0x8B, 0x84, 0xC4 });
+        try self.emitU32(disp(base_slot));
+    }
+
+    /// Indexed store: `[rsp + r8*8 + base_slot*8] = rax`
+    fn stRaxIndexedR8(self: *Asm, base_slot: usize) !void {
+        try self.emit(&.{ 0x4A, 0x89, 0x84, 0xC4 });
+        try self.emitU32(disp(base_slot));
+    }
+};
+
+fn emitGraphBody(
+    gpa: std.mem.Allocator,
+    tp: *const TypePool,
+    g: *const Graph,
+    a: *Asm,
+    in_slot_bases: []const usize,
+    out_slot_bases: []const usize,
+) X86Error!void {
+    const nw = g.wires.items.len;
+    const wslot = try gpa.alloc(usize, nw);
+    defer gpa.free(wslot);
+    @memset(wslot, 0);
+
+    for (g.inputs.items, 0..) |iw, i| wslot[iw] = in_slot_bases[i];
+
+    for (g.nodes.items) |n| {
+        const ins = g.nodeInputs(n);
+        const outs = g.nodeOutputs(n);
+        switch (n.op) {
+            .const_unit => {},
+            .const_real => |c| {
+                const s = a.allocSlots(1);
+                try a.movRaxImm64(@bitCast(c));
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .const_bits => |c| {
+                const s = a.allocSlots(1);
+                try a.movRaxImm64(c);
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .cast_bits_to_real => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0xF2, 0x48, 0x0F, 0x2A, 0xC0 }); // cvtsi2sd xmm0, rax
+                try a.stXmm0Slot(s);
+                wslot[outs[0]] = s;
+            },
+            .cast_real_to_bits => {
+                const s = a.allocSlots(1);
+                try a.ldXmm0Slot(wslot[ins[0]]);
+                try a.emit(&.{ 0xF2, 0x48, 0x0F, 0x2C, 0xC0 }); // cvttsd2si rax, xmm0
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .add => {
+                const s = a.allocSlots(1);
+                try a.ldXmm0Slot(wslot[ins[0]]);
+                try a.ldXmm1Slot(wslot[ins[1]]);
+                try a.emit(&.{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0, xmm1
+                try a.stXmm0Slot(s);
+                wslot[outs[0]] = s;
+            },
+            .mul => {
+                const s = a.allocSlots(1);
+                try a.ldXmm0Slot(wslot[ins[0]]);
+                try a.ldXmm1Slot(wslot[ins[1]]);
+                try a.emit(&.{ 0xF2, 0x0F, 0x59, 0xC1 }); // mulsd xmm0, xmm1
+                try a.stXmm0Slot(s);
+                wslot[outs[0]] = s;
+            },
+            .rcp => {
+                const s = a.allocSlots(1);
+                try a.movRaxImm64(@bitCast(@as(f64, 1.0)));
+                try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
+                try a.ldXmm1Slot(wslot[ins[0]]);
+                try a.emit(&.{ 0xF2, 0x0F, 0x5E, 0xC1 }); // divsd xmm0, xmm1
+                try a.stXmm0Slot(s);
+                wslot[outs[0]] = s;
+            },
+            .rsqrt => {
+                const s = a.allocSlots(1);
+                try a.movRaxImm64(@bitCast(@as(f64, 1.0)));
+                try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC0 }); // movq xmm0, rax
+                try a.ldXmm1Slot(wslot[ins[0]]);
+                try a.emit(&.{ 0xF2, 0x0F, 0x51, 0xC9 }); // sqrtsd xmm1, xmm1
+                try a.emit(&.{ 0xF2, 0x0F, 0x5E, 0xC1 }); // divsd xmm0, xmm1
+                try a.stXmm0Slot(s);
+                wslot[outs[0]] = s;
+            },
+            .iadd => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x01, 0xC8 }); // add rax, rcx
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .imul => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1 }); // imul rax, rcx
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .idiv => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x31, 0xD2, 0x48, 0xF7, 0xF1 }); // xor rdx,rdx; div rcx
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .nand => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x21, 0xC8, 0x48, 0xF7, 0xD0 }); // and rax,rcx; not rax
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .shl => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0xD3, 0xE0 }); // shl rax, cl
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .shr => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0xD3, 0xE8 }); // shr rax, cl
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .lt_real => {
+                const s = a.allocSlots(1);
+                try a.ldXmm0Slot(wslot[ins[0]]);
+                try a.ldXmm1Slot(wslot[ins[1]]);
+                try a.emit(&.{ 0x66, 0x0F, 0x2E, 0xC1, 0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0 }); // ucomisd; setae al; movzx rax, al
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .lt_bits => {
+                const s = a.allocSlots(1);
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.ldRcxSlot(wslot[ins[1]]);
+                try a.emit(&.{ 0x48, 0x39, 0xC8, 0x0F, 0x93, 0xC0, 0x48, 0x0F, 0xB6, 0xC0 }); // cmp rax,rcx; setae al; movzx rax, al
+                try a.stRaxSlot(s);
+                wslot[outs[0]] = s;
+            },
+            .pair => {
+                const sa = slotSize(tp, g.wires.items[ins[0]]);
+                const sb = slotSize(tp, g.wires.items[ins[1]]);
+                const base = a.allocSlots(sa + sb);
+                try a.copySlots(base, wslot[ins[0]], sa);
+                try a.copySlots(base + sa, wslot[ins[1]], sb);
+                wslot[outs[0]] = base;
+            },
+            .unpack => {
+                const sa = slotSize(tp, g.wires.items[outs[0]]);
+                wslot[outs[0]] = wslot[ins[0]];
+                wslot[outs[1]] = wslot[ins[0]] + sa;
+            },
+            .fst => wslot[outs[0]] = wslot[ins[0]],
+            .snd => {
+                const pt = tp.get(g.wires.items[ins[0]]).tensor;
+                wslot[outs[0]] = wslot[ins[0]] + slotSize(tp, pt.a);
+            },
+            .inl => {
+                const osz = slotSize(tp, g.wires.items[outs[0]]);
+                const psz = slotSize(tp, g.wires.items[ins[0]]);
+                const base = a.allocSlots(osz);
+                try a.movRaxImm64(0);
+                try a.stRaxSlot(base);
+                try a.copySlots(base + 1, wslot[ins[0]], psz);
+                wslot[outs[0]] = base;
+            },
+            .inr => {
+                const osz = slotSize(tp, g.wires.items[outs[0]]);
+                const psz = slotSize(tp, g.wires.items[ins[0]]);
+                const base = a.allocSlots(osz);
+                try a.movRaxImm64(1);
+                try a.stRaxSlot(base);
+                try a.copySlots(base + 1, wslot[ins[0]], psz);
+                wslot[outs[0]] = base;
+            },
+            .pack_array => |len| {
+                const esz = slotSize(tp, tp.get(g.wires.items[outs[0]]).array.elem);
+                const base = a.allocSlots(@as(usize, len) * esz);
+                for (0..len) |k| try a.copySlots(base + k * esz, wslot[ins[k]], esz);
+                wslot[outs[0]] = base;
+            },
+            .unpack_array => |len| {
+                const esz = slotSize(tp, tp.get(g.wires.items[ins[0]]).array.elem);
+                for (0..len) |k| wslot[outs[k]] = wslot[ins[0]] + k * esz;
+            },
+            .branch => |br| {
+                const b_outs = try gpa.alloc(usize, outs.len);
+                defer gpa.free(b_outs);
+                for (outs, 0..) |ow, j| {
+                    b_outs[j] = a.allocSlots(slotSize(tp, g.wires.items[ow]));
+                    wslot[ow] = b_outs[j];
+                }
+                const arm_ins = try gpa.alloc(usize, ins.len);
+                defer gpa.free(arm_ins);
+                arm_ins[0] = wslot[ins[0]] + 1; // payload slot right after tag!
+                for (ins[1..], 1..) |iw, k| arm_ins[k] = wslot[iw];
+
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x48, 0x85, 0xC0 }); // test rax, rax
+                const j_right = try a.emitJumpPlaceholder(&.{ 0x0F, 0x85 }); // jne right
+                try emitGraphBody(gpa, tp, &g.sub_graphs.items[br.left], a, arm_ins, b_outs);
+                const j_done = try a.emitJumpPlaceholder(&.{0xE9}); // jmp done
+                a.patchJump(j_right, a.code.items.len);
+                try emitGraphBody(gpa, tp, &g.sub_graphs.items[br.right], a, arm_ins, b_outs);
+                a.patchJump(j_done, a.code.items.len);
+            },
+            .loop_sum => |lp| {
+                const sg = &g.sub_graphs.items[lp.step];
+                const s_sz = slotSize(tp, g.wires.items[ins[0]]);
+                const out_sz = slotSize(tp, g.wires.items[outs[0]]);
+                const step_out_ty = sg.wires.items[sg.outputs.items[0]];
+                const step_out_sz = slotSize(tp, step_out_ty);
+
+                const st_base = a.allocSlots(s_sz);
+                const res_base = a.allocSlots(step_out_sz);
+                const fin_base = a.allocSlots(out_sz);
+                wslot[outs[0]] = fin_base;
+
+                try a.copySlots(st_base, wslot[ins[0]], s_sz);
+                const loop_top = a.code.items.len;
+                try emitGraphBody(gpa, tp, sg, a, &.{st_base}, &.{res_base});
+                try a.ldRaxSlot(res_base); // tag: 0 = done (inl), 1 = continue (inr)
+                try a.emit(&.{ 0x48, 0x85, 0xC0 }); // test rax, rax
+                const j_done = try a.emitJumpPlaceholder(&.{ 0x0F, 0x84 }); // je done
+                try a.copySlots(st_base, res_base + 1, s_sz);
+                const j_back = try a.emitJumpPlaceholder(&.{0xE9}); // jmp loop_top
+                a.patchJump(j_back, loop_top);
+                a.patchJump(j_done, a.code.items.len);
+                try a.copySlots(fin_base, res_base + 1, out_sz);
+            },
+            .scan => |sc| {
+                const sg = &g.sub_graphs.items[sc.step];
+                const s_sz = slotSize(tp, g.wires.items[ins[0]]);
+                const x_sz = slotSize(tp, tp.get(g.wires.items[ins[1]]).array.elem);
+                const y_sz = slotSize(tp, tp.get(g.wires.items[outs[1]]).array.elem);
+
+                const st_base = a.allocSlots(s_sz);
+                const st_nxt = a.allocSlots(s_sz);
+                const ys_base = a.allocSlots(@as(usize, sc.steps) * y_sz);
+                wslot[outs[0]] = st_base;
+                wslot[outs[1]] = ys_base;
+
+                try a.copySlots(st_base, wslot[ins[0]], s_sz);
+                // Native counted loop using stack-saved step index & inline step body.
+                const x_cur = a.allocSlots(x_sz);
+                const y_cur = a.allocSlots(y_sz);
+                const idx_slot = a.allocSlots(1);
+                try a.movRaxImm64(0);
+                try a.stRaxSlot(idx_slot);
+                const lp_top = a.code.items.len;
+
+                // Load x[t] into x_cur using r9 = idx * x_sz
+                try a.movRaxImm64(x_sz);
+                try a.ldRcxSlot(idx_slot);
+                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1 }); // imul rax, rcx
+                try a.emit(&.{ 0x49, 0x89, 0xC1 }); // mov r9, rax
+                for (0..x_sz) |k| {
+                    try a.ldRaxIndexedR9(wslot[ins[1]] + k);
+                    try a.stRaxSlot(x_cur + k);
+                }
+
+                try emitGraphBody(gpa, tp, sg, a, &.{ st_base, x_cur }, &.{ st_nxt, y_cur });
+                try a.copySlots(st_base, st_nxt, s_sz);
+
+                // Store y_cur into ys[t]
+                try a.movRaxImm64(y_sz);
+                try a.ldRcxSlot(idx_slot);
+                try a.emit(&.{ 0x48, 0x0F, 0xAF, 0xC1 }); // imul rax, rcx
+                try a.emit(&.{ 0x49, 0x89, 0xC1 }); // mov r9, rax
+                for (0..y_sz) |k| {
+                    try a.ldRaxSlot(y_cur + k);
+                    try a.stRaxIndexedR9(ys_base + k);
+                }
+
+                try a.ldRaxSlot(idx_slot);
+                try a.emit(&.{ 0x48, 0x83, 0xC0, 0x01 }); // add rax, 1
+                try a.stRaxSlot(idx_slot);
+                try a.emit(&.{ 0x48, 0x3D }); // cmp rax, imm32
+                try a.emitU32(sc.steps);
+                const j_lp = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 }); // jb lp_top
+                a.patchJump(j_lp, lp_top);
+            },
+            .broadcast => |len| {
+                const esz = slotSize(tp, g.wires.items[ins[0]]);
+                if (esz != 1) return error.UnsupportedOpInX86;
+                const base = a.allocSlots(len);
+                wslot[outs[0]] = base;
+                try a.ldRaxSlot(wslot[ins[0]]);
+                try a.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
+                const lp = a.code.items.len;
+                try a.stRaxIndexedR8(base);
+                try a.emit(&.{ 0x49, 0x83, 0xC0, 0x01 }); // add r8, 1
+                try a.emit(&.{ 0x49, 0x81, 0xF8 }); // cmp r8, len
+                try a.emitU32(len);
+                const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+                a.patchJump(jb, lp);
+            },
+            .reduce_add => |len| {
+                const s = a.allocSlots(1);
+                wslot[outs[0]] = s;
+                try a.emit(&.{ 0x66, 0x0F, 0x57, 0xC0 }); // xorpd xmm0, xmm0
+                try a.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
+                const lp = a.code.items.len;
+                try a.ldRaxIndexedR8(wslot[ins[0]]);
+                try a.emit(&.{ 0x66, 0x48, 0x0F, 0x6E, 0xC8 }); // movq xmm1, rax
+                try a.emit(&.{ 0xF2, 0x0F, 0x58, 0xC1 }); // addsd xmm0, xmm1
+                try a.emit(&.{ 0x49, 0x83, 0xC0, 0x01 }); // add r8, 1
+                try a.emit(&.{ 0x49, 0x81, 0xF8 }); // cmp r8, len
+                try a.emitU32(len);
+                const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+                a.patchJump(jb, lp);
+                try a.stXmm0Slot(s);
+            },
+            .map => |m| {
+                const bg = &g.sub_graphs.items[m.body];
+                const in_cur = try gpa.alloc(usize, ins.len);
+                defer gpa.free(in_cur);
+                const out_cur = try gpa.alloc(usize, outs.len);
+                defer gpa.free(out_cur);
+                for (ins, 0..) |iw, i| {
+                    if (slotSize(tp, tp.get(g.wires.items[iw]).array.elem) != 1) return error.UnsupportedOpInX86;
+                    in_cur[i] = a.allocSlots(1);
+                }
+                for (outs, 0..) |ow, j| {
+                    if (slotSize(tp, tp.get(g.wires.items[ow]).array.elem) != 1) return error.UnsupportedOpInX86;
+                    out_cur[j] = a.allocSlots(1);
+                    wslot[ow] = a.allocSlots(m.len);
+                }
+                const idx_slot = a.allocSlots(1);
+                try a.movRaxImm64(0);
+                try a.stRaxSlot(idx_slot);
+                const lp = a.code.items.len;
+                try a.ldRaxSlot(idx_slot);
+                try a.emit(&.{ 0x49, 0x89, 0xC0 }); // mov r8, rax
+                for (ins, 0..) |iw, i| {
+                    try a.ldRaxIndexedR8(wslot[iw]);
+                    try a.stRaxSlot(in_cur[i]);
+                }
+                try emitGraphBody(gpa, tp, bg, a, in_cur, out_cur);
+                try a.ldRaxSlot(idx_slot);
+                try a.emit(&.{ 0x49, 0x89, 0xC0 }); // mov r8, rax
+                for (outs, 0..) |ow, j| {
+                    try a.ldRaxSlot(out_cur[j]);
+                    try a.stRaxIndexedR8(wslot[ow]);
+                }
+                try a.ldRaxSlot(idx_slot);
+                try a.emit(&.{ 0x48, 0x83, 0xC0, 0x01 }); // add rax, 1
+                try a.stRaxSlot(idx_slot);
+                try a.emit(&.{ 0x48, 0x3D });
+                try a.emitU32(m.len);
+                const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+                a.patchJump(jb, lp);
+            },
+            else => return error.UnsupportedOpInX86,
+        }
+    }
+
+    for (g.outputs.items, 0..) |ow, j| {
+        const sz = slotSize(tp, g.wires.items[ow]);
+        try a.copySlots(out_slot_bases[j], wslot[ow], sz);
+    }
+}
+
+/// Compiles any validated Sapphire graph into executable native Linux x86_64 machine code!
+pub fn compileX86(gpa: std.mem.Allocator, tp: *const TypePool, g: *const Graph) X86Error!CompiledFn {
+    if (builtin.cpu.arch != .x86_64 or builtin.os.tag != .linux) return error.UnsupportedTarget;
+    _ = try g.validate(gpa, tp);
+
+    var a = Asm{ .gpa = gpa };
+    defer a.deinit();
+
+    // SysV x86_64 leaf prologue: push r12, r13; mov r12, rdi; mov r13, rsi; sub rsp, <frame>
+    try a.emit(&.{ 0x41, 0x54, 0x41, 0x55 }); // push r12; push r13
+    try a.emit(&.{ 0x49, 0x89, 0xFC, 0x49, 0x89, 0xF5 }); // mov r12, rdi; mov r13, rsi
+    try a.emit(&.{ 0x48, 0x81, 0xEC }); // sub rsp, imm32
+    const sub_patch = a.code.items.len;
+    try a.emitU32(0);
+
+    // Load flat input slots from `[r12 + ...]` into local stack slots.
+    const in_bases = try gpa.alloc(usize, g.inputs.items.len);
+    defer gpa.free(in_bases);
+    var in_off: usize = 0;
+    for (g.inputs.items, 0..) |iw, i| {
+        const sz = slotSize(tp, g.wires.items[iw]);
+        in_bases[i] = a.allocSlots(sz);
+        if (sz > 16) {
+            try a.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
+            const lp = a.code.items.len;
+            try a.emit(&.{ 0x4B, 0x8B, 0x84, 0xC4 }); // mov rax, [r12 + r8*8 + disp32]
+            try a.emitU32(@intCast(in_off * 8));
+            try a.stRaxIndexedR8(in_bases[i]);
+            try a.emit(&.{ 0x49, 0x83, 0xC0, 0x01 });
+            try a.emit(&.{ 0x49, 0x81, 0xF8 });
+            try a.emitU32(@intCast(sz));
+            const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+            a.patchJump(jb, lp);
+        } else {
+            for (0..sz) |k| {
+                try a.emit(&.{ 0x49, 0x8B, 0x84, 0x24 }); // mov rax, [r12 + disp32]
+                try a.emitU32(@intCast((in_off + k) * 8));
+                try a.stRaxSlot(in_bases[i] + k);
+            }
+        }
+        in_off += sz;
+    }
+
+    const out_bases = try gpa.alloc(usize, g.outputs.items.len);
+    defer gpa.free(out_bases);
+    var out_off: usize = 0;
+    for (g.outputs.items, 0..) |ow, j| {
+        const sz = slotSize(tp, g.wires.items[ow]);
+        out_bases[j] = a.allocSlots(sz);
+        out_off += sz;
+    }
+
+    try emitGraphBody(gpa, tp, g, &a, in_bases, out_bases);
+
+    // Store flat output slots to `[r13 + ...]`.
+    var w_off: usize = 0;
+    for (g.outputs.items, 0..) |ow, j| {
+        const sz = slotSize(tp, g.wires.items[ow]);
+        if (sz > 16) {
+            try a.emit(&.{ 0x4D, 0x31, 0xC0 }); // xor r8, r8
+            const lp = a.code.items.len;
+            try a.ldRaxIndexedR8(out_bases[j]);
+            try a.emit(&.{ 0x4B, 0x89, 0x84, 0xC5 }); // mov [r13 + r8*8 + disp32], rax
+            try a.emitU32(@intCast(w_off * 8));
+            try a.emit(&.{ 0x49, 0x83, 0xC0, 0x01 });
+            try a.emit(&.{ 0x49, 0x81, 0xF8 });
+            try a.emitU32(@intCast(sz));
+            const jb = try a.emitJumpPlaceholder(&.{ 0x0F, 0x82 });
+            a.patchJump(jb, lp);
+        } else {
+            for (0..sz) |k| {
+                try a.ldRaxSlot(out_bases[j] + k);
+                try a.emit(&.{ 0x49, 0x89, 0x85 }); // mov [r13 + disp32], rax
+                try a.emitU32(@intCast((w_off + k) * 8));
+            }
+        }
+        w_off += sz;
+    }
+
+    // Patch exact 16-byte-aligned stack frame size & emit epilogue.
+    const frame_bytes: u32 = @intCast(((a.next_slot * 8) + 15) & ~@as(usize, 15));
+    @memcpy(a.code.items[sub_patch .. sub_patch + 4], std.mem.asBytes(&frame_bytes));
+    try a.emit(&.{ 0x48, 0x81, 0xC4 }); // add rsp, imm32
+    try a.emitU32(frame_bytes);
+    try a.emit(&.{ 0x41, 0x5D, 0x41, 0x5C, 0xC3 }); // pop r13; pop r12; ret
+
+    const page_sz = std.heap.page_size_min;
+    const map_len = (a.code.items.len + page_sz - 1) & ~(page_sz - 1);
+    const rc = std.os.linux.mmap(
+        null,
+        map_len,
+        .{ .READ = true, .WRITE = true, .EXEC = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    if (rc > std.math.maxInt(usize) - 4096) return error.MmapFailed;
+    const mem: []align(page_sz) u8 = @as([*]align(page_sz) u8, @ptrFromInt(rc))[0..map_len];
+    @memcpy(mem[0..a.code.items.len], a.code.items);
+    return .{
+        .mem = mem,
+        .code_len = a.code.items.len,
+        .in_slots = in_off,
+        .out_slots = out_off,
+    };
+}

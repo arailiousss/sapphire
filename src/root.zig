@@ -11,6 +11,7 @@ pub const eval = @import("eval.zig");
 pub const diff = @import("diff.zig");
 pub const rewrite = @import("rewrite.zig");
 pub const ptx = @import("ptx.zig");
+pub const x86 = @import("x86.zig");
 pub const parser = @import("parser.zig");
 pub const cuda_run = if (build_options.enable_cuda) @import("cuda_run.zig") else struct {};
 const qhn_core_sph = @embedFile("qhn_core_sph");
@@ -1474,11 +1475,126 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M5b COMPLETE] All categorical, autodiff, PTX, .sph, warp, Tensor Core & closure gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M5c] Direct Native x86_64 CPU Backend (0 LLVM, 0 libc)\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M5.5 & M5.6. Compile `.sph` Q-GLU auto-bwd, 1D Cayley Scan, RMSNorm(2048) auto-bwd & Elgot Tr_⊕
+    // directly to executable x86_64 machine code and verify exact 0.00e0 / <1e-13 parity!
+    {
+        // 1. QHN Q-GLU Auto-Backward Lens (SSE2 FP64 native machine code)
+        var fn_qglu = try x86.compileX86(gpa, &tp, &qglu_lens_opt);
+        defer fn_qglu.deinit();
+        const q_in_f = [12]f64{ 0.7, -0.3, 1.2, -0.5, -0.4, 0.8, -0.2, 0.6, 0.25, -0.9, 0.45, 0.3 };
+        var q_in_u: [12]u64 = undefined;
+        for (0..12) |k| q_in_u[k] = @bitCast(q_in_f[k]);
+        var q_out_u: [12]u64 = undefined;
+        fn_qglu.call(&q_in_u, &q_out_u);
+
+        var store = Store{};
+        defer store.deinit(gpa);
+        const co = try eval.evalGraph(gpa, &store, &qglu_lens_opt, &.{
+            try store.putRealArray(gpa, q_in_f[0..4]),
+            try store.putRealArray(gpa, q_in_f[4..8]),
+            try store.putRealArray(gpa, q_in_f[8..12]),
+        });
+        defer gpa.free(co);
+        var q_x86_err: f64 = 0.0;
+        for (0..3) |p| {
+            var ref4: [4]f64 = undefined;
+            try store.readRealArray(co[p], &ref4);
+            for (0..4) |k| q_x86_err = @max(q_x86_err, @abs(@as(f64, @bitCast(q_out_u[p * 4 + k])) - ref4[k]));
+        }
+        if (q_x86_err > 1e-14) return error.M5X86QGluMismatch;
+
+        // 2. QHN 1D Cayley Scan (T=32, native counted x86_64 loop)
+        var fn_cay = try x86.compileX86(gpa, &tp, &cayley_opt);
+        defer fn_cay.deinit();
+        var c_in_u: [4 + 32 * 8]u64 = undefined;
+        const h0_c = [4]f64{ 0.6, -0.4, 0.5, 0.47958315233127197 };
+        for (0..4) |k| c_in_u[k] = @bitCast(h0_c[k]);
+        var xids: [32]eval.ValId = undefined;
+        for (0..32) |t| {
+            const tf: f64 = @floatFromInt(t + 1);
+            const row = [8]f64{
+                @sin(tf * 0.31),        @cos(tf * 0.47),       @sin(tf * 0.73),        @cos(tf * 0.19),
+                0.35 * @sin(tf * 0.53), 0.7 * @cos(tf * 0.29), -0.6 * @sin(tf * 0.41), 0.5 * @cos(tf * 0.67),
+            };
+            xids[t] = try store.putRealArray(gpa, &row);
+            for (0..8) |k| c_in_u[4 + t * 8 + k] = @bitCast(row[k]);
+        }
+        var c_out_u: [4 + 32 * 4]u64 = undefined;
+        fn_cay.call(&c_in_u, &c_out_u);
+        const cay_ref = try eval.evalGraph(gpa, &store, &cayley_opt, &.{
+            try store.putRealArray(gpa, &h0_c),
+            try store.put(gpa, .{ .array = try gpa.dupe(eval.ValId, &xids) }),
+        });
+        defer gpa.free(cay_ref);
+        var ch_ref: [4]f64 = undefined;
+        try store.readRealArray(cay_ref[0], &ch_ref);
+        var c_x86_err: f64 = 0.0;
+        for (0..4) |k| c_x86_err = @max(c_x86_err, @abs(@as(f64, @bitCast(c_out_u[k])) - ch_ref[k]));
+        if (c_x86_err > 1e-13) return error.M5X86CayleyMismatch;
+
+        // 3. RMSNorm(2048) Auto-Backward (`map`/`sum`/`broadcast` native x86_64 loops!)
+        const rms2048 = sph_mod.getFn("rmsnorm") orelse return error.M5MissingFn;
+        var rms_bwd_raw = try diff.diffGraph(gpa, &tp, rms2048);
+        defer rms_bwd_raw.deinit(gpa);
+        var rms_bwd_opt = try rewrite.optimizeGraph(gpa, &tp, &rms_bwd_raw);
+        defer rms_bwd_opt.deinit(gpa);
+        var fn_rms = try x86.compileX86(gpa, &tp, &rms_bwd_opt);
+        defer fn_rms.deinit();
+
+        const r_in = try gpa.alloc(u64, 4096);
+        defer gpa.free(r_in);
+        const r_out = try gpa.alloc(u64, 4096);
+        defer gpa.free(r_out);
+        var ssq: f64 = 0.0;
+        var dot: f64 = 0.0;
+        for (0..2048) |d| {
+            const f: f64 = @floatFromInt(d + 1);
+            const xv = @sin(f * 0.17) + 0.3 * @cos(f * 0.29);
+            const dv = @cos(f * 0.23) - 0.4 * @sin(f * 0.11);
+            r_in[d] = @bitCast(xv);
+            r_in[2048 + d] = @bitCast(dv);
+            ssq += xv * xv;
+            dot += dv * xv;
+        }
+        fn_rms.call(r_in, r_out);
+        const inv_r = 1.0 / @sqrt(ssq / 2048.0 + 1.0e-6);
+        const c_r = -(inv_r * inv_r * inv_r) * dot / 2048.0;
+        var rms_x86_err: f64 = 0.0;
+        for (0..2048) |d| {
+            const xv: f64 = @bitCast(r_in[d]);
+            const dv: f64 = @bitCast(r_in[2048 + d]);
+            rms_x86_err = @max(rms_x86_err, @abs(@as(f64, @bitCast(r_out[d])) - xv * inv_r));
+            rms_x86_err = @max(rms_x86_err, @abs(@as(f64, @bitCast(r_out[2048 + d])) - (dv * inv_r + c_r * xv)));
+        }
+        if (rms_x86_err > 1e-12) return error.M5X86RmsMismatch;
+
+        // 4. Turing-Complete Elgot Loop (`Tr_⊕` `sum_to(1_000_000) == 499_999_500_000` in native x86_64!)
+        var fn_sum = try x86.compileX86(gpa, &tp, sph_sum);
+        defer fn_sum.deinit();
+        const n_in = [1]u64{1_000_000};
+        var sum_out = [1]u64{0};
+        fn_sum.call(&n_in, &sum_out);
+        if (sum_out[0] != 499_999_500_000) return error.M5X86ElgotMismatch;
+
+        if (verbose) {
+            std.debug.print("  [PASS] M5.5 Native x86_64 D-world (0 LLVM): qglu_bwd={d}B (err={e:.2}), cayley={d}B (err={e:.2}), rms2048_bwd={d}B (err={e:.2})\n", .{
+                fn_qglu.code_len, q_x86_err, fn_cay.code_len, c_x86_err, fn_rms.code_len, rms_x86_err,
+            });
+            std.debug.print("  [PASS] M5.6 Native x86_64 Elgot Tr_⊕ ({d}B): sum_to(1_000_000) = {d}\n", .{ fn_sum.code_len, sum_out[0] });
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M5 COMPLETE] Full D ↪ C ⇄ L kernel, PTX Tensor Cores, closures & native x86_64 pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-5b categorical proofs, autodiff, rewrites, PTX, .sph, warp, Tensor Core, and closures" {
+test "milestone 0-5 categorical proofs, autodiff, rewrites, PTX Tensor Cores, closures, and native x86_64" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }
