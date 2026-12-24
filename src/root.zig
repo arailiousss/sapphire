@@ -935,7 +935,7 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
         defer bad_leak.deinit(gpa);
         if (bad_leak.getFn("leak").?.validate(gpa, &tp) != error.LinearLeakViolation) return error.M3LeakNotRejected;
     }
-    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (11 fns): qglu/cayley/rmsnorm=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
+    if (verbose) std.debug.print("  [PASS] M3.1 .sph Parse & D/C/L Inference (14 fns): qglu/cayley/rmsnorm/linear=D, sum_to=C, stream_pass=L; clone/leak rejected\n", .{});
 
     // M3.2. Exact CPU Oracle Parity between `.sph` source and Milestone 0/1 hand-built IR!
     {
@@ -1246,11 +1246,185 @@ pub fn runVerify(gpa: std.mem.Allocator, io: std.Io, verbose: bool) !void {
 
     if (verbose) {
         std.debug.print("=================================================================\n", .{});
-        std.debug.print("[SAPPHIRE M0-M4 COMPLETE] All categorical, autodiff, PTX, .sph & collective gates pass!\n", .{});
+        std.debug.print("[SAPPHIRE M5a] Bilinear Contraction (matmul) & Tensor Core mma.sync\n", .{});
+        std.debug.print("=================================================================\n", .{});
+    }
+
+    // M5.1. Exact `linear4 = matmul(x, transpose(w))` rewrite fusion + Eval_CPU + R(linear4) + R(R(linear4)) Schwarz!
+    {
+        const lin4 = sph_mod.getFn("linear4") orelse return error.M5MissingFn;
+        var lin4_opt = try rewrite.optimizeGraph(gpa, &tp, lin4);
+        defer lin4_opt.deinit(gpa);
+        if (lin4_opt.nodes.items.len != 1 or lin4_opt.nodes.items[0].op != .matmul or !lin4_opt.nodes.items[0].op.matmul.trans_b) {
+            return error.M5TransposeFusionFailed;
+        }
+        var lin4_r1 = try diff.diffGraph(gpa, &tp, &lin4_opt);
+        defer lin4_r1.deinit(gpa);
+        var lin4_r2 = try diff.diffGraph(gpa, &tp, &lin4_r1);
+        defer lin4_r2.deinit(gpa);
+        _ = try lin4_r2.validate(gpa, &tp);
+
+        var x4: [4][4]f64 = undefined;
+        var w4: [4][4]f64 = undefined;
+        var dc4: [4][4]f64 = undefined;
+        for (0..4) |i| for (0..4) |j| {
+            const f: f64 = @floatFromInt(i * 4 + j + 1);
+            x4[i][j] = @sin(f * 0.31);
+            w4[i][j] = @cos(f * 0.47);
+            dc4[i][j] = @sin(f * 0.19) - 0.3 * @cos(f * 0.53);
+        };
+        var store = Store{};
+        defer store.deinit(gpa);
+        const putMat4 = struct {
+            fn f(al: std.mem.Allocator, st: *Store, m: *const [4][4]f64) !eval.ValId {
+                var rids: [4]eval.ValId = undefined;
+                for (0..4) |r| rids[r] = try st.putRealArray(al, &m[r]);
+                return st.put(al, .{ .array = try al.dupe(eval.ValId, &rids) });
+            }
+        }.f;
+        const readMat4 = struct {
+            fn f(st: *const Store, id: eval.ValId, out: *[4][4]f64) !void {
+                const rows = st.get(id).array;
+                for (0..4) |r| try st.readRealArray(rows[r], &out[r]);
+            }
+        }.f;
+
+        const xv = try putMat4(gpa, &store, &x4);
+        const wv = try putMat4(gpa, &store, &w4);
+        const dcv = try putMat4(gpa, &store, &dc4);
+        const lo = try eval.evalGraph(gpa, &store, &lin4_r1, &.{ xv, wv, dcv });
+        defer gpa.free(lo);
+        var c_got: [4][4]f64 = undefined;
+        var dx_got: [4][4]f64 = undefined;
+        var dw_got: [4][4]f64 = undefined;
+        try readMat4(&store, lo[0], &c_got);
+        try readMat4(&store, lo[1], &dx_got);
+        try readMat4(&store, lo[2], &dw_got);
+
+        var err_m: f64 = 0.0;
+        for (0..4) |i| for (0..4) |j| {
+            var ce: f64 = 0.0;
+            var dxe: f64 = 0.0;
+            var dwe: f64 = 0.0;
+            for (0..4) |k| {
+                ce += x4[i][k] * w4[j][k];
+                dxe += dc4[i][k] * w4[k][j];
+                dwe += dc4[k][i] * x4[k][j];
+            }
+            err_m = @max(err_m, @abs(c_got[i][j] - ce));
+            err_m = @max(err_m, @abs(dx_got[i][j] - dxe));
+            err_m = @max(err_m, @abs(dw_got[i][j] - dwe));
+        };
+        if (err_m > 1e-14) return error.M5MatmulParityFailed;
+
+        // Higher-order R(R(linear4)): ∂(dX[1,2])/∂W[3,2] == ∂(dW[3,2])/∂X[1,2] == dC[1,3]!
+        var z4: [4][4]f64 = @splat(@splat(0.0));
+        var ex: [4][4]f64 = @splat(@splat(0.0));
+        var ew: [4][4]f64 = @splat(@splat(0.0));
+        ex[1][2] = 1.0;
+        ew[3][2] = 1.0;
+        const zv = try putMat4(gpa, &store, &z4);
+        const h1 = try eval.evalGraph(gpa, &store, &lin4_r2, &.{ xv, wv, dcv, zv, try putMat4(gpa, &store, &ex), zv });
+        defer gpa.free(h1);
+        const h2 = try eval.evalGraph(gpa, &store, &lin4_r2, &.{ xv, wv, dcv, zv, zv, try putMat4(gpa, &store, &ew) });
+        defer gpa.free(h2);
+        var h1_dw: [4][4]f64 = undefined;
+        var h2_dx: [4][4]f64 = undefined;
+        try readMat4(&store, h1[4], &h1_dw);
+        try readMat4(&store, h2[3], &h2_dx);
+        const schw = @max(@abs(h1_dw[3][2] - h2_dx[1][2]), @abs(h1_dw[3][2] - dc4[1][3]));
+        if (schw > 1e-14) return error.M5MatmulSchwarzFailed;
+        if (verbose) std.debug.print("  [PASS] M5.1 .sph matmul(x, transpose(w)) Fusion + R + R∘R: err={e:.2} schwarz={e:.2}\n", .{ err_m, schw });
+    }
+
+    // M5.2 & M5.3. Direct Raw PTX Tensor Core `mma.sync.aligned.m16n8k16` GEMM (1024x1024x1024 NT & NN) on sm_120a & sm_86 + Live RTX 5090!
+    {
+        const lin_nt = sph_mod.getFn("linear_nt") orelse return error.M5MissingFn;
+        var nt_opt = try rewrite.optimizeGraph(gpa, &tp, lin_nt);
+        defer nt_opt.deinit(gpa);
+        const lin_nn = sph_mod.getFn("linear_nn") orelse return error.M5MissingFn;
+
+        const ptx_nt_120 = try ptx.emitKernelPtx(gpa, &tp, &nt_opt, "gemm_nt_bf16", .sm_120a, .bf16);
+        defer gpa.free(ptx_nt_120);
+        const ptx_nt_86 = try ptx.emitKernelPtx(gpa, &tp, &nt_opt, "gemm_nt_bf16", .sm_86, .bf16);
+        defer gpa.free(ptx_nt_86);
+        const ptx_nn_120 = try ptx.emitKernelPtx(gpa, &tp, lin_nn, "gemm_nn_bf16", .sm_120a, .bf16);
+        defer gpa.free(ptx_nn_120);
+        const ptx_nn_86 = try ptx.emitKernelPtx(gpa, &tp, lin_nn, "gemm_nn_bf16", .sm_86, .bf16);
+        defer gpa.free(ptx_nn_86);
+        if (std.mem.indexOf(u8, ptx_nt_120, "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32") == null) return error.M5MissingMma;
+
+        if (build_options.enable_cuda) {
+            const nt120 = try cuda_run.assemblePtx(gpa, io, ptx_nt_120, .sm_120a, "tc_nt");
+            defer gpa.free(nt120.cubin);
+            const nt86 = try cuda_run.assemblePtx(gpa, io, ptx_nt_86, .sm_86, "tc_nt");
+            defer gpa.free(nt86.cubin);
+            const nn120 = try cuda_run.assemblePtx(gpa, io, ptx_nn_120, .sm_120a, "tc_nn");
+            defer gpa.free(nn120.cubin);
+            const nn86 = try cuda_run.assemblePtx(gpa, io, ptx_nn_86, .sm_86, "tc_nn");
+            defer gpa.free(nn86.cubin);
+            if (!nt120.zero_spills or !nt86.zero_spills or !nn120.zero_spills or !nn86.zero_spills) {
+                return error.M5PtxSpillDetected;
+            }
+
+            // Live RTX 5090 execution: 1024x1024x1024 BF16 Tensor Core GEMM (both NT and NN) + exact CPU spot parity!
+            const M: usize = 1024;
+            const ha = try gpa.alloc(u16, M * M);
+            defer gpa.free(ha);
+            const hb = try gpa.alloc(u16, M * M);
+            defer gpa.free(hb);
+            const hc_nt = try gpa.alloc(u16, M * M);
+            defer gpa.free(hc_nt);
+            const hc_nn = try gpa.alloc(u16, M * M);
+            defer gpa.free(hc_nn);
+            for (0..M) |i| for (0..M) |j| {
+                const f: f32 = @floatFromInt(((i * 7 + j * 13) & 127) + 1);
+                ha[i * M + j] = cuda_run.f32ToBf16(0.02 * @sin(f * 0.19));
+                hb[i * M + j] = cuda_run.f32ToBf16(0.02 * @cos(f * 0.23));
+            };
+
+            const launch = ptx.matmulLaunch(&nt_opt, 1).?;
+            const b_nt = try cuda_run.runGridKernel(u16, gpa, nt120.cubin, "gemm_nt_bf16", &.{ ha, hb }, &.{hc_nt}, 1, launch.grid_x, launch.block_x, 10, 50);
+            const b_nn = try cuda_run.runGridKernel(u16, gpa, nn120.cubin, "gemm_nn_bf16", &.{ ha, hb }, &.{hc_nn}, 1, launch.grid_x, launch.block_x, 10, 50);
+
+            var nt_err: f64 = 0.0;
+            var nn_err: f64 = 0.0;
+            for ([_]usize{ 0, 17, 513, 1023 }) |r| {
+                for ([_]usize{ 0, 31, 500, 1023 }) |c| {
+                    var ref_nt: f64 = 0.0;
+                    var ref_nn: f64 = 0.0;
+                    for (0..M) |k| {
+                        const av: f64 = cuda_run.bf16ToF32(ha[r * M + k]);
+                        ref_nt += av * @as(f64, cuda_run.bf16ToF32(hb[c * M + k]));
+                        ref_nn += av * @as(f64, cuda_run.bf16ToF32(hb[k * M + c]));
+                    }
+                    nt_err = @max(nt_err, @abs(@as(f64, cuda_run.bf16ToF32(hc_nt[r * M + c])) - ref_nt));
+                    nn_err = @max(nn_err, @abs(@as(f64, cuda_run.bf16ToF32(hc_nn[r * M + c])) - ref_nn));
+                }
+            }
+            if (nt_err > 5e-3 or nn_err > 5e-3) return error.M5GpuGemmParityFailed;
+
+            const flops = 2.0 * @as(f64, M) * @as(f64, M) * @as(f64, M);
+            const tflops_nt = (flops / 1e12) / (b_nt.elapsed_ms / 1e3);
+            const tflops_nn = (flops / 1e12) / (b_nn.elapsed_ms / 1e3);
+            if (verbose) {
+                std.debug.print("  [PASS] M5.2 Direct Tensor Core mma.sync PTX (0 spills): NT={d}r/{d}r, NN={d}r/{d}r\n", .{ nt120.regs, nt86.regs, nn120.regs, nn86.regs });
+                std.debug.print("  [PASS] M5.3 Live RTX 5090 1024^3 BF16 GEMM (0 cuBLAS): NT={d:.3}ms ({d:.1} TFLOP/s, err={e:.2}) | NN={d:.3}ms ({d:.1} TFLOP/s, err={e:.2})\n", .{
+                    b_nt.elapsed_ms, tflops_nt, nt_err, b_nn.elapsed_ms, tflops_nn, nn_err,
+                });
+            }
+        } else if (verbose) {
+            std.debug.print("  [PASS] M5.2 Direct Tensor Core mma.sync PTX Emit: NT={d}B NN={d}B (-Dcuda=false)\n", .{ ptx_nt_120.len, ptx_nn_120.len });
+        }
+    }
+
+    if (verbose) {
+        std.debug.print("=================================================================\n", .{});
+        std.debug.print("[SAPPHIRE M0-M5a COMPLETE] All categorical, autodiff, PTX, .sph, warp & Tensor Core gates pass!\n", .{});
         std.debug.print("=================================================================\n", .{});
     }
 }
 
-test "milestone 0-4 categorical proofs, autodiff, rewrites, PTX, .sph, and collective warp ops" {
+test "milestone 0-5a categorical proofs, autodiff, rewrites, PTX, .sph, warp, and Tensor Core" {
     try runVerify(std.testing.allocator, std.testing.io, false);
 }

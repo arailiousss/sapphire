@@ -66,7 +66,11 @@ pub const Op = union(enum) {
     // Collective Array Functors (Map, Contraction Σ_N ⊣ Diagonal Δ_N in D)
     map: struct { body: SubGraphId, len: u32 },
     reduce_add: u32, // R^N -> R
-    broadcast: u32, // R -> R^N
+    broadcast: u32, // T -> T^N
+
+    // Bilinear Matrix Contraction (Tensor Core `mma.sync` target in D)
+    transpose: struct { rows: u32, cols: u32 }, // Mat[rows, cols] -> Mat[cols, rows]
+    matmul: struct { m: u32, n: u32, k: u32, trans_a: bool, trans_b: bool },
 
     // Linear Hardware Edge
     extern_op: []const u8,
@@ -441,7 +445,34 @@ pub const Graph = struct {
             .broadcast => |n| {
                 if (n == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;
                 const ot = tp.get(wt[outs[0]]);
-                if (wt[ins[0]] != TypePool.REAL or ot != .array or ot.array.len != n or ot.array.elem != TypePool.REAL) return error.TypeMismatch;
+                if (ot != .array or ot.array.len != n or ot.array.elem != wt[ins[0]]) return error.TypeMismatch;
+            },
+            .transpose => |tr| {
+                if (tr.rows == 0 or tr.cols == 0 or ins.len != 1 or outs.len != 1) return error.ArityMismatch;
+                const it = tp.get(wt[ins[0]]);
+                const ot = tp.get(wt[outs[0]]);
+                if (it != .array or it.array.len != tr.rows or ot != .array or ot.array.len != tr.cols) return error.TypeMismatch;
+                const iin = tp.get(it.array.elem);
+                const oin = tp.get(ot.array.elem);
+                if (iin != .array or iin.array.len != tr.cols or iin.array.elem != TypePool.REAL) return error.TypeMismatch;
+                if (oin != .array or oin.array.len != tr.rows or oin.array.elem != TypePool.REAL) return error.TypeMismatch;
+            },
+            .matmul => |mm| {
+                if (mm.m == 0 or mm.n == 0 or mm.k == 0 or ins.len != 2 or outs.len != 1) return error.ArityMismatch;
+                const ar = if (mm.trans_a) mm.k else mm.m;
+                const ac = if (mm.trans_a) mm.m else mm.k;
+                const br = if (mm.trans_b) mm.n else mm.k;
+                const bc = if (mm.trans_b) mm.k else mm.n;
+                const at = tp.get(wt[ins[0]]);
+                const bt = tp.get(wt[ins[1]]);
+                const ct = tp.get(wt[outs[0]]);
+                if (at != .array or at.array.len != ar or bt != .array or bt.array.len != br or ct != .array or ct.array.len != mm.m) return error.TypeMismatch;
+                const ain = tp.get(at.array.elem);
+                const bin = tp.get(bt.array.elem);
+                const cin = tp.get(ct.array.elem);
+                if (ain != .array or ain.array.len != ac or ain.array.elem != TypePool.REAL) return error.TypeMismatch;
+                if (bin != .array or bin.array.len != bc or bin.array.elem != TypePool.REAL) return error.TypeMismatch;
+                if (cin != .array or cin.array.len != mm.n or cin.array.elem != TypePool.REAL) return error.TypeMismatch;
             },
             .extern_op => {
                 is_diff.* = false;

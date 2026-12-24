@@ -310,6 +310,17 @@ const Parser = struct {
                 if (std.mem.eql(u8, t.text, "Bits")) return TypePool.BITS;
                 if (std.mem.eql(u8, t.text, "Bool")) return self.tp.boolType(self.gpa);
                 if (std.mem.eql(u8, t.text, "Quat")) return self.tp.quatType(self.gpa);
+                if (std.mem.eql(u8, t.text, "Mat")) {
+                    _ = try self.expect(.lbracket);
+                    const mtok = try self.expect(.int_lit);
+                    const rows = std.fmt.parseInt(u32, mtok.text, 10) catch return error.ExpectedNumber;
+                    _ = try self.expect(.comma);
+                    const ntok = try self.expect(.int_lit);
+                    const cols = std.fmt.parseInt(u32, ntok.text, 10) catch return error.ExpectedNumber;
+                    _ = try self.expect(.rbracket);
+                    const row_ty = try self.tp.array(self.gpa, TypePool.REAL, cols);
+                    return self.tp.array(self.gpa, row_ty, rows);
+                }
                 if (std.mem.eql(u8, t.text, "GpuStream")) return self.tp.cap(self.gpa, .gpu_stream);
                 if (std.mem.eql(u8, t.text, "VramArena")) return self.tp.cap(self.gpa, .vram_arena);
                 if (std.mem.eql(u8, t.text, "File")) return self.tp.cap(self.gpa, .file);
@@ -934,6 +945,30 @@ const Parser = struct {
         } else if (std.mem.eql(u8, name, "set")) {
             if (a.len != 3) return error.ArityMismatch;
             return g.emit(self.gpa, .set, a, g.wires.items[a[0]]);
+        } else if (std.mem.eql(u8, name, "transpose")) {
+            if (a.len != 1) return error.ArityMismatch;
+            const ot = self.tp.get(g.wires.items[a[0]]);
+            if (ot != .array) return error.TypeMismatch;
+            const it = self.tp.get(ot.array.elem);
+            if (it != .array or it.array.elem != TypePool.REAL) return error.TypeMismatch;
+            const out_row = try self.tp.array(self.gpa, TypePool.REAL, ot.array.len);
+            const out_ty = try self.tp.array(self.gpa, out_row, it.array.len);
+            return g.emit(self.gpa, .{ .transpose = .{ .rows = ot.array.len, .cols = it.array.len } }, a, out_ty);
+        } else if (std.mem.eql(u8, name, "matmul")) {
+            if (a.len != 2) return error.ArityMismatch;
+            const at = self.tp.get(g.wires.items[a[0]]);
+            const bt = self.tp.get(g.wires.items[a[1]]);
+            if (at != .array or bt != .array) return error.TypeMismatch;
+            const ain = self.tp.get(at.array.elem);
+            const bin = self.tp.get(bt.array.elem);
+            if (ain != .array or ain.array.elem != TypePool.REAL or bin != .array or bin.array.elem != TypePool.REAL) return error.TypeMismatch;
+            if (ain.array.len != bt.array.len) return error.TypeMismatch;
+            const m = at.array.len;
+            const k = ain.array.len;
+            const n = bin.array.len;
+            const out_row = try self.tp.array(self.gpa, TypePool.REAL, n);
+            const out_ty = try self.tp.array(self.gpa, out_row, m);
+            return g.emit(self.gpa, .{ .matmul = .{ .m = m, .n = n, .k = k, .trans_a = false, .trans_b = false } }, a, out_ty);
         } else if (self.mod.getFn(name)) |callee| {
             if (a.len != callee.inputs.items.len or callee.outputs.items.len != 1) return error.ArityMismatch;
             const outs = try g.inlineGraph(self.gpa, callee, a);

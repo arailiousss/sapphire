@@ -226,6 +226,38 @@ pub fn evalGraph(
                 @memset(elems, v);
                 wvals[outs[0]] = try store.put(gpa, .{ .array = elems });
             },
+            .transpose => |tr| {
+                const rows = store.get(wvals[ins[0]]).array;
+                if (rows.len != tr.rows) return error.RuntimeTypeError;
+                const out_rows = try gpa.alloc(ValId, tr.cols);
+                errdefer gpa.free(out_rows);
+                for (0..tr.cols) |c| {
+                    const col_elems = try gpa.alloc(ValId, tr.rows);
+                    for (0..tr.rows) |r| col_elems[r] = store.get(rows[r]).array[c];
+                    out_rows[c] = try store.put(gpa, .{ .array = col_elems });
+                }
+                wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
+            },
+            .matmul => |mm| {
+                const a_rows = store.get(wvals[ins[0]]).array;
+                const b_rows = store.get(wvals[ins[1]]).array;
+                const out_rows = try gpa.alloc(ValId, mm.m);
+                errdefer gpa.free(out_rows);
+                for (0..mm.m) |i| {
+                    const row_elems = try gpa.alloc(ValId, mm.n);
+                    for (0..mm.n) |j| {
+                        var acc: f64 = 0.0;
+                        for (0..mm.k) |p| {
+                            const av = if (mm.trans_a) store.get(store.get(a_rows[p]).array[i]).real else store.get(store.get(a_rows[i]).array[p]).real;
+                            const bv = if (mm.trans_b) store.get(store.get(b_rows[j]).array[p]).real else store.get(store.get(b_rows[p]).array[j]).real;
+                            acc += av * bv;
+                        }
+                        row_elems[j] = try store.put(gpa, .{ .real = acc });
+                    }
+                    out_rows[i] = try store.put(gpa, .{ .array = row_elems });
+                }
+                wvals[outs[0]] = try store.put(gpa, .{ .array = out_rows });
+            },
             .extern_op => return error.UnsupportedExtern,
         }
     }

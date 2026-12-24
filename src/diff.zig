@@ -33,8 +33,8 @@ pub fn emitZero(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: Type
             break :blk try g.emit(gpa, .pair, &.{ za, zb }, ty);
         },
         .array => |a| blk: {
-            if (a.elem == TypePool.REAL and a.len > 8) {
-                const z = try g.emit(gpa, .{ .const_real = 0.0 }, &.{}, TypePool.REAL);
+            if (a.len > 8) {
+                const z = try emitZero(g, gpa, tp, a.elem);
                 break :blk try g.emit(gpa, .{ .broadcast = a.len }, &.{z}, ty);
             }
             const elems = try gpa.alloc(Wire, a.len);
@@ -63,12 +63,12 @@ pub fn emitAdd(g: *Graph, gpa: std.mem.Allocator, tp: *const TypePool, ty: TypeI
             break :blk try g.emit(gpa, .pair, &.{ s0, s1 }, ty);
         },
         .array => |arr| blk: {
-            if (arr.elem == TypePool.REAL and arr.len > 8) {
+            if (arr.len > 8) {
                 var add_g = Graph{};
                 errdefer add_g.deinit(gpa);
-                const x0 = try add_g.addInput(gpa, TypePool.REAL);
-                const x1 = try add_g.addInput(gpa, TypePool.REAL);
-                try add_g.addOutput(gpa, try add_g.emit(gpa, .add, &.{ x0, x1 }, TypePool.REAL));
+                const x0 = try add_g.addInput(gpa, arr.elem);
+                const x1 = try add_g.addInput(gpa, arr.elem);
+                try add_g.addOutput(gpa, try emitAdd(&add_g, gpa, tp, arr.elem, x0, x1));
                 const sg_id = try g.addSubGraph(gpa, add_g);
                 break :blk try g.emit(gpa, .{ .map = .{ .body = sg_id, .len = arr.len } }, &.{ a, b }, ty);
             }
@@ -426,8 +426,39 @@ pub fn diffGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffE
             },
             .broadcast => |len| {
                 const dz = grad[outs[0]].?;
-                const dx = try out.emit(gpa, .{ .reduce_add = len }, &.{dz}, TypePool.REAL);
+                if (fwd.wires.items[ins[0]] == TypePool.REAL) {
+                    const dx = try out.emit(gpa, .{ .reduce_add = len }, &.{dz}, TypePool.REAL);
+                    try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+                } else {
+                    const ety = fwd.wires.items[ins[0]];
+                    const etys = try gpa.alloc(TypeId, len);
+                    defer gpa.free(etys);
+                    @memset(etys, ety);
+                    const items = try gpa.dupe(Wire, try out.emitMulti(gpa, .{ .unpack_array = len }, &.{dz}, etys));
+                    defer gpa.free(items);
+                    for (items) |itw| try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], itw);
+                }
+            },
+            .transpose => |tr| {
+                const dz = grad[outs[0]].?;
+                const dx = try out.emit(gpa, .{ .transpose = .{ .rows = tr.cols, .cols = tr.rows } }, &.{dz}, fwd.wires.items[ins[0]]);
                 try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], dx);
+            },
+            .matmul => |mm| {
+                const dc = grad[outs[0]].?;
+                const a_w = pmap[ins[0]];
+                const b_w = pmap[ins[1]];
+                // Exact closed-form adjoints across all 4 (trans_a, trans_b) cases — zero extra transposes!
+                const da = if (!mm.trans_a)
+                    try out.emit(gpa, .{ .matmul = .{ .m = mm.m, .n = mm.k, .k = mm.n, .trans_a = false, .trans_b = !mm.trans_b } }, &.{ dc, b_w }, fwd.wires.items[ins[0]])
+                else
+                    try out.emit(gpa, .{ .matmul = .{ .m = mm.k, .n = mm.m, .k = mm.n, .trans_a = mm.trans_b, .trans_b = true } }, &.{ b_w, dc }, fwd.wires.items[ins[0]]);
+                const db = if (!mm.trans_b)
+                    try out.emit(gpa, .{ .matmul = .{ .m = mm.k, .n = mm.n, .k = mm.m, .trans_a = !mm.trans_a, .trans_b = false } }, &.{ a_w, dc }, fwd.wires.items[ins[1]])
+                else
+                    try out.emit(gpa, .{ .matmul = .{ .m = mm.n, .n = mm.k, .k = mm.m, .trans_a = true, .trans_b = mm.trans_a } }, &.{ dc, a_w }, fwd.wires.items[ins[1]]);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[0], da);
+                try addGrad(&out, gpa, tp, grad, fwd.wires.items, ins[1], db);
             },
             .map => |m| {
                 const bg = &fwd.sub_graphs.items[m.body];
@@ -666,6 +697,17 @@ pub fn jvpGraph(gpa: std.mem.Allocator, tp: *TypePool, fwd: *const Graph) DiffEr
             .broadcast => |len| {
                 pmap[outs[0]] = try out.emit(gpa, .{ .broadcast = len }, &.{pmap[ins[0]]}, fwd.wires.items[outs[0]]);
                 tmap[outs[0]] = try out.emit(gpa, .{ .broadcast = len }, &.{tmap[ins[0]]}, fwd.wires.items[outs[0]]);
+            },
+            .transpose => |tr| {
+                pmap[outs[0]] = try out.emit(gpa, .{ .transpose = tr }, &.{pmap[ins[0]]}, fwd.wires.items[outs[0]]);
+                tmap[outs[0]] = try out.emit(gpa, .{ .transpose = tr }, &.{tmap[ins[0]]}, fwd.wires.items[outs[0]]);
+            },
+            .matmul => |mm| {
+                const c_ty = fwd.wires.items[outs[0]];
+                pmap[outs[0]] = try out.emit(gpa, .{ .matmul = mm }, &.{ pmap[ins[0]], pmap[ins[1]] }, c_ty);
+                const t0 = try out.emit(gpa, .{ .matmul = mm }, &.{ tmap[ins[0]], pmap[ins[1]] }, c_ty);
+                const t1 = try out.emit(gpa, .{ .matmul = mm }, &.{ pmap[ins[0]], tmap[ins[1]] }, c_ty);
+                tmap[outs[0]] = try emitAdd(&out, gpa, tp, c_ty, t0, t1);
             },
             .map => |m| {
                 const body_jvp = try jvpGraph(gpa, tp, &fwd.sub_graphs.items[m.body]);

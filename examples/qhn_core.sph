@@ -84,3 +84,17 @@ fn rmsnorm(x: R[2048]) -> R[2048] {
     inv = rsqrt(s * 0.00048828125 + 1.0e-6)
     map(scale, x, broadcast(2048, inv))
 }
+
+// 7. Bilinear Matrix Contraction (`matmul` + `transpose` in D -> Tensor Core `mma.sync` PTX!).
+//    `rewrite` automatically fuses `transpose(w)` into `trans_b=true` (`NT` QHN linear layer!).
+fn linear4(x: Mat[4, 4], w: Mat[4, 4]) -> Mat[4, 4] {
+    matmul(x, transpose(w))
+}
+
+fn linear_nt(x: Mat[1024, 1024], w: Mat[1024, 1024]) -> Mat[1024, 1024] {
+    matmul(x, transpose(w))
+}
+
+fn linear_nn(a: Mat[1024, 1024], b: Mat[1024, 1024]) -> Mat[1024, 1024] {
+    matmul(a, b)
+}
